@@ -2,7 +2,7 @@ use crate::app::Dirigent;
 use crate::theme::{self, text, u};
 use crate::{titlebar, usage};
 use gpui::profiler::journal::{ForegroundEvent, ForegroundJournalCollector, FrameSnapshot, IntervalBoundary, IntervalSealer};
-use gpui::{AnyElement, App, Bounds, Div, FontWeight, SharedString, canvas, div, fill, point, prelude::*, px, rgba, size};
+use gpui::{AnyElement, App, Bounds, Div, FontWeight, Pixels, SharedString, canvas, div, fill, point, prelude::*, px, rgba, size};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +15,11 @@ const GUTTER: f32 = 30.;
 const ROW_H: f32 = 17.;
 const NUMBER_W: f32 = 48.;
 const TABLE_EVERY: Duration = Duration::from_millis(500);
+
+const BENCH_SETTLE: Duration = Duration::from_secs(4);
+const BENCH_LEG: usize = 150;
+const BENCH_LEGS: usize = 4;
+const BENCH_STEP: f32 = 60.;
 
 const PARTS: [&str; 6] = ["input", "tasks", "render", "layout", "paint", "present"];
 const INPUT: usize = 0;
@@ -202,17 +207,75 @@ struct Recording {
     table_at: Instant,
 }
 
+/// A run `DIRIGENT_BENCH=scroll` asks for: the open thread scrolled up and down by the same
+/// distance every frame, and one log line with how long those frames took. For comparing two
+/// builds on the same thread (testing.md).
 #[derive(Default)]
-pub struct State(Option<Recording>);
+struct Bench {
+    scrolls_from: Option<Instant>,
+    steps: usize,
+    frames: Vec<[Duration; PARTS.len()]>,
+    over_budget: usize,
+    spans: Vec<Spent>,
+}
+
+impl Bench {
+    fn asked() -> Option<Self> {
+        let what = std::env::var("DIRIGENT_BENCH").ok()?;
+        if what != "scroll" {
+            tracing::warn!("DIRIGENT_BENCH={what}: the one bench is `scroll`");
+            return None;
+        }
+        Some(Self::default())
+    }
+
+    fn line(&self, names: &[Named]) -> String {
+        let n = self.frames.len().max(1) as u32;
+        let mut work: Vec<Duration> = self.frames.iter().map(|parts| parts.iter().sum()).collect();
+        work.sort();
+        let at = |q: f64| ms(work.get(((work.len().max(1) - 1) as f64 * q) as usize).copied().unwrap_or_default());
+        let avg = ms(work.iter().sum::<Duration>() / n);
+        let mut line = format!(
+            "bench scroll: {} frames, {} over budget. frame {avg} avg, {} p50, {} p95, {} p99, {} max. avg:",
+            self.frames.len(),
+            self.over_budget,
+            at(0.5),
+            at(0.95),
+            at(0.99),
+            at(1.)
+        );
+        for (part, name) in PARTS.iter().enumerate() {
+            line.push_str(&format!(" {name} {}", ms(self.frames.iter().map(|parts| parts[part]).sum::<Duration>() / n)));
+        }
+        line.push_str(" |");
+        for (named, spent) in names.iter().zip(&self.spans).filter(|(_, spent)| spent.calls > 0) {
+            let nested = if named.parent.is_some() { ">" } else { "" };
+            line.push_str(&format!(" {nested}{} x{:.1} {}", named.name, spent.calls as f32 / n as f32, ms(spent.time / n)));
+        }
+        line
+    }
+}
+
+pub struct State {
+    recording: Option<Recording>,
+    bench: Option<Bench>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self { recording: None, bench: Bench::asked() }
+    }
+}
 
 impl State {
     /// Call as a frame starts to render: takes in the frames shown since the last call. `on`
-    /// is whether the overlay shows; nothing is recorded while it doesn't.
+    /// is whether the overlay shows; nothing is recorded while neither it nor a bench does.
     pub fn begin_frame(&mut self, on: bool, cx: &App) {
-        if on != self.0.is_some() {
+        let on = on || self.bench.is_some();
+        if on != self.recording.is_some() {
             ON.store(on, Ordering::Relaxed);
             let now = Instant::now();
-            self.0 = on.then(|| Recording {
+            self.recording = on.then(|| Recording {
                 collector: cx.foreground_journal().collector(),
                 sealer: IntervalSealer::new(now),
                 frames: VecDeque::new(),
@@ -221,15 +284,28 @@ impl State {
                 table_at: now.checked_sub(TABLE_EVERY).unwrap_or(now),
             });
         }
-        let Some(r) = &mut self.0 else { return };
+        let Some(r) = &mut self.recording else { return };
         let had = r.frames.len();
         r.frames.extend(r.sealer.push_entries(r.collector.collect_unseen().entries).iter().filter_map(Frame::of));
         let shown = r.frames.len() - had;
         r.drawn += shown as u64;
+        let mut bench = self.bench.as_mut().filter(|b| b.steps > 0);
+        if let Some(bench) = &mut bench {
+            let scrolled = r.frames.iter().skip(had);
+            bench.over_budget += scrolled.clone().filter(|f| f.work() > f.budget).count();
+            bench.frames.extend(scrolled.map(|f| f.parts));
+        }
         r.frames.drain(..r.frames.len().saturating_sub(FRAMES));
         SPANS.with_borrow_mut(|s| {
             let n = s.names.len();
             let spent = std::mem::replace(&mut s.spent, vec![Spent::default(); n]);
+            if let Some(bench) = bench {
+                bench.spans.resize(n, Spent::default());
+                for (sum, spent) in bench.spans.iter_mut().zip(&spent) {
+                    sum.time += spent.time;
+                    sum.calls += spent.calls;
+                }
+            }
             let Some(frame) = r.frames.back_mut() else { return };
             frame.spans.resize(n, Spent::default());
             for (sum, spent) in frame.spans.iter_mut().zip(spent) {
@@ -246,6 +322,27 @@ impl State {
     }
 }
 
+impl State {
+    /// How far to scroll the open thread before this frame, while a bench runs: nowhere until
+    /// `loaded` (the thread has its entries) has held for a moment, so that what the host
+    /// sends on opening is in. The caller asks for the next frame. Logs the run when it ends.
+    pub fn bench_scroll(&mut self, loaded: bool) -> Option<Pixels> {
+        let bench = self.bench.as_mut()?;
+        let now = Instant::now();
+        if !loaded || now < *bench.scrolls_from.get_or_insert(now + BENCH_SETTLE) {
+            return Some(px(0.));
+        }
+        if bench.steps == BENCH_LEG * BENCH_LEGS {
+            SPANS.with_borrow(|s| tracing::info!("{}", bench.line(&s.names)));
+            self.bench = None;
+            return None;
+        }
+        let up = (bench.steps / BENCH_LEG).is_multiple_of(2);
+        bench.steps += 1;
+        Some(u(if up { -BENCH_STEP } else { BENCH_STEP }))
+    }
+}
+
 fn ms(d: Duration) -> String {
     let ms = d.as_secs_f64() * 1000.;
     if ms >= 99.95 { format!("{ms:.0}") } else { format!("{ms:.1}") }
@@ -259,7 +356,7 @@ fn graph_top(worst: Duration) -> Duration {
 }
 
 pub fn overlay(this: &Dirigent) -> Option<AnyElement> {
-    let r = this.perf.0.as_ref()?;
+    let r = this.perf.recording.as_ref().filter(|_| this.config.performance_overlay)?;
     let t = theme::t();
     let mut colors = usage::palette();
     colors[PRESENT] = t.fg_2;

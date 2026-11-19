@@ -4221,6 +4221,12 @@ impl Render for Dirigent {
         // gpui's spacing (`p_2`, `gap_1`, ...) is in rems: 16px, zoomed like every `u` size.
         window.set_rem_size(u(16.));
         self.perf.begin_frame(self.config.performance_overlay, cx);
+        if let Pane::Thread(t) = &self.pane
+            && let Some(by) = self.perf.bench_scroll(!t.timeline.items.is_empty())
+        {
+            t.list.scroll_by(by);
+            window.request_animation_frame();
+        }
         self.selection.begin_frame();
         menu::Nav::begin(self.menu.as_ref(), cx);
         self.settle_jump(window);
