@@ -2,7 +2,7 @@ use crate::app::Dirigent;
 use crate::theme::{self, text, u};
 use crate::{titlebar, usage};
 use gpui::profiler::journal::{ForegroundEvent, ForegroundJournalCollector, FrameSnapshot, IntervalBoundary, IntervalSealer};
-use gpui::{AnyElement, App, Bounds, Div, FontWeight, Pixels, SharedString, canvas, div, fill, point, prelude::*, px, rgba, size};
+use gpui::{AnyElement, App, Bounds, Div, Empty, FontWeight, Pixels, SharedString, canvas, div, fill, point, prelude::*, px, rgba, size};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -270,7 +270,8 @@ impl Default for State {
 impl State {
     /// Call as a frame starts to render: takes in the frames shown since the last call. `on`
     /// is whether the overlay shows; nothing is recorded while neither it nor a bench does.
-    pub fn begin_frame(&mut self, on: bool, cx: &App) {
+    /// True when the overlay's table has new numbers.
+    pub fn begin_frame(&mut self, on: bool, cx: &App) -> bool {
         let on = on || self.bench.is_some();
         if on != self.recording.is_some() {
             ON.store(on, Ordering::Relaxed);
@@ -284,7 +285,7 @@ impl State {
                 table_at: now.checked_sub(TABLE_EVERY).unwrap_or(now),
             });
         }
-        let Some(r) = &mut self.recording else { return };
+        let Some(r) = &mut self.recording else { return false };
         let had = r.frames.len();
         r.frames.extend(r.sealer.push_entries(r.collector.collect_unseen().entries).iter().filter_map(Frame::of));
         let shown = r.frames.len() - had;
@@ -306,19 +307,21 @@ impl State {
                     sum.calls += spent.calls;
                 }
             }
-            let Some(frame) = r.frames.back_mut() else { return };
+            let Some(frame) = r.frames.back_mut() else { return false };
             frame.spans.resize(n, Spent::default());
             for (sum, spent) in frame.spans.iter_mut().zip(spent) {
                 sum.time += spent.time;
                 sum.calls += spent.calls;
             }
             let now = Instant::now();
-            if shown > 0 && now.duration_since(r.table_at) >= TABLE_EVERY {
+            let due = shown > 0 && now.duration_since(r.table_at) >= TABLE_EVERY;
+            if due {
                 r.table = Table::of(&r.frames, &s.names, now);
                 r.table_at = now;
                 tracing::debug!("{}", r.table.log_line(r.drawn));
             }
-        });
+            due
+        })
     }
 }
 
@@ -355,8 +358,11 @@ fn graph_top(worst: Duration) -> Duration {
     Duration::from_secs_f64(step * magnitude / 1000.)
 }
 
-pub fn overlay(this: &Dirigent) -> Option<AnyElement> {
-    let r = this.perf.recording.as_ref().filter(|_| this.config.performance_overlay)?;
+/// The overlay, in the window's top right corner. It shows the frames up to the last time
+/// the table was worked out, twice a second: drawn every frame, its 120 bars and 20 rows
+/// took a good part of the frame it measures.
+pub fn overlay(this: &Dirigent) -> AnyElement {
+    let Some(r) = this.perf.recording.as_ref().filter(|_| this.config.performance_overlay) else { return Empty.into_any_element() };
     let t = theme::t();
     let mut colors = usage::palette();
     colors[PRESENT] = t.fg_2;
@@ -370,15 +376,19 @@ pub fn overlay(this: &Dirigent) -> Option<AnyElement> {
         move |bounds, _, window, _| {
             let (w, h) = (bounds.size.width / FRAMES as f32, bounds.size.height);
             let mut x = bounds.right() - w * bars.len() as f32;
-            for parts in &bars {
-                let mut y = bounds.bottom();
-                for (part, color) in parts.iter().zip(colors) {
-                    let part = (h * *part).min(y - bounds.top());
-                    y -= part;
-                    window.paint_quad(fill(Bounds::new(point(x, y), size(w, part)), rgba(color)));
+            // One layer: gpui then finds one place in the frame's order for the 720 quads,
+            // not one for each.
+            window.paint_layer(|window| {
+                for parts in &bars {
+                    let mut y = bounds.bottom();
+                    for (part, color) in parts.iter().zip(colors) {
+                        let part = (h * *part).min(y - bounds.top());
+                        y -= part;
+                        window.paint_quad(fill(Bounds::new(point(x, y), size(w, part)), rgba(color)));
+                    }
+                    x += w;
                 }
-                x += w;
-            }
+            });
             let line = Bounds::new(point(bounds.left(), bounds.bottom() - h * budget), size(bounds.size.width, px(1.)));
             window.paint_quad(fill(line, rgba(theme::alpha(t.fg, 0x70))));
         },
@@ -469,7 +479,7 @@ pub fn overlay(this: &Dirigent) -> Option<AnyElement> {
         .child(rule())
         .children(parts)
         .when(!table.spans.is_empty(), |d| d.child(rule()).children(spans));
-    Some(div().absolute().top(u(titlebar::HEIGHT + 4.)).right(u(12.)).child(card).into_any())
+    div().size_full().child(div().absolute().top(u(titlebar::HEIGHT + 4.)).right(u(12.)).child(card)).into_any()
 }
 
 #[cfg(test)]

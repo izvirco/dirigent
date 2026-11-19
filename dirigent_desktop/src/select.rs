@@ -49,8 +49,10 @@ struct State {
 pub struct Selection(Rc<RefCell<State>>);
 
 impl Selection {
-    pub fn begin_frame(&self) {
-        self.0.borrow_mut().laid.clear();
+    /// Call as the part of the window that shows `doc` starts to render: its text blocks
+    /// say where they are as they paint, and the ones of its last render are gone.
+    pub fn begin(&self, doc: Doc) {
+        self.0.borrow_mut().laid.retain(|(key, _)| key.doc != doc);
     }
 
     pub fn is_dragging(&self) -> bool {

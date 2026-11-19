@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 
 pub fn render(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Div {
-    let pane = div().flex_1().min_w_0().h_full().flex().flex_col();
+    let pane = div().size_full().flex().flex_col();
     match &this.pane {
         Pane::Inbox => {
             let rows = this.inbox_all();

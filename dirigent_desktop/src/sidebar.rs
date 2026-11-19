@@ -2,6 +2,7 @@ use crate::ambient::Reach;
 use crate::app::{ArchiveAt, Dirigent, DragProject, Menu, PANE_MIN, Pane, Renaming, Resize, Section, Target};
 use crate::hosts;
 use crate::icons::icon;
+use crate::island::Part;
 use crate::menu::{self, Side};
 use crate::projects::{self, Group};
 use crate::proxy;
@@ -84,7 +85,7 @@ pub fn docked(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
         .border_r(px(BORDER))
         .border_color(rgba(theme::t().line_soft))
         .when(this.config.background.reach == Reach::Edge, |d| d.children(this.field.layer(px(0.))))
-        .child(content(this, cx))
+        .child(this.island(Part::Sidebar))
         .child(handle)
 }
 
@@ -115,12 +116,12 @@ pub fn peek(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
                     .shadow_lg()
                     .overflow_hidden()
                     .children(this.field.layer(radius))
-                    .child(content(this, cx)),
+                    .child(this.island(Part::Sidebar)),
             )
         })
 }
 
-fn content(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
+pub fn content(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
     let _span = crate::perf::span("sidebar");
     let (groups, _) = this.groups();
     let inbox = this.inbox_threads();
