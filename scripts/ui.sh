@@ -2,7 +2,8 @@
 # Run a debug dirigent_desktop to test, on your private screen. Guide: testing.md.
 #
 #   scripts/ui.sh start SCREEN           build, (re)launch on your private screen (SCREEN: the
-#                                        WAYLAND_DISPLAY the `computer` tool named, /tmp/dirigent-screen-…/wayland-1)
+#                                        WAYLAND_DISPLAY the `computer` tool named, /tmp/dirigent-screen-…/wayland-1);
+#                                        UI_RELEASE=1: a release build, which the session keeps until the next start
 #   scripts/ui.sh setup [DIR] [MODEL]    add DIR as a project, pick MODEL, restart the app
 #   scripts/ui.sh wait-idle [SECS]       until no thread runs or has async_bash jobs (default 300 s)
 #   scripts/ui.sh rpc JSON [EXPR]        one protocol request to the session's service, print the reply
@@ -50,11 +51,11 @@ else
   SESSION=default
 fi
 DIR=$BASE/$SESSION
-BIN=$ROOT/target/debug/dirigent_desktop
 mkdir -p "$DIR"
+PROFILE=$(cat "$DIR/profile" 2>/dev/null || echo debug)
 
 PREFIX=$DIR/prefix
-APP_CMD="^($BIN|$PREFIX/lib/dirigent(-nightly)?/dirigent) --data-dir $DIR/data( |$)"
+APP_CMD="^($ROOT/target/(debug|release)/dirigent_desktop|$PREFIX/lib/dirigent(-nightly)?/dirigent) --data-dir $DIR/data( |$)"
 alive() {
   [ -f "$DIR/app.pid" ] && kill -0 "$(cat "$DIR/app.pid")" 2>/dev/null && return
   pgrep -f "$APP_CMD" >/dev/null
@@ -92,7 +93,9 @@ port_taken() { ss -ltnH "sport = :$1" | grep -q .; }
 rpc() { node "$ROOT/scripts/ui-rpc.mjs" "$(port)" "$@"; }
 
 build() {
-  if ! "${NIX_BUILD[@]}" cargo build -q -p dirigent_desktop --message-format short 2>"$DIR/build.log"; then
+  local release=()
+  [ "$PROFILE" = release ] && release=(--release)
+  if ! "${NIX_BUILD[@]}" cargo build -q "${release[@]}" -p dirigent_desktop --message-format short 2>"$DIR/build.log"; then
     grep -E 'error' "$DIR/build.log" | grep -v '^error: could not compile' | head -30 || true
     echo "build failed, full output: $DIR/build.log" >&2
     exit 1
@@ -123,7 +126,7 @@ launch() {
   env -u DIRIGENT_URL -u DIRIGENT_DATA_DIR -u DIRIGENT_THREAD_ID -u UI_SESSION \
     VK_ICD_FILENAMES="$DIRIGENT_UI_VK_ICD" \
     DIRIGENT_PORT="$PORT" DIRIGENT_BIND=127.0.0.1 \
-    DIRIGENT_PREFIX="$PREFIX" setsid "$BIN" --data-dir "$DIR/data" --config-dir "$DIR/config" >"$DIR/app.log" 2>&1 </dev/null &
+    DIRIGENT_PREFIX="$PREFIX" setsid "$ROOT/target/$PROFILE/dirigent_desktop" --data-dir "$DIR/data" --config-dir "$DIR/config" >"$DIR/app.log" 2>&1 </dev/null &
   echo $! >"$DIR/app.pid"
   for _ in $(seq 1 200); do
     if swaymsg -r -t get_tree | grep -Ec '"app_id": ?"dirigent' >/dev/null; then sleep 1; return; fi
@@ -138,6 +141,9 @@ case "${1:-}" in
       echo "not a private screen: '${2:-}'. Open one with the computer tool (screen: private) and pass the WAYLAND_DISPLAY it names: scripts/ui.sh start /tmp/dirigent-screen-…/wayland-1" >&2
       exit 1
     }
+    PROFILE=debug
+    [ "${UI_RELEASE:-}" = 1 ] && PROFILE=release
+    echo "$PROFILE" >"$DIR/profile"
     build
     kill_app
     echo "$2" >"$DIR/display"
@@ -196,7 +202,7 @@ case "${1:-}" in
     rm -rf "$DIR"
     ;;
   *)
-    sed -n '2,22p' "$0"
+    sed -n '2,23p' "$0"
     exit 1
     ;;
 esac

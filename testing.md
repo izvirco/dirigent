@@ -5,6 +5,7 @@ the screen's tools. Never on the desktop. The app has its own port, data and con
 
 ```
 scripts/ui.sh start SCREEN           # build + (re)launch on your private screen (its WAYLAND_DISPLAY)
+                                     # UI_RELEASE=1: a release build, which the session keeps until the next start
 scripts/ui.sh setup [DIR] [MODEL]    # add DIR ("" = <session>/scratch) as a project, pick MODEL; restarts the app
 scripts/ui.sh wait-idle [SECS]       # until no thread runs or has jobs (timeout 300 s)
 scripts/ui.sh rpc JSON [EXPR]        # one protocol request to the session's service; EXPR is JS over the reply `r`
@@ -152,6 +153,22 @@ launch only. What it copied: the screen's `clipboard_read({include_text: true})`
   `S3_ENDPOINT=http://s3.invalid S3_REGION=x S3_BUCKET=x`. Without a forge: a stand-in on `DIRIGENT_FORGE_URL` whose `POST /api/oauth/token` answers an RS256
   `at+jwt` (`iss`, `aud` = the form's `resource`, `client_id`, `sub`, `exp`, `preferred_username`) signed with
   `dirigent_auth/src/test_key.der`, served at `/api/oauth/jwks`.
+
+## Performance
+
+- Measure a release build (`UI_RELEASE=1 scripts/ui.sh start $S`): a debug one is several times slower, and not
+  evenly. The screen has no GPU, so `present` (and some of `paint`) is far above what a desktop sees; the rest compares.
+- The overlay (ctrl+shift+P, or `performance_overlay = true` in `<session>/config/config.toml`) has each frame's
+  time on the main thread, by part. With `DIRIGENT_LOG=dirigent_desktop::perf=debug` its table is in
+  `scripts/ui.sh log` twice a second while frames are drawn: how many were, `avg/worst` ms over the last 120, the parts,
+  then the spans (`>` for one inside another).
+- A part of the app that isn't in the table: `let _span = perf::span("name");` around it (`perf.rs`).
+- The spans are the app's own timers and don't add up to the parts. `pane`, `sidebar`, `side panel` and `modal`
+  run in `render`. `thread item` and `log step`, with what is inside them, run in `layout`: gpui builds a list's
+  items there. `host message` and `open thread` are handlers: a frame's row has all that ran since the frame
+  before, also those no frame waited for, which `input` and `tasks` leave out.
+- Frames only come when something changes. For a steady stream of them, hold a key in the composer, scroll, or
+  open a thread that is working.
 
 ## Gotchas
 

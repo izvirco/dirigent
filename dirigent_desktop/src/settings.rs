@@ -130,7 +130,7 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
         .child(div().h(u(32.)).px_2().flex().items_center().font_weight(FontWeight::MEDIUM).child("Settings"))
         .children(Tab::ALL.map(|tab| nav_item(tab, tab == open, cx)));
     let sections = match open {
-        Tab::General => vec![appearance(this, cx), telemetry(this, cx), saved_to(&config::path())],
+        Tab::General => vec![appearance(this, cx), telemetry(this, cx), performance(this, cx), saved_to(&config::path())],
         Tab::Proxy => crate::proxy::render(this, cx),
         Tab::Titles => vec![titles(this, cx), saved_to(&config::path())],
         Tab::Tools => vec![tools(this, cx), saved_to(&config::path())],
@@ -418,6 +418,13 @@ fn telemetry(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
     let on = this.config.telemetry;
     let switch = switch("telemetry", on, cx, |this, cx| this.toggle_telemetry(cx));
     section("Telemetry", row("Usage data", switch))
+}
+
+fn performance(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
+    let on = this.config.performance_overlay;
+    let switch = switch("performance-overlay", on, cx, |this, cx| this.toggle_performance_overlay(cx))
+        .tooltip(theme::tooltip(format!("How long each frame takes, and what it goes to ({} shift P)", input::MOD)));
+    section("Performance", row("Timings overlay", switch))
 }
 
 pub fn text_button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
