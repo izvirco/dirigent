@@ -672,6 +672,11 @@ async fn nix_env(cwd: &Path) -> Result<HashMap<String, String>> {
     };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
+        // nix exits 1 for every error: only its message tells a flake with no dev shell (nor default package) apart.
+        // `'devShell` keeps a shellHook's own `nix build` of a missing attribute a warning.
+        if stderr.contains("does not provide attribute 'devShell") {
+            return Ok(HashMap::new());
+        }
         bail!("{}", stderr.trim().lines().last().unwrap_or("it failed"));
     }
     let vars = out.stdout.split(|b| *b == 0).filter_map(|kv| {
@@ -713,6 +718,16 @@ mod tests {
         calling.abort();
         let _ = calling.await;
         assert_eq!(end(late, CancellationToken::new()).await, "Nothing to wait for: no jobs or sub-agents running that would wake you.");
+    }
+
+    #[tokio::test]
+    async fn a_flake_without_a_dev_shell_gives_no_environment_and_no_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("flake.nix"), "{ outputs = { self }: { lib.x = 1; }; }").unwrap();
+        match nix_env(dir.path()).await {
+            Err(e) if e.to_string().contains("nix is not on PATH") => {}
+            got => assert!(got.unwrap().is_empty()),
+        }
     }
 
     #[tokio::test]

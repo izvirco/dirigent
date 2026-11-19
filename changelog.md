@@ -6,9 +6,11 @@
 - While agents work the window draws about 20 frames a second, not the display's rate ([#239])
 - A host sends its thread list at most 10 times a second for what agents write, not with every entry ([#239])
 - Streamed text arrives as it is written, not in batches 40 ms apart ([#239])
+- Fixed: threads in a project whose `flake.nix` has no dev shell warned "nix develop failed" ([#240])
 
 [#238]: https://forge.sebba.dev/izvir/dirigent/changes/238
 [#239]: https://forge.sebba.dev/izvir/dirigent/changes/239
+[#240]: https://forge.sebba.dev/izvir/dirigent/changes/240
 
 ## 0.0.11
 
