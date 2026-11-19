@@ -207,11 +207,36 @@ struct Recording {
     table_at: Instant,
 }
 
-/// A run `DIRIGENT_BENCH=scroll` asks for: the open thread scrolled up and down by the same
-/// distance every frame, and one log line with how long those frames took. For comparing two
-/// builds on the same thread (testing.md).
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// The thread scrolls, as under the wheel.
+    Scroll,
+    /// The same scroll, with every part of the window drawn again every frame: what a frame
+    /// costs that a host's message lands in.
+    Redraw,
+    /// A selection is dragged from the top of the thread's viewport to its bottom and back.
+    Select,
+}
+
+/// What a bench has the open thread do before its next frame.
+pub enum Step {
+    /// Nothing yet: the thread has no entries, or what its host sends on opening is not in.
+    Wait,
+    Scroll {
+        by: Pixels,
+        whole_window: bool,
+    },
+    /// Drag the selection to this far down the thread's viewport, from 0 to 1.
+    Select {
+        down: f32,
+    },
+}
+
+/// A run `DIRIGENT_BENCH` asks for: the open thread doing the same thing every frame, and one
+/// log line with how long those frames took. For comparing two builds on the same thread
+/// (testing.md).
 struct Bench {
+    kind: Kind,
     scrolls_from: Option<Instant>,
     steps: usize,
     frames: Vec<[Duration; PARTS.len()]>,
@@ -221,12 +246,24 @@ struct Bench {
 
 impl Bench {
     fn asked() -> Option<Self> {
-        let what = std::env::var("DIRIGENT_BENCH").ok()?;
-        if what != "scroll" {
-            tracing::warn!("DIRIGENT_BENCH={what}: the one bench is `scroll`");
-            return None;
+        let kind = match std::env::var("DIRIGENT_BENCH").ok()?.as_str() {
+            "scroll" => Kind::Scroll,
+            "redraw" => Kind::Redraw,
+            "select" => Kind::Select,
+            other => {
+                tracing::warn!("DIRIGENT_BENCH={other}: the benches are `scroll`, `redraw` and `select`");
+                return None;
+            }
+        };
+        Some(Self { kind, scrolls_from: None, steps: 0, frames: vec![], over_budget: 0, spans: vec![] })
+    }
+
+    fn name(&self) -> &'static str {
+        match self.kind {
+            Kind::Scroll => "scroll",
+            Kind::Redraw => "redraw",
+            Kind::Select => "select",
         }
-        Some(Self::default())
     }
 
     fn line(&self, names: &[Named]) -> String {
@@ -236,7 +273,8 @@ impl Bench {
         let at = |q: f64| ms(work.get(((work.len().max(1) - 1) as f64 * q) as usize).copied().unwrap_or_default());
         let avg = ms(work.iter().sum::<Duration>() / n);
         let mut line = format!(
-            "bench scroll: {} frames, {} over budget. frame {avg} avg, {} p50, {} p95, {} p99, {} max. avg:",
+            "bench {}: {} frames, {} over budget. frame {avg} avg, {} p50, {} p95, {} p99, {} max. avg:",
+            self.name(),
             self.frames.len(),
             self.over_budget,
             at(0.5),
@@ -326,23 +364,27 @@ impl State {
 }
 
 impl State {
-    /// How far to scroll the open thread before this frame, while a bench runs: nowhere until
-    /// `loaded` (the thread has its entries) has held for a moment, so that what the host
-    /// sends on opening is in. The caller asks for the next frame. Logs the run when it ends.
-    pub fn bench_scroll(&mut self, loaded: bool) -> Option<Pixels> {
+    /// While a bench runs: what the open thread is to do before this frame. Nothing until
+    /// `loaded` (it has its entries) has held for a moment. The caller asks for the next
+    /// frame. Logs the run when it ends.
+    pub fn bench_step(&mut self, loaded: bool) -> Option<Step> {
         let bench = self.bench.as_mut()?;
         let now = Instant::now();
         if !loaded || now < *bench.scrolls_from.get_or_insert(now + BENCH_SETTLE) {
-            return Some(px(0.));
+            return Some(Step::Wait);
         }
         if bench.steps == BENCH_LEG * BENCH_LEGS {
             SPANS.with_borrow(|s| tracing::info!("{}", bench.line(&s.names)));
             self.bench = None;
             return None;
         }
-        let up = (bench.steps / BENCH_LEG).is_multiple_of(2);
+        let forth = (bench.steps / BENCH_LEG).is_multiple_of(2);
+        let along = (bench.steps % BENCH_LEG + 1) as f32 / BENCH_LEG as f32;
         bench.steps += 1;
-        Some(u(if up { -BENCH_STEP } else { BENCH_STEP }))
+        Some(match bench.kind {
+            Kind::Select => Step::Select { down: if forth { along } else { 1. - along } },
+            kind => Step::Scroll { by: u(if forth { -BENCH_STEP } else { BENCH_STEP }), whole_window: kind == Kind::Redraw },
+        })
     }
 }
 

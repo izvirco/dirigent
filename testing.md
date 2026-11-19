@@ -59,6 +59,11 @@ until a thread is open and has its entries, then scrolls it up and down for 600 
 one line (`bench scroll: …`, in `app.log`): the frames over budget, the frame time's average and percentiles, and
 the average of every part and span the overlay names.
 
+A scroll draws the pane alone: the sidebar, the side panel and the overlay keep their last frame (`island.rs`).
+`DIRIGENT_BENCH=redraw` is the same scroll with the whole window drawn every frame, which is what a frame costs
+when a host's message lands in it. `DIRIGENT_BENCH=select` drags a selection from the top of the thread's viewport
+to its bottom and back instead of scrolling.
+
 ```sh
 # with the thread to scroll open (the app reopens it at launch):
 DIRIGENT_BENCH=scroll UI_RELEASE=1 scripts/ui.sh start $S

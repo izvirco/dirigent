@@ -2328,12 +2328,32 @@ impl Dirigent {
                 let _span = perf::span("pane");
                 self.selection.begin(Doc::Thread);
                 if let Pane::Thread(t) = &self.pane
-                    && let Some(by) = self.perf.bench_scroll(!t.timeline.items.is_empty())
+                    && let Some(step) = self.perf.bench_step(!t.timeline.items.is_empty())
                 {
-                    t.list.scroll_by(by);
                     window.request_animation_frame();
-                    // As the wheel would: the ambient field holds still under a scroll.
+                    // As the wheel and the mouse would: the ambient field holds still.
                     self.last_input.set(Instant::now());
+                    match step {
+                        perf::Step::Wait => {}
+                        perf::Step::Scroll { by, whole_window } => {
+                            t.list.scroll_by(by);
+                            if whole_window {
+                                // After this frame: it is being drawn, and takes no notification.
+                                cx.defer_in(window, |_, _, cx| cx.notify());
+                            }
+                        }
+                        perf::Step::Select { down } => {
+                            let viewport = t.list.viewport_bounds();
+                            let to = gpui::point(viewport.center().x, viewport.top() + viewport.size.height * down);
+                            // After this frame, as a move of the mouse comes: its text is laid out by then.
+                            cx.defer_in(window, move |this, _, cx| {
+                                if this.selection.press_first(Doc::Thread) {
+                                    this.drag_selection(to, cx);
+                                    this.selection.end_drag();
+                                }
+                            });
+                        }
+                    }
                 }
                 self.settle_jump(window);
                 if let Pane::Thread(t) = &mut self.pane {
