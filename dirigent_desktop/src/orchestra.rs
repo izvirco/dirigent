@@ -1,6 +1,7 @@
 use crate::app::{ArchiveAt, Dirigent};
 use crate::icons::icon;
 use crate::menu::Side;
+use crate::projects::Threads;
 use crate::theme::{self, Status, text, u};
 use crate::thread::{self, duration, elapsed};
 use dirigent_protocol::{Spend, ThreadSummary};
@@ -24,8 +25,8 @@ pub enum Line<'a> {
     Archived { parent: &'a str, count: usize, open: bool },
 }
 
-pub fn lineage<'a>(threads: &'a [ThreadSummary], id: &str, unfolded: &HashSet<String>) -> Option<Vec<LineageNode<'a>>> {
-    let find = |id: &str| threads.iter().find(|t| t.id == id);
+pub fn lineage<'a>(threads: &'a Threads, id: &str, unfolded: &HashSet<String>) -> Option<Vec<LineageNode<'a>>> {
+    let find = |id: &str| threads.by_id(id);
     let mut root = find(id)?;
     let mut path = HashSet::new();
     while path.insert(root.id.as_str()) {
@@ -40,14 +41,14 @@ pub fn lineage<'a>(threads: &'a [ThreadSummary], id: &str, unfolded: &HashSet<St
 }
 
 struct Family<'a, 'b> {
-    threads: &'a [ThreadSummary],
+    threads: &'a Threads,
     path: HashSet<&'a str>,
     unfolded: &'b HashSet<String>,
 }
 
 impl<'a> Family<'a, '_> {
     fn kids(&self, id: &str) -> Vec<&'a ThreadSummary> {
-        self.threads.iter().filter(|k| k.parent_id.as_deref() == Some(id)).collect()
+        self.threads.kids(id).collect()
     }
 
     fn branch_archived(&self, t: &ThreadSummary) -> bool {
@@ -219,9 +220,9 @@ fn fold_row(parent: &str, count: usize, open: bool, depth: usize, cx: &mut Conte
         .into_any_element()
 }
 
-fn spend(threads: &[ThreadSummary], t: &ThreadSummary) -> Spend {
+fn spend(threads: &Threads, t: &ThreadSummary) -> Spend {
     let mut total = t.spend;
-    for kid in threads.iter().filter(|k| k.parent_id.as_deref() == Some(&t.id)) {
+    for kid in threads.kids(&t.id) {
         total += spend(threads, kid);
     }
     total
@@ -303,7 +304,7 @@ mod tests {
 
     fn rows(threads: &[ThreadSummary], id: &str, unfolded: &[&str]) -> Vec<String> {
         let unfolded = unfolded.iter().map(|s| s.to_string()).collect();
-        lineage(threads, id, &unfolded)
+        lineage(&threads.to_vec().into(), id, &unfolded)
             .unwrap_or_default()
             .iter()
             .map(|n| {

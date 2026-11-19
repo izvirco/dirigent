@@ -766,7 +766,7 @@ impl Dirigent {
     }
 
     pub fn summary(&self, host: &str, id: &str) -> Option<&ThreadSummary> {
-        self.host(host)?.threads.iter().find(|t| t.id == id)
+        self.host(host)?.threads.by_id(id)
     }
 
     fn is_pending(&self, host: &str, id: &str) -> bool {
@@ -833,11 +833,7 @@ impl Dirigent {
     }
 
     fn has_busy_children(&self, host: &str, id: &str) -> bool {
-        let Some(h) = self.host(host) else { return false };
-        h.threads
-            .iter()
-            .filter(|t| t.parent_id.as_deref() == Some(id))
-            .any(|t| t.running() || t.jobs > 0 || self.has_busy_children(host, &t.id))
+        self.host(host).is_some_and(|h| h.threads.busy_below(id))
     }
 
     pub fn pinned(&self, host: &str, thread_id: &str) -> bool {
@@ -987,7 +983,7 @@ impl Dirigent {
                         h.outbox.disconnected();
                         h.proxy_update = None;
                         h.update.disconnected();
-                        for t in &mut h.threads {
+                        for t in h.threads.iter_mut() {
                             t.running_since = None;
                         }
                     }
@@ -1133,7 +1129,7 @@ impl Dirigent {
                     if listed_on_connect {
                         h.outbox.host_listed_its_threads(&threads);
                     }
-                    h.threads = threads;
+                    h.threads = threads.into();
                     h.outbox.apply(&mut h.projects, &mut h.threads);
                     for t in ours {
                         if !h.threads.iter().any(|x| x.id == t.id) {
@@ -4125,7 +4121,7 @@ fn host_state(cache: &Cache, name: &str, host: &hosts::Host) -> HostState {
         status: HostStatus::Disconnected,
         error: None,
         projects: cache.projects(name).unwrap_or_default(),
-        threads: cache.threads(name).unwrap_or_default(),
+        threads: cache.threads(name).unwrap_or_default().into(),
         models: cache.models(name),
         service_id: None,
         outbox: Outbox::new(cache.outbox(name)),
