@@ -36,9 +36,12 @@ chrono = "0.4"
 uuid = { version = "1", features = ["v4", "v7"] }
 ureq.workspace = true
 semver.workspace = true
+# floats: gpui builds the taffy both share with float layout, whose style fields blitz's
+# stylo_taffy only fills in with this.
 blitz-dom = { version = "=0.3.0-beta.4", default-features = false, features = [
   "svg",
   "system-fonts",
+  "floats",
 ] }
 blitz-html = "=0.3.0-beta.4"
 blitz-paint = { version = "=0.3.0-beta.4", default-features = false, features = ["svg"] }

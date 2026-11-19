@@ -783,13 +783,6 @@ fn wrap_width(width: Pixels, single_line: bool) -> Option<Pixels> {
     (!single_line).then(|| (width - u(BAR_GUTTER)).max(px(1.)))
 }
 
-impl IntoElement for TextElement {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for TextElement {
     type RequestLayoutState = ();
     type PrepaintState = Prepaint;
@@ -991,8 +984,14 @@ impl Focusable for TextInput {
 /// and ctrl elsewhere.
 pub const MOD: &str = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
 
-pub fn key_bindings() -> Vec<gpui::KeyBinding> {
-    use gpui::KeyBinding;
+/// A binding of `keys` in `context`. gpui's `KeyBinding::new` takes neither `secondary-`
+/// (cmd on macOS, ctrl elsewhere) nor keys put together at run time.
+pub fn bind(keys: &str, action: impl gpui::Action, context: Option<&str>, cx: &App) -> gpui::KeyBinding {
+    let context = context.map(|c| gpui::KeyBindingContextPredicate::parse(c).expect("a key context").into());
+    gpui::KeyBinding::load(keys, Box::new(action), context, false, None, cx).expect("keystrokes")
+}
+
+pub fn key_bindings(cx: &App) -> Vec<gpui::KeyBinding> {
     let c = Some(KEY_CONTEXT);
     let mac = cfg!(target_os = "macos");
     // A word at a time: alt on macOS, where cmd+backspace deletes the whole line.
@@ -1019,26 +1018,26 @@ pub fn key_bindings() -> Vec<gpui::KeyBinding> {
         motions.extend([("ctrl-home".into(), To::Start), ("ctrl-end".into(), To::End)]);
     }
     let mut bindings = vec![
-        KeyBinding::new("backspace", Backspace, c),
+        bind("backspace", Backspace, c, cx),
         // Still holding shift after a capital: native text fields backspace anyway.
-        KeyBinding::new("shift-backspace", Backspace, c),
-        KeyBinding::new("delete", Delete, c),
-        KeyBinding::new(&format!("{word}-backspace"), BackspaceWord, c),
-        KeyBinding::new(&format!("{word}-delete"), DeleteWord, c),
-        KeyBinding::new("secondary-a", SelectAll, c),
-        KeyBinding::new("secondary-v", Paste, c),
-        KeyBinding::new("secondary-c", Copy, c),
-        KeyBinding::new("secondary-x", Cut, c),
-        KeyBinding::new("secondary-z", Undo, c),
-        KeyBinding::new("secondary-shift-z", Redo, c),
-        KeyBinding::new("secondary-y", Redo, c),
-        KeyBinding::new("enter", Newline, c),
-        KeyBinding::new("secondary-enter", Submit, c),
-        KeyBinding::new("shift-enter", SubmitQueued, c),
+        bind("shift-backspace", Backspace, c, cx),
+        bind("delete", Delete, c, cx),
+        bind(&format!("{word}-backspace"), BackspaceWord, c, cx),
+        bind(&format!("{word}-delete"), DeleteWord, c, cx),
+        bind("secondary-a", SelectAll, c, cx),
+        bind("secondary-v", Paste, c, cx),
+        bind("secondary-c", Copy, c, cx),
+        bind("secondary-x", Cut, c, cx),
+        bind("secondary-z", Undo, c, cx),
+        bind("secondary-shift-z", Redo, c, cx),
+        bind("secondary-y", Redo, c, cx),
+        bind("enter", Newline, c, cx),
+        bind("secondary-enter", Submit, c, cx),
+        bind("shift-enter", SubmitQueued, c, cx),
     ];
     for (keys, to) in motions {
-        bindings.push(KeyBinding::new(&keys, Move { to, select: false }, c));
-        bindings.push(KeyBinding::new(&format!("shift-{keys}"), Move { to, select: true }, c));
+        bindings.push(bind(&keys, Move { to, select: false }, c, cx));
+        bindings.push(bind(&format!("shift-{keys}"), Move { to, select: true }, c, cx));
     }
     bindings
 }

@@ -223,13 +223,6 @@ fn link_at(links: &[(Range<usize>, SharedString)], layout: &TextLayout, p: Point
     links.iter().find(|(r, _)| r.contains(&ix)).map(|(_, url)| url.clone())
 }
 
-impl IntoElement for Block {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for Block {
     type RequestLayoutState = ();
     type PrepaintState = Hitbox;

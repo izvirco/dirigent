@@ -63,7 +63,7 @@
       cargoDeps = rustPlatform.fetchCargoVendor {
         name = "dirigent";
         src = rustSrc;
-        hash = "sha256-B/ZhsowOjGzv8DmiZZNxNIJD/ge+N8ulM/r3Wre6iWk=";
+        hash = "sha256-verIrCCqxtiNA7eItehCBH3K0u7zhr9mtL7kiAmEl3I=";
       };
       crate =
         name: args:
