@@ -32,6 +32,7 @@ pub struct Config {
     pub theme: String,
     // MUST KILL: rearchitect: telemetry drives nothing; wire it or drop the field
     pub telemetry: bool,
+    pub performance_overlay: bool,
     pub fonts: FontConfig,
     pub background: BackgroundConfig,
     pub title: TitleGen,
@@ -93,6 +94,7 @@ impl Default for Config {
         Self {
             theme: crate::theme::DEFAULT.to_owned(),
             telemetry: false,
+            performance_overlay: false,
             fonts: FontConfig::default(),
             background: BackgroundConfig::default(),
             title: TitleGen { model: "claude-haiku-5-5".into(), reasoning: "low".into(), prompt: DEFAULT_TITLE_PROMPT.into() },

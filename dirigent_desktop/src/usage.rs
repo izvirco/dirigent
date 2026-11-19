@@ -24,7 +24,7 @@ const BUCKETS: [i64; 11] = [15 * MINUTE, 30 * MINUTE, HOUR, 2 * HOUR, 3 * HOUR, 
 const MAX_SLOTS: i64 = 60;
 const TICKS: [i64; 10] = [HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY, 2 * DAY, 7 * DAY, 14 * DAY, 30 * DAY, 90 * DAY];
 const TICK_MIN_PX: f32 = 90.;
-fn palette() -> [u32; 6] {
+pub fn palette() -> [u32; 6] {
     let t = theme::t();
     [t.accent_ink, t.done, t.warn, 0xb48eadff, 0x6fb3c9ff, t.error]
 }

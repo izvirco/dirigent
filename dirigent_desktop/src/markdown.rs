@@ -32,6 +32,7 @@ pub fn render<'a>(
     copy: CopyFn,
     tokens: Tokens,
 ) -> Div {
+    let _span = crate::perf::span("markdown");
     // Merged so a bare URL (or a token) the parser split into several text events is found whole.
     let mut events = TextMergeStream::new(Parser::new_ext(text, OPTS)).peekable();
     let open_fence = visual.as_ref().and_then(|_| open_fence(text));

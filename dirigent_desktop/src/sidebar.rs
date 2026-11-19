@@ -121,6 +121,7 @@ pub fn peek(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
 }
 
 fn content(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
+    let _span = crate::perf::span("sidebar");
     let (groups, _) = this.groups();
     let inbox = this.inbox_threads();
     let working = this.busy_threads();

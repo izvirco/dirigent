@@ -273,6 +273,7 @@ fn jump_button(t: &OpenThread, cx: &mut Context<Dirigent>) -> Option<Div> {
 }
 
 fn side_panel(this: &Dirigent, actions: AnyElement, cx: &mut Context<Dirigent>) -> Div {
+    let _span = crate::perf::span("side panel");
     let lineage = this.panel_shows(PanelPart::Lineage);
     let tree = if lineage { crate::orchestra::tree(this, cx) } else { None };
     let log = log_body(this, cx);
@@ -1808,6 +1809,7 @@ fn log_body(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
     let steps = list(
         state.clone(),
         cx.processor(move |this, six, _window, cx| {
+            let _span = crate::perf::span("log step");
             div()
                 .px_4()
                 .when(six == 0, |d| d.pt_1())

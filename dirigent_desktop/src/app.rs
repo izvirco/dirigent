@@ -13,7 +13,7 @@ use crate::select::{Doc, OpenAppLink, Selection};
 use crate::theme::{self, Status, text, u};
 use crate::view::{self, Item, Streaming, Timeline};
 use crate::{account, leaderboard, lists, menu, onboarding, ruler, sidebar, thread, titlebar, usage};
-use crate::{changelog, config, hosts, images, instance, settings, toasts, update, visual};
+use crate::{changelog, config, hosts, images, instance, perf, settings, toasts, update, visual};
 use base64::Engine;
 use dirigent_protocol::transcript::{Body, Entry, Event, Notice, text_of};
 use dirigent_protocol::{
@@ -31,7 +31,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-actions!(dirigent, [NewThread, Dismiss, FocusComposer, ToggleSidebar, ToggleLog, Quit, TextBigger, TextSmaller, TextReset]);
+actions!(
+    dirigent,
+    [NewThread, Dismiss, FocusComposer, ToggleSidebar, ToggleLog, Quit, TextBigger, TextSmaller, TextReset, TogglePerformance]
+);
 
 pub const KEY_CONTEXT: &str = "Dirigent";
 const VCS_REFRESH_SECS: u64 = 2;
@@ -455,6 +458,7 @@ pub struct Dirigent {
     pub config: config::Config,
     pub fonts: theme::Fonts,
     pub field: ambient::Field,
+    pub perf: perf::State,
     watch: config::Watch,
     config_edit: u64,
     pub settings: settings::State,
@@ -632,6 +636,7 @@ impl Dirigent {
             config,
             fonts,
             field: ambient::Field::default(),
+            perf: perf::State::default(),
             watch: config::Watch::new(),
             config_edit: 0,
             settings,
@@ -963,6 +968,7 @@ impl Dirigent {
     }
 
     fn on_incoming(&mut self, msg: Incoming, cx: &mut Context<Self>) {
+        let _span = perf::span("host message");
         match msg {
             Incoming::Status { host, status, error } => {
                 if let Some(h) = self.host_mut(&host) {
@@ -1508,6 +1514,7 @@ impl Dirigent {
     }
 
     pub fn select_thread(&mut self, host: &str, id: &str, cx: &mut Context<Self>) {
+        let _span = perf::span("open thread");
         self.stash_log();
         let entries = self.cache.lock().unwrap().entries(host, id).unwrap_or_default();
         if let Some((m, e)) = self.summary(host, id).filter(|s| s.model.is_some()).map(|s| (s.model.clone(), s.effort.clone())) {
@@ -2197,6 +2204,14 @@ impl Dirigent {
         self.edit_config(|c| c.telemetry = !c.telemetry, cx);
     }
 
+    pub fn toggle_performance_overlay(&mut self, cx: &mut Context<Self>) {
+        self.edit_config(|c| c.performance_overlay = !c.performance_overlay, cx);
+    }
+
+    fn toggle_performance(&mut self, _: &TogglePerformance, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_performance_overlay(cx);
+    }
+
     pub fn set_background(&mut self, pattern: Pattern, cx: &mut Context<Self>) {
         self.edit_config(|c| c.background.pattern = pattern, cx);
     }
@@ -2238,6 +2253,7 @@ impl Dirigent {
     }
 
     pub fn render_with_visuals(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+        let _span = perf::span("thread item");
         let rendered = thread::render_item(self, ix, cx);
         let Pane::Thread(t) = &mut self.pane else { return rendered };
         let draw = |(html, spec): (gpui::SharedString, visual::Spec)| {
@@ -4192,6 +4208,7 @@ impl Render for Dirigent {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // gpui's spacing (`p_2`, `gap_1`, ...) is in rems: 16px, zoomed like every `u` size.
         window.set_rem_size(u(16.));
+        self.perf.begin_frame(self.config.performance_overlay, cx);
         self.selection.begin_frame();
         menu::Nav::begin(self.menu.as_ref(), cx);
         self.settle_jump(window);
@@ -4213,9 +4230,12 @@ impl Render for Dirigent {
             window.request_animation_frame();
         }
         let app = (!self.onboarding_taking_input()).then(|| {
-            let main = match &self.pane {
-                Pane::Thread(_) | Pane::Draft { .. } => thread::render(self, window, cx),
-                _ => lists::render(self, window, cx),
+            let main = {
+                let _span = perf::span("pane");
+                match &self.pane {
+                    Pane::Thread(_) | Pane::Draft { .. } => thread::render(self, window, cx),
+                    _ => lists::render(self, window, cx),
+                }
             };
             let panel = div()
                 .relative()
@@ -4264,6 +4284,7 @@ impl Render for Dirigent {
             .on_action(cx.listener(Self::text_bigger))
             .on_action(cx.listener(Self::text_smaller))
             .on_action(cx.listener(Self::text_reset))
+            .on_action(cx.listener(Self::toggle_performance))
             .on_action(cx.listener(Self::copy_selection))
             .on_action(cx.listener(Self::open_app_link))
             .on_action(cx.listener(Self::onboarding_continue))
@@ -4283,14 +4304,18 @@ impl Render for Dirigent {
             .children(app)
             .children(self.onboarding.is_some().then(|| onboarding::render(self, cx)))
             .children(self.add_project.as_ref().filter(|_| self.onboarding.is_none()).map(|s| add_project::render(self, s, cx)))
-            .children(self.modal.map(|m| match m {
-                Modal::Settings => settings::render(self, cx),
-                Modal::Usage => usage::render(self, cx),
-                Modal::Changelog => changelog::render(self, cx),
+            .children(self.modal.map(|m| {
+                let _span = perf::span("modal");
+                match m {
+                    Modal::Settings => settings::render(self, cx),
+                    Modal::Usage => usage::render(self, cx),
+                    Modal::Changelog => changelog::render(self, cx),
+                }
             }))
             .children(self.preview.clone().map(|image| thread::preview(image, cx)))
             .children(crate::screen::preview(self, window.viewport_size(), cx))
             .children(toasts::corner(self, cx))
+            .children(perf::overlay(self))
             .when(titlebar::CUSTOM, |d| d.child(titlebar::controls(window)))
     }
 }

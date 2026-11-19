@@ -25,6 +25,7 @@ mod net;
 mod onboarding;
 mod orchestra;
 mod outbox;
+mod perf;
 mod picker;
 mod placement;
 mod projects;
@@ -44,7 +45,9 @@ mod view;
 mod visual;
 mod working;
 
-use app::{Dirigent, Dismiss, FocusComposer, NewThread, Quit, TextBigger, TextReset, TextSmaller, ToggleLog, ToggleSidebar};
+use app::{
+    Dirigent, Dismiss, FocusComposer, NewThread, Quit, TextBigger, TextReset, TextSmaller, ToggleLog, TogglePerformance, ToggleSidebar,
+};
 use cache::Cache;
 use dirigent_protocol::release;
 use dirigent_service::hosts;
@@ -100,6 +103,7 @@ fn main() {
             KeyBinding::new("secondary-+", TextBigger, Some(app::KEY_CONTEXT)),
             KeyBinding::new("secondary--", TextSmaller, Some(app::KEY_CONTEXT)),
             KeyBinding::new("secondary-0", TextReset, Some(app::KEY_CONTEXT)),
+            KeyBinding::new("secondary-shift-p", TogglePerformance, Some(app::KEY_CONTEXT)),
             KeyBinding::new("enter", onboarding::Continue, Some(onboarding::KEY_CONTEXT)),
         ]);
         // After the input's: in one, the open menu's arrows and Enter win.

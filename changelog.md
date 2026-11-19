@@ -1,5 +1,9 @@
 ## 0.0.12 (draft)
 
+- A performance overlay graphs each frame's time and lists what it went to: `Ctrl+Shift+P`, or Settings > General ([#238])
+
+[#238]: https://forge.sebba.dev/izvir/dirigent/changes/238
+
 ## 0.0.11
 
 Remote hosts that start by themselves and update from the app, visuals in replies, and computer use on Wayland.
