@@ -347,7 +347,7 @@ impl Remote {
             .max_message_size(Some(dirigent_protocol::MAX_MESSAGE))
             .max_frame_size(Some(dirigent_protocol::MAX_MESSAGE));
         let connect = async {
-            let (mut ws, _) = tokio_tungstenite::connect_async_with_config(request, Some(config), false).await?;
+            let (mut ws, _) = tokio_tungstenite::connect_async_with_config(request, Some(config), true).await?;
             while let Some(message) = ws.next().await {
                 let Message::Text(text) = message? else { continue };
                 let Ok(ServerMessage::Hello { version, protocol, .. }) = serde_json::from_str(&text) else { continue };

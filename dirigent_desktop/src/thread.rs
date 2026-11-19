@@ -293,6 +293,7 @@ fn side_panel(this: &Dirigent, actions: AnyElement, cx: &mut Context<Dirigent>) 
         div()
             .id("orchestra")
             .overflow_y_scroll()
+            .track_scroll(&this.lineage_scroll)
             .px_2()
             .pb_2()
             .when(log.is_some(), |d| d.flex_shrink_0().max_h(relative(0.5)).border_b_1().border_color(rgba(theme::t().line_soft)))
@@ -1294,7 +1295,7 @@ fn stats_card(t: &OpenThread) -> AnyElement {
 
 pub fn render_item(this: &mut Dirigent, ix: usize, cx: &mut Context<Dirigent>) -> AnyElement {
     let Pane::Thread(t) = &this.pane else { return div().into_any() };
-    let live = live_work(this);
+    let live = live_key(this);
     let now = this.clock;
     let fonts = this.fonts.clone();
     let blobs = &this.blobs;
@@ -1305,7 +1306,7 @@ pub fn render_item(this: &mut Dirigent, ix: usize, cx: &mut Context<Dirigent>) -
     let idle = !this.is_running() && t.rewound.is_none();
     let mut col = div().w_full().max_w(u(theme::COLUMN)).flex().flex_col();
     if ix < t.timeline.items.len() {
-        if live.as_ref().is_none_or(|(k, _)| *k != ix) {
+        if live != Some(ix) {
             let editing = t.editing.as_ref().is_some_and(|e| t.timeline.entry_id(ix) == Some(e.entry_id.as_str()));
             col = col.child(if editing {
                 edit_bubble(this, bubble, &fonts, cx).into_any()
@@ -1318,7 +1319,7 @@ pub fn render_item(this: &mut Dirigent, ix: usize, cx: &mut Context<Dirigent>) -
         for text in echo(PromptMode::Prompt) {
             col = col.child(user_bubble(text, &[], blobs, TAIL, t, bubble, false, &fonts, keys, cx));
         }
-        if let Some((key, work)) = live {
+        if let Some((key, work)) = live_work(this) {
             col = col.child(work_block(&work, key, true, busy, t, bubble, blobs, now, &fonts, keys, cx));
             if let Some(text) = work.latest_text().filter(|r| !r.trim().is_empty()) {
                 col = col.child(reply_block(text, TAIL, t, blobs, &fonts, keys, cx));
@@ -1350,19 +1351,20 @@ fn work_started(this: &Dirigent, t: &OpenThread) -> i64 {
     began.max(cut.unwrap_or(0))
 }
 
+fn live_key(this: &Dirigent) -> Option<usize> {
+    let Pane::Thread(t) = &this.pane else { return None };
+    let live = this.is_running() || !t.streaming.echo.is_empty() || !t.streaming.answers.is_empty();
+    live.then(|| t.timeline.open_work().unwrap_or(TAIL))
+}
+
 fn live_work(this: &Dirigent) -> Option<(usize, Work)> {
     let Pane::Thread(t) = &this.pane else { return None };
-    if !this.is_running() && t.streaming.echo.is_empty() && t.streaming.answers.is_empty() {
-        return None;
-    }
-    let (key, mut work) = match t.timeline.open_work() {
-        Some(i) => match &t.timeline.items[i] {
-            Item::Work(w) => (i, w.clone()),
-            _ => (TAIL, Work::default()),
-        },
-        None => {
+    let key = live_key(this)?;
+    let mut work = match t.timeline.items.get(key) {
+        Some(Item::Work(w)) => w.clone(),
+        _ => {
             let started = if t.streaming.echo.is_empty() { work_started(this, t) } else { this.clock };
-            (TAIL, Work { model: this.model.clone(), effort: this.effort.clone(), started, ..Default::default() })
+            Work { model: this.model.clone(), effort: this.effort.clone(), started, ..Default::default() }
         }
     };
     work.steps.extend(t.streaming.live_steps());

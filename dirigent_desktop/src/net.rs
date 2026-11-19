@@ -151,7 +151,7 @@ async fn connect(host: &Host) -> Result<WebSocket> {
         request.headers_mut().insert(AUTHORIZATION, format!("Bearer {bearer}").parse()?);
     }
     let config = WebSocketConfig::default().max_frame_size(Some(MAX_MESSAGE)).max_message_size(Some(MAX_MESSAGE));
-    match tokio_tungstenite::connect_async_with_config(request, Some(config), false).await {
+    match tokio_tungstenite::connect_async_with_config(request, Some(config), true).await {
         Ok((ws, _)) => Ok(ws),
         Err(tokio_tungstenite::tungstenite::Error::Http(res)) => {
             let body = res.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();

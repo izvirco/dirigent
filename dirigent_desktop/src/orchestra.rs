@@ -4,12 +4,15 @@ use crate::menu::Side;
 use crate::theme::{self, Status, text, u};
 use crate::thread::{self, duration, elapsed};
 use dirigent_protocol::{Spend, ThreadSummary};
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, rgba};
+use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, canvas, div, prelude::*, rgba};
 use std::collections::HashSet;
+use std::ops::Range;
 
 const ROW: f32 = 30.;
 const FOLD_ROW: f32 = 20.;
 const INDENT: f32 = 16.;
+const GAP: f32 = 2.;
+const PAD: f32 = 8.;
 
 pub struct LineageNode<'a> {
     pub line: Line<'a>,
@@ -77,14 +80,64 @@ pub fn tree(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<Div> {
     let nodes = this.lineage(host, id)?;
     let Line::Thread(root) = nodes[0].line else { return None };
     let total = this.host(host).map(|h| spend(&h.threads, root)).unwrap_or_default();
-    let rows: Vec<AnyElement> = nodes
+    let heights: Vec<f32> = nodes.iter().map(|n| if matches!(n.line, Line::Thread(_)) { ROW } else { FOLD_ROW }).collect();
+    let (scrolled, viewport) = (-this.lineage_scroll.offset().y, this.lineage_scroll.bounds().size.height);
+    let laid_out = (viewport > gpui::px(0.)).then(|| f32::from(viewport) / theme::zoom());
+    let shown = in_view(&heights, f32::from(scrolled) / theme::zoom(), laid_out);
+    let rows: Vec<AnyElement> = nodes[shown.rows.clone()]
         .iter()
         .map(|n| match n.line {
             Line::Thread(t) => thread_row(host, t, n.depth, t.id == id, this, cx),
             Line::Archived { parent, count, open } => fold_row(parent, count, open, n.depth, cx),
         })
         .collect();
-    Some(div().flex().flex_col().gap(u(2.)).pt_2().children(rows).when(total != Spend::default(), |d| d.child(spend_line(total))))
+    let space = |height: f32| div().h(u(height)).flex_shrink_0();
+    let scroll = this.lineage_scroll.clone();
+    let repick_if_resized = canvas(
+        move |_, window, _| {
+            if scroll.bounds().size.height != viewport {
+                window.request_animation_frame();
+            }
+        },
+        |_, _, _, _| {},
+    );
+    let column = div().relative().flex().flex_col().gap(u(GAP)).pt(u(PAD));
+    Some(
+        column
+            .children(shown.above.map(space))
+            .children(rows)
+            .children(shown.below.map(space))
+            .when(total != Spend::default(), |d| d.child(spend_line(total)))
+            .child(repick_if_resized.absolute().size_0()),
+    )
+}
+
+#[derive(Debug, PartialEq)]
+struct InView {
+    rows: Range<usize>,
+    above: Option<f32>,
+    below: Option<f32>,
+}
+
+fn in_view(heights: &[f32], scrolled: f32, viewport: Option<f32>) -> InView {
+    let Some(viewport) = viewport else { return InView { rows: 0..heights.len(), above: None, below: None } };
+    let mut tops = Vec::with_capacity(heights.len());
+    let mut y = PAD;
+    for h in heights {
+        tops.push(y);
+        y += h + GAP;
+    }
+    // An offset from before the column got shorter: gpui pulls it back as it lays this out.
+    let scrolled = scrolled.clamp(0., (y - viewport).max(0.));
+    let top = scrolled - 2. * ROW;
+    let bottom = scrolled + viewport + 2. * ROW;
+    let start = (0..heights.len()).find(|&i| tops[i] + heights[i] >= top).unwrap_or(heights.len());
+    let end = (start..heights.len()).find(|&i| tops[i] > bottom).unwrap_or(heights.len());
+    InView {
+        above: (start > 0).then(|| tops[start] - PAD - GAP),
+        below: (end < heights.len()).then(|| y - GAP - tops[end]),
+        rows: start..end,
+    }
 }
 
 fn thread_row(host: &str, t: &ThreadSummary, depth: usize, selected: bool, this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
@@ -261,6 +314,29 @@ mod tests {
                 format!("{}{line}", " ".repeat(n.depth))
             })
             .collect()
+    }
+
+    #[test]
+    fn only_the_rows_in_view_are_built() {
+        let column = [vec![ROW; 20], vec![FOLD_ROW], vec![ROW; 40]].concat();
+        let pitch = ROW + GAP;
+        let all = InView { rows: 0..61, above: None, below: None };
+        assert_eq!(in_view(&column, 0., None), all);
+        assert_eq!(in_view(&column, 0., Some(5000.)), all);
+        assert_eq!(in_view(&[], 40., Some(300.)), InView { rows: 0..0, above: None, below: None });
+
+        let whole = PAD + column.iter().sum::<f32>() + GAP * 60.;
+        for scrolled in [0., 10., 300., 640., 655., 1200., whole, 1e6] {
+            let shown = in_view(&column, scrolled, Some(300.));
+            let rows: f32 = column[shown.rows.clone()].iter().map(|h| h + GAP).sum::<f32>() - GAP;
+            let spacers = shown.above.map_or(0., |h| h + GAP) + shown.below.map_or(0., |h| h + GAP);
+            assert_eq!(PAD + spacers + rows, whole, "scrolled {scrolled}");
+            assert!(shown.rows.len() <= 15, "scrolled {scrolled}: {:?}", shown.rows);
+            let first = (scrolled.min(whole - 300.) / pitch) as usize;
+            assert!(shown.rows.contains(&first) && shown.rows.contains(&(first + 9).min(60)), "scrolled {scrolled}: {:?}", shown.rows);
+        }
+        assert_eq!(in_view(&column, 0., Some(300.)), InView { rows: 0..12, above: None, below: Some(49. * pitch - GAP - 10.) });
+        assert_eq!(in_view(&column, 10. * pitch, Some(300.)).above, Some(7. * pitch - GAP));
     }
 
     #[test]

@@ -48,15 +48,15 @@ pub async fn serve(svc: Arc<Service>, listeners: Vec<(TcpListener, Option<Arc<Ga
 #[cfg(target_os = "linux")]
 const NOTSENT_LOWAT: u32 = 128 << 10;
 
-#[cfg(target_os = "linux")]
 fn tune(tcp: &mut TcpStream) {
+    if let Err(e) = tcp.set_nodelay(true) {
+        warn!("set TCP_NODELAY: {e}");
+    }
+    #[cfg(target_os = "linux")]
     if let Err(e) = socket2::SockRef::from(&*tcp).set_tcp_notsent_lowat(NOTSENT_LOWAT) {
         warn!("set TCP_NOTSENT_LOWAT: {e}");
     }
 }
-
-#[cfg(not(target_os = "linux"))]
-fn tune(_: &mut TcpStream) {}
 
 #[derive(Clone)]
 pub struct Conn {

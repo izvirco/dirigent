@@ -13,7 +13,7 @@ pub fn line(key: usize, text: String) -> AnyElement {
     div()
         .min_w_0()
         .truncate()
-        .with_animation(("working", key), Animation::new(cycle).repeat_synced(), move |d, v| {
+        .with_animation(("working", key), Animation::new(cycle).repeat_synced().with_max_fps(theme::AMBIENT_FPS), move |d, v| {
             let s = v * 2. * (PASS + WAIT);
             let (back, s) = if s < PASS + WAIT { (false, s) } else { (true, s - PASS - WAIT) };
             let front = -EDGE + (n + 2. * EDGE) * (s / PASS).min(1.);
