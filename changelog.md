@@ -1,3 +1,5 @@
+## 0.0.12 (draft)
+
 ## 0.0.11
 
 Remote hosts that start by themselves and update from the app, visuals in replies, and computer use on Wayland.
