@@ -1,8 +1,14 @@
 ## 0.0.12 (draft)
 
 - A performance overlay graphs each frame's time and lists what it went to: `Ctrl+Shift+P`, or Settings > General ([#238])
+- Opening a thread doesn't wait for jj to check every workspace on its host: 3 to 9 seconds with 60 sub-agents ([#239])
+- A host answers while it asks jj or git for a checkout's status, and the app asks for it far less often ([#239])
+- While agents work the window draws about 20 frames a second, not the display's rate ([#239])
+- A host sends its thread list at most 10 times a second for what agents write, not with every entry ([#239])
+- Streamed text arrives as it is written, not in batches 40 ms apart ([#239])
 
 [#238]: https://forge.sebba.dev/izvir/dirigent/changes/238
+[#239]: https://forge.sebba.dev/izvir/dirigent/changes/239
 
 ## 0.0.11
 

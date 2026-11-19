@@ -4,6 +4,7 @@ use anyhow::Result;
 use dirigent_protocol::transcript::Entry;
 use dirigent_protocol::{ModelInfo, Project, ThreadSummary};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const SCHEMA: &str = "
@@ -72,6 +73,7 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Re
 
 pub struct Cache {
     conn: Connection,
+    listed: HashMap<String, Vec<ThreadSummary>>,
 }
 
 impl Cache {
@@ -81,6 +83,7 @@ impl Cache {
         }
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         Self::init(conn)
     }
 
@@ -94,10 +97,11 @@ impl Cache {
         for (table, column, decl) in COLUMNS {
             ensure_column(&conn, table, column, decl)?;
         }
-        Ok(Self { conn })
+        Ok(Self { conn, listed: HashMap::new() })
     }
 
-    pub fn remove_host(&self, host: &str) -> Result<()> {
+    pub fn remove_host(&mut self, host: &str) -> Result<()> {
+        self.listed.remove(host);
         for table in HOST_TABLES {
             self.conn.execute(&format!("DELETE FROM {table} WHERE host = ?1"), [host])?;
         }
@@ -105,6 +109,7 @@ impl Cache {
     }
 
     pub fn rename_host(&mut self, old: &str, new: &str) -> Result<()> {
+        self.listed.clear();
         let tx = self.conn.transaction()?;
         for table in HOST_TABLES {
             tx.execute(&format!("DELETE FROM {table} WHERE host = ?1"), [new])?;
@@ -206,22 +211,58 @@ impl Cache {
     }
 
     pub fn set_threads(&mut self, host: &str, threads: &[ThreadSummary]) -> Result<()> {
+        let before = self.listed.remove(host);
+        let known: HashMap<&str, &ThreadSummary> = before.iter().flatten().map(|t| (t.id.as_str(), t)).collect();
+        let listed: HashSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
+        let gone: Vec<&str> = known.keys().copied().filter(|id| !listed.contains(id)).collect();
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM threads WHERE host = ?1", [host])?;
-        for t in threads {
-            tx.execute(
-                "INSERT INTO threads (host, id, project_id, cwd, name, model, thinking_level, created_at, updated_at, entry_count, archived, last_run_ms, workspace, parent_id, snoozed, prompted_at, pinned, seen_at, pinned_entries, spend, forked_from)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
-                params![host, t.id, t.project_id, t.cwd, t.name, t.model, t.effort, t.created_at, t.updated_at, t.entry_count as i64, t.archived, t.last_run_ms, t.workspace, t.parent_id, t.snoozed, t.prompted_at, t.pinned, t.seen_at, serde_json::to_string(&t.pinned_entries)?, serde_json::to_string(&t.spend)?, t.forked_from.as_ref().map(serde_json::to_string).transpose()?],
-            )?;
+        if before.is_none() {
+            tx.execute("DELETE FROM threads WHERE host = ?1", [host])?;
         }
-        for table in PER_THREAD {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE host = ?1 AND thread_id NOT IN (SELECT id FROM threads WHERE host = ?1)"),
-                [host],
+        for id in &gone {
+            tx.execute("DELETE FROM threads WHERE host = ?1 AND id = ?2", [host, id])?;
+        }
+        {
+            let mut put = tx.prepare(
+                "INSERT OR REPLACE INTO threads (host, id, project_id, cwd, name, model, thinking_level, created_at, updated_at, entry_count, archived, last_run_ms, workspace, parent_id, snoozed, prompted_at, pinned, seen_at, pinned_entries, spend, forked_from)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
             )?;
+            for t in threads.iter().filter(|t| known.get(t.id.as_str()).is_none_or(|k| k != t)) {
+                put.execute(params![
+                    host,
+                    t.id,
+                    t.project_id,
+                    t.cwd,
+                    t.name,
+                    t.model,
+                    t.effort,
+                    t.created_at,
+                    t.updated_at,
+                    t.entry_count as i64,
+                    t.archived,
+                    t.last_run_ms,
+                    t.workspace,
+                    t.parent_id,
+                    t.snoozed,
+                    t.prompted_at,
+                    t.pinned,
+                    t.seen_at,
+                    serde_json::to_string(&t.pinned_entries)?,
+                    serde_json::to_string(&t.spend)?,
+                    t.forked_from.as_ref().map(serde_json::to_string).transpose()?
+                ])?;
+            }
+        }
+        if before.is_none() || !gone.is_empty() {
+            for table in PER_THREAD {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE host = ?1 AND thread_id NOT IN (SELECT id FROM threads WHERE host = ?1)"),
+                    [host],
+                )?;
+            }
         }
         tx.commit()?;
+        self.listed.insert(host.to_owned(), threads.to_vec());
         Ok(())
     }
 
@@ -538,6 +579,29 @@ mod tests {
         assert!(cache.take_legacy_pins("h").unwrap().is_empty());
         assert_eq!(cache.take_legacy_seen("h").unwrap(), vec![("t".to_owned(), 5)]);
         assert!(cache.take_legacy_seen("h").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_later_list_replaces_the_one_before() {
+        let mut cache = Cache::in_memory().unwrap();
+        cache.set_threads("h", &[thread("same"), thread("renamed"), thread("gone")]).unwrap();
+        let entry =
+            Entry { seq: 0, id: "e".into(), parent_id: None, at: 0, body: dirigent_protocol::transcript::Body::User { content: vec![] } };
+        for id in ["same", "gone"] {
+            cache.add_entry("h", id, &entry).unwrap();
+        }
+
+        let mut renamed = thread("renamed");
+        renamed.name = Some("a name".into());
+        let mut list = [thread("new"), renamed, thread("same")];
+        cache.set_threads("h", &list).unwrap();
+
+        let mut cached = cache.threads("h").unwrap();
+        cached.sort_by(|a, b| a.id.cmp(&b.id));
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(cached, list);
+        assert_eq!(cache.entries("h", "same").unwrap().len(), 1);
+        assert!(cache.entries("h", "gone").unwrap().is_empty());
     }
 
     #[test]

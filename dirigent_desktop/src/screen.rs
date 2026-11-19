@@ -207,12 +207,13 @@ impl Dirigent {
         }
     }
 
-    pub fn on_screen_event(&mut self, host: &str, thread_id: &str, event: &Event) {
+    pub fn on_screen_event(&mut self, host: &str, thread_id: &str, event: &Event, cx: &mut Context<Self>) {
         if let (Pane::Thread(t), Event::Screen { frame, action, cursor, desktop }) = (&mut self.pane, event)
             && t.host == host
             && t.id == thread_id
         {
             t.screen.get_or_insert_with(Screen::new).step(*frame, action.as_deref(), *cursor, *desktop);
+            cx.notify();
         }
     }
 

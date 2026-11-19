@@ -254,6 +254,10 @@ impl Status {
     }
 }
 
+/// Frames a second for an animation that only says something is going on (a working line's
+/// sweep, a title being written).
+pub const AMBIENT_FPS: f32 = 20.;
+
 pub fn pin_mark() -> Svg {
     icon("pin", t().warn).size(u(12.))
 }
@@ -263,10 +267,8 @@ pub fn title_text(id: impl Into<ElementId>, title: impl Into<SharedString>, gene
     if !generating {
         return text.into_any_element();
     }
-    text.with_animation(id, Animation::new(Duration::from_millis(1600)).repeat().with_easing(pulsating_between(0.3, 1.)), |d, v| {
-        d.opacity(v)
-    })
-    .into_any_element()
+    let pulse = Animation::new(Duration::from_millis(1600)).repeat().with_easing(pulsating_between(0.3, 1.)).with_max_fps(AMBIENT_FPS);
+    text.with_animation(id, pulse, |d, v| d.opacity(v)).into_any_element()
 }
 
 pub fn mix(a: u32, b: u32, k: f32) -> Hsla {

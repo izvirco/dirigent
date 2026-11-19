@@ -431,6 +431,7 @@ pub struct Dirigent {
     pub collapsed: HashSet<Section>,
     pub inbox_scroll: ScrollHandle,
     pub workpool_scroll: ScrollHandle,
+    pub lineage_scroll: ScrollHandle,
     pub log_width: f32,
     pub log_on: bool,
     pub panel_hidden: Option<PanelPart>,
@@ -609,6 +610,7 @@ impl Dirigent {
             collapsed,
             inbox_scroll: ScrollHandle::new(),
             workpool_scroll: ScrollHandle::new(),
+            lineage_scroll: ScrollHandle::new(),
             log_width,
             log_on: false,
             panel_hidden,
@@ -1051,14 +1053,18 @@ impl Dirigent {
                         self.net.send(&host, ClientMessage::MarkSeen { id, thread_id, updated_at });
                     }
                 }
+                cx.notify();
             }
             Incoming::Message { host, msg } => self.on_server_message(host, *msg, cx),
         }
         self.resume_open_folder(cx);
-        cx.notify();
     }
 
     fn on_server_message(&mut self, host: String, msg: ServerMessage, cx: &mut Context<Self>) {
+        let redraws_itself = matches!(msg, ServerMessage::Entry { .. } | ServerMessage::Event { .. });
+        if !redraws_itself {
+            cx.notify();
+        }
         match msg {
             ServerMessage::Hello { service_id, .. } => {
                 if let Some(h) = self.host_mut(&host) {
@@ -1159,7 +1165,11 @@ impl Dirigent {
                         }
                         self.mark_seen(&host, &id);
                         self.sync_asks(cx);
-                        self.request_thread_vcs(&host, &id);
+                        for dir in self.thread_dirs(&host, &id) {
+                            if over || self.vcs_of(&host, &dir).is_none() {
+                                self.request_vcs(&host, &dir);
+                            }
+                        }
                     } else {
                         self.show(Pane::Inbox, cx);
                     }
@@ -1351,6 +1361,7 @@ impl Dirigent {
                     && t.host == host
                     && t.id == thread_id
                 {
+                    cx.notify();
                     let folded_by_snapshot = t.entries.last().is_some_and(|e| entry.seq <= e.seq);
                     if folded_by_snapshot {
                         if matches!(entry.body, Body::Assistant(_)) && !t.streaming.steps.is_empty() {
@@ -1394,8 +1405,9 @@ impl Dirigent {
                     }
                     Event::Titled if !self.retitling(&host, &thread_id) => {
                         self.titling.remove(&(host.clone(), thread_id.clone()));
+                        cx.notify();
                     }
-                    Event::Screen { .. } => return self.on_screen_event(&host, &thread_id, &event),
+                    Event::Screen { .. } => return self.on_screen_event(&host, &thread_id, &event, cx),
                     _ => {}
                 }
                 if let Pane::Thread(t) = &mut self.pane
@@ -1403,6 +1415,7 @@ impl Dirigent {
                     && t.id == thread_id
                     && t.streaming.apply(&event, now_ms())
                 {
+                    cx.notify();
                     t.new_output |= !t.list.is_following_tail();
                     let tail = t.timeline.items.len();
                     t.list.remeasure_items(tail..tail + 1);
@@ -1561,12 +1574,15 @@ impl Dirigent {
         self.net.send(host, ClientMessage::VcsStatus { id, path: path.to_owned() });
     }
 
-    fn request_thread_vcs(&mut self, host: &str, id: &str) {
-        let Some(s) = self.summary(host, id) else { return };
+    fn thread_dirs(&self, host: &str, id: &str) -> Vec<String> {
+        let Some(s) = self.summary(host, id) else { return vec![] };
         let workspace = s.workspace.clone().filter(|_| !s.workspace_missing);
-        let paths: Vec<String> = self.project_path(host, s).into_iter().chain(workspace).collect();
-        for p in paths {
-            self.request_vcs(host, &p);
+        self.project_path(host, s).into_iter().chain(workspace).collect()
+    }
+
+    fn request_thread_vcs(&mut self, host: &str, id: &str) {
+        for dir in self.thread_dirs(host, id) {
+            self.request_vcs(host, &dir);
         }
     }
 
