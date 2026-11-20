@@ -52,9 +52,8 @@ impl Islands {
         }
     }
 
-    pub fn element(&self, part: Part, reuse_frame: bool) -> AnyElement {
-        let view = self.of(part).clone();
-        if reuse_frame { view.cached(StyleRefinement::default().size_full()).into_any_element() } else { view.into_any_element() }
+    pub fn element(&self, part: Part) -> AnyElement {
+        self.of(part).clone().cached(StyleRefinement::default().size_full()).into_any_element()
     }
 
     pub fn id(&self, part: Part) -> gpui::EntityId {

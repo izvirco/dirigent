@@ -320,6 +320,9 @@ impl State {
         let had = r.frames.len();
         r.frames.extend(r.sealer.push_entries(r.collector.collect_unseen().entries).iter().filter_map(Frame::of));
         let shown = r.frames.len() - had;
+        if shown == 0 {
+            return Overlay::Current;
+        }
         r.drawn += shown as u64;
         let mut bench = this.bench.as_mut().filter(|b| b.steps > 0);
         if let Some(bench) = &mut bench {
@@ -345,7 +348,7 @@ impl State {
                 sum.calls += spent.calls;
             }
             let now = Instant::now();
-            let due = shown > 0 && now.duration_since(r.table_at) >= TABLE_EVERY;
+            let due = now.duration_since(r.table_at) >= TABLE_EVERY;
             if due {
                 r.table = Table::of(&r.frames, &s.names, now);
                 r.table_at = now;

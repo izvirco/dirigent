@@ -1,6 +1,7 @@
 use crate::app::{Dirigent, Menu};
 use crate::icons::icon;
 use crate::input::{self, TextInput};
+use crate::island::Part;
 use crate::theme::{self, text, u};
 use gpui::{
     Anchor, AnyElement, App, AvailableSpace, Context, Div, ElementId, Entity, Global, KeyBinding, Pixels, Point, ScrollHandle,
@@ -32,11 +33,20 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 
 type Action = Rc<dyn Fn(&mut Dirigent, &mut Window, &mut Context<Dirigent>)>;
 
+#[derive(Clone, Copy, PartialEq, Default)]
+pub enum Renderer {
+    #[default]
+    Window,
+    Part(Part),
+}
+
 #[derive(Default)]
 pub struct Nav {
     menu: Option<Menu>,
     cursor: Option<usize>,
     by_mouse: bool,
+    rendering: Renderer,
+    stops_of: Option<Renderer>,
     stops: Vec<Stop>,
     selected: Option<usize>,
     results_start: Option<usize>,
@@ -56,15 +66,23 @@ struct Stop {
 }
 
 impl Nav {
-    pub fn begin(menu: Option<&Menu>, cx: &mut App) {
+    pub fn begin(renderer: Renderer, menu: Option<&Menu>, cx: &mut App) {
         let nav = cx.default_global::<Nav>();
         if nav.menu.as_ref() != menu {
             *nav = Nav { menu: menu.cloned(), ..Default::default() };
         }
-        nav.stops.clear();
-        nav.selected = None;
-        nav.results_start = None;
-        nav.claimed = 0;
+        nav.rendering = renderer;
+        nav.forget_stops_of(renderer);
+    }
+
+    fn forget_stops_of(&mut self, renderer: Renderer) {
+        if self.stops_of == Some(renderer) {
+            self.stops_of = None;
+            self.stops.clear();
+            self.selected = None;
+            self.results_start = None;
+            self.claimed = 0;
+        }
     }
 
     pub fn restart(cx: &mut App) {
@@ -166,6 +184,7 @@ pub fn header_stop(
 
 fn add(el: Stateful<Div>, header: bool, action: Action, cx: &mut Context<Dirigent>) -> Stateful<Div> {
     let nav = cx.default_global::<Nav>();
+    nav.stops_of = Some(nav.rendering);
     let i = nav.stops.len();
     let lit = nav.cursor.or(nav.results_start) == Some(i);
     let scroll = if nav.in_results { nav.results_scroll.clone() } else { nav.popup_scroll.clone() };
@@ -389,6 +408,19 @@ mod tests {
             nav.stops.push(Stop { action, header: i < headers, scroll: ScrollHandle::new(), span: None });
         }
         nav
+    }
+
+    #[test]
+    fn a_render_forgets_only_the_stops_it_registered_last_time() {
+        let sidebar = Renderer::Part(Part::Sidebar);
+        let mut n = nav(0, 2, None);
+        n.stops_of = Some(sidebar);
+        n.cursor = Some(1);
+        n.forget_stops_of(Renderer::Part(Part::Pane));
+        n.forget_stops_of(Renderer::Window);
+        assert_eq!(n.lit(), Some(1));
+        n.forget_stops_of(sidebar);
+        assert_eq!(n.stops.len(), 0);
     }
 
     #[test]

@@ -1365,45 +1365,8 @@ impl Dirigent {
             }
             ServerMessage::Entry { thread_id, entry } => {
                 if self.open().is_some_and(|t| t.host == host && t.id == thread_id) {
+                    self.take_entry(entry, cx);
                     self.redraw_thread(cx);
-                }
-                if let Pane::Thread(t) = &mut self.pane
-                    && t.host == host
-                    && t.id == thread_id
-                {
-                    let folded_by_snapshot = t.entries.last().is_some_and(|e| entry.seq <= e.seq);
-                    if folded_by_snapshot {
-                        if matches!(entry.body, Body::Assistant(_)) && !t.streaming.steps.is_empty() {
-                            t.streaming.steps.clear();
-                            let tail = t.timeline.items.len();
-                            t.list.remeasure_items(tail..tail + 1);
-                            if t.log.is_some() {
-                                t.log_list.remeasure();
-                            }
-                        }
-                        return;
-                    }
-                    let n = t.timeline.items.len();
-                    let changed = t.fold(entry);
-                    let m = t.timeline.items.len();
-                    if t.log == Some(thread::TAIL) {
-                        t.log = Some(t.timeline.open_work().unwrap_or(thread::TAIL));
-                    }
-                    if m > n {
-                        t.list.splice(n..n, m - n);
-                    } else if m < n {
-                        t.list.splice(m..n, 0);
-                    }
-                    if let Some(c) = changed {
-                        t.list.remeasure_items(c..n.min(m));
-                    }
-                    t.new_output |= (m != n || changed.is_some()) && !t.list.is_following_tail();
-                    t.list.remeasure_items(m..m + 1);
-                    if t.log.is_some() {
-                        t.log_list.remeasure();
-                    }
-                    self.end_stale_edit(cx);
-                    self.fetch_blobs();
                 }
             }
             ServerMessage::Event { thread_id, event } => {
@@ -1437,6 +1400,43 @@ impl Dirigent {
                 }
             }
         }
+    }
+
+    fn take_entry(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        let Pane::Thread(t) = &mut self.pane else { return };
+        let folded_by_snapshot = t.entries.last().is_some_and(|e| entry.seq <= e.seq);
+        if folded_by_snapshot {
+            if matches!(entry.body, Body::Assistant(_)) && !t.streaming.steps.is_empty() {
+                t.streaming.steps.clear();
+                let tail = t.timeline.items.len();
+                t.list.remeasure_items(tail..tail + 1);
+                if t.log.is_some() {
+                    t.log_list.remeasure();
+                }
+            }
+            return;
+        }
+        let n = t.timeline.items.len();
+        let changed = t.fold(entry);
+        let m = t.timeline.items.len();
+        if t.log == Some(thread::TAIL) {
+            t.log = Some(t.timeline.open_work().unwrap_or(thread::TAIL));
+        }
+        if m > n {
+            t.list.splice(n..n, m - n);
+        } else if m < n {
+            t.list.splice(m..n, 0);
+        }
+        if let Some(c) = changed {
+            t.list.remeasure_items(c..n.min(m));
+        }
+        t.new_output |= (m != n || changed.is_some()) && !t.list.is_following_tail();
+        t.list.remeasure_items(m..m + 1);
+        if t.log.is_some() {
+            t.log_list.remeasure();
+        }
+        self.end_stale_edit(cx);
+        self.fetch_blobs();
     }
 
     pub fn show(&mut self, pane: Pane, cx: &mut Context<Self>) {
@@ -2287,18 +2287,23 @@ impl Dirigent {
     }
 
     pub fn island(&self, part: Part) -> AnyElement {
-        self.islands.element(part, !self.menu_or_setup_takes_every_part_every_frame())
+        self.islands.element(part)
     }
 
-    fn menu_or_setup_takes_every_part_every_frame(&self) -> bool {
-        self.menu.is_some() || self.onboarding.is_some()
+    fn take_drawn_frames(&self, cx: &mut Context<Self>) {
+        if self.perf.take_drawn_frames(self.config.performance_overlay, cx) == perf::Overlay::Stale {
+            // After this frame: it is being drawn, and takes no notification.
+            let perf = self.islands.id(Part::Perf);
+            cx.defer(move |cx| cx.notify(perf));
+        }
     }
 
     pub fn redraw(&self, part: Part, cx: &mut Context<Self>) {
         self.islands.redraw(part, cx);
     }
 
-    fn redraw_thread(&self, cx: &mut Context<Self>) {
+    fn redraw_thread(&mut self, cx: &mut Context<Self>) {
+        self.settle_panel();
         self.redraw(Part::Pane, cx);
         self.redraw(Part::Panel, cx);
     }
@@ -2307,7 +2312,7 @@ impl Dirigent {
         self.last_input.get().elapsed() >= AT_REST_AFTER_INPUT
     }
 
-    fn redraw_parts_that_count_a_running_thread(&self, cx: &mut Context<Self>) {
+    fn redraw_parts_that_count_a_running_thread(&mut self, cx: &mut Context<Self>) {
         if self.hosts.iter().any(|h| h.threads.iter().any(|t| t.running())) {
             self.redraw(Part::Sidebar, cx);
         }
@@ -2324,6 +2329,8 @@ impl Dirigent {
     }
 
     pub fn render_part(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.take_drawn_frames(cx);
+        menu::Nav::begin(menu::Renderer::Part(part), self.menu.as_ref(), cx);
         match part {
             Part::Sidebar => sidebar::content(self, cx).into_any_element(),
             Part::Pane => {
@@ -4384,16 +4391,12 @@ impl Render for Dirigent {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // gpui's spacing (`p_2`, `gap_1`, ...) is in rems: 16px, zoomed like every `u` size.
         window.set_rem_size(u(16.));
-        if self.perf.take_drawn_frames(self.config.performance_overlay, cx) == perf::Overlay::Stale {
-            // After this frame: it is being drawn, and takes no notification.
-            let perf = self.islands.id(Part::Perf);
-            cx.defer(move |cx| cx.notify(perf));
-        }
+        self.take_drawn_frames(cx);
         self.selection.forget_laid(Doc::Changelog);
         if !self.panel_open() {
             self.selection.forget_laid(Doc::Log);
         }
-        menu::Nav::begin(self.menu.as_ref(), cx);
+        menu::Nav::begin(menu::Renderer::Window, self.menu.as_ref(), cx);
         self.settle_panel();
         self.sync_screen(cx);
         self.field.want = self.field_spec(window);
