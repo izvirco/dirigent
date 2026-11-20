@@ -56,6 +56,15 @@ use gpui::{App, AppContext, Focusable, Keystroke, QuitMode, TitlebarOptions, Win
 use gpui_platform::application;
 
 fn main() {
+    // gpui-fast can keep a list's rows over a scroll and only paint them again. Not for this
+    // app yet: a frame that renders the thread again paints twice with it (17.6 ms against
+    // 11.4 with every part drawn), and text blocks say where they are as they paint, which
+    // kept rows do not, so a selection would lose them. gpui-fast reads this once per
+    // window and has no other switch.
+    if std::env::var_os("GPUI_SCROLL_LAYERS").is_none() {
+        // SAFETY: the first statement of `main`, before any other thread exists.
+        unsafe { std::env::set_var("GPUI_SCROLL_LAYERS", "0") };
+    }
     let operands = match dirigent_service::init_dirs() {
         Ok(operands) => operands,
         Err(e) => {

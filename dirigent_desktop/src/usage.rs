@@ -1123,7 +1123,7 @@ fn monotone_cubic(pts: &[Point<Pixels>]) -> Vec<(Point<Pixels>, Point<Pixels>, P
         .collect()
 }
 
-fn line_path(pts: &[Point<Pixels>]) -> Option<gpui::Path> {
+fn line_path(pts: &[Point<Pixels>]) -> Option<gpui::Path<Pixels>> {
     let segs = monotone_cubic(pts);
     if segs.is_empty() {
         return None;
@@ -1136,7 +1136,7 @@ fn line_path(pts: &[Point<Pixels>]) -> Option<gpui::Path> {
     p.build().ok()
 }
 
-fn area_path(pts: &[Point<Pixels>], base: Pixels) -> Option<gpui::Path> {
+fn area_path(pts: &[Point<Pixels>], base: Pixels) -> Option<gpui::Path<Pixels>> {
     let segs = monotone_cubic(pts);
     if segs.is_empty() {
         return None;

@@ -433,7 +433,7 @@ pub fn overlay(this: &Dirigent) -> AnyElement {
             let mut x = bounds.right() - w * bars.len() as f32;
             // One layer: gpui then finds one place in the frame's order for the 720 quads,
             // not one for each.
-            window.paint_layer(|window| {
+            window.paint_layer(bounds, |window| {
                 for parts in &bars {
                     let mut y = bounds.bottom();
                     for (part, color) in parts.iter().zip(colors) {

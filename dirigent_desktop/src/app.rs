@@ -2152,6 +2152,10 @@ impl Dirigent {
             t.list.remeasure();
             t.log_list.remeasure();
         }
+        // The theme and the zoom are statics. gpui keeps a view's frame while nothing it read
+        // through an entity changed, and a text input is a view of its own that reads nothing
+        // of this one: no view keeps its frame.
+        cx.refresh_windows();
         cx.notify();
         missing
     }
