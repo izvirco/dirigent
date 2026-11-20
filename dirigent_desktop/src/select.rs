@@ -49,9 +49,7 @@ struct State {
 pub struct Selection(Rc<RefCell<State>>);
 
 impl Selection {
-    /// Call as the part of the window that shows `doc` starts to render: its text blocks
-    /// say where they are as they paint, and the ones of its last render are gone.
-    pub fn begin(&self, doc: Doc) {
+    pub fn forget_laid(&self, doc: Doc) {
         self.0.borrow_mut().laid.retain(|(key, _)| key.doc != doc);
     }
 
@@ -97,8 +95,6 @@ impl Selection {
         s.dragging = true;
     }
 
-    /// Presses at the start of the first block `doc` has on screen, as the mouse would to
-    /// drag from there: what the selection bench does (`perf.rs`). False when it shows none.
     pub fn press_first(&self, doc: Doc) -> bool {
         let first = self.0.borrow().laid.iter().map(|(key, _)| *key).filter(|key| key.doc == doc).min();
         let Some(key) = first else { return false };

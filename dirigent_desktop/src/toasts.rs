@@ -84,7 +84,10 @@ impl Dirigent {
         self.toasts.push(text, thread, now_ms());
         self.toasts.unseen = self.menu != Some(Menu::Toasts);
         cx.notify();
-        // And once more as it leaves the corner: no other change is sure to come by then.
+        Self::redraw_when_toast_leaves_corner(cx);
+    }
+
+    fn redraw_when_toast_leaves_corner(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(TTL_MS as u64 + 50)).await;
             this.update(cx, |_, cx| cx.notify()).ok();

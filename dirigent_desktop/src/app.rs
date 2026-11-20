@@ -60,6 +60,7 @@ const COPIED_TTL: Duration = Duration::from_millis(1200);
 const USAGE_REFRESH_SECS: u64 = 30;
 const PROXY_UPDATE_CHECK_SECS: u64 = 60 * 60;
 const TITLING_TTL: Duration = Duration::from_secs(60);
+const AT_REST_AFTER_INPUT: Duration = Duration::from_secs(3);
 const VISUAL_WAIT: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1751,7 +1752,11 @@ impl Dirigent {
                             _ => {}
                         }
                     }
-                    this.redraw_clocks(cx);
+                    if rested {
+                        cx.notify();
+                    } else {
+                        this.redraw_parts_that_count_a_running_thread(cx);
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -2281,38 +2286,28 @@ impl Dirigent {
         .detach();
     }
 
-    /// The element of the island `part`, filling its parent. While a menu is open or the setup
-    /// runs, no part keeps its frame: both take every frame to draw every part (`menu::Nav`
-    /// lists the open menu's rows as they render, whichever part they are in).
     pub fn island(&self, part: Part) -> AnyElement {
-        self.islands.element(part, self.menu.is_none() && self.onboarding.is_none())
+        self.islands.element(part, !self.menu_or_setup_takes_every_part_every_frame())
     }
 
-    /// Draws `part` again, and no other: for a change that shows nowhere else.
+    fn menu_or_setup_takes_every_part_every_frame(&self) -> bool {
+        self.menu.is_some() || self.onboarding.is_some()
+    }
+
     pub fn redraw(&self, part: Part, cx: &mut Context<Self>) {
         self.islands.redraw(part, cx);
     }
 
-    /// Draws the open thread again, and not the sidebar: for what its host streams, which is
-    /// many messages a second and shows in the thread and its log alone.
     fn redraw_thread(&self, cx: &mut Context<Self>) {
         self.redraw(Part::Pane, cx);
         self.redraw(Part::Panel, cx);
     }
 
-    /// Whether the mouse and the keys have been still for a while.
     fn rested(&self) -> bool {
-        self.last_input.get().elapsed() >= ambient::REST
+        self.last_input.get().elapsed() >= AT_REST_AFTER_INPUT
     }
 
-    /// A second passed. At rest the whole window is drawn again. Under the mouse or the keys
-    /// only the parts are that count a running thread's time, so that a second landing in a
-    /// scroll costs the frame no more than it must: the sidebar for any thread, the thread
-    /// and its side panel for the open one and its lineage.
-    fn redraw_clocks(&self, cx: &mut Context<Self>) {
-        if self.rested() {
-            return cx.notify();
-        }
+    fn redraw_parts_that_count_a_running_thread(&self, cx: &mut Context<Self>) {
         if self.hosts.iter().any(|h| h.threads.iter().any(|t| t.running())) {
             self.redraw(Part::Sidebar, cx);
         }
@@ -2333,7 +2328,7 @@ impl Dirigent {
             Part::Sidebar => sidebar::content(self, cx).into_any_element(),
             Part::Pane => {
                 let _span = perf::span("pane");
-                self.selection.begin(Doc::Thread);
+                self.selection.forget_laid(Doc::Thread);
                 self.settle_jump(window);
                 if let Pane::Thread(t) = &mut self.pane {
                     t.visuals.spec = Some(visual::Spec::new(window.scale_factor(), &self.fonts));
@@ -2345,7 +2340,7 @@ impl Dirigent {
                 .into_any_element()
             }
             Part::Panel => {
-                self.selection.begin(Doc::Log);
+                self.selection.forget_laid(Doc::Log);
                 thread::side_panel(self, cx).into_any_element()
             }
             Part::Perf => perf::overlay(self),
@@ -3738,7 +3733,6 @@ impl Dirigent {
         }
     }
 
-    /// Draws the part again that the selection is in.
     fn redraw_selection(&self, cx: &mut Context<Self>) {
         match self.selection.doc() {
             Some(Doc::Thread) => self.redraw(Part::Pane, cx),
@@ -4287,15 +4281,11 @@ fn track_mouse(cx: &mut Context<Dirigent>) -> impl IntoElement {
     .size_0()
 }
 
-/// Steps a bench before every frame, from outside the views: a scroll is a wheel event over
-/// the thread, which its list takes as it takes the user's, and notifies its part for. A
-/// scroll step only reads the app's state, as nothing of the user's scroll writes it.
 fn drive_bench(app: gpui::WeakEntity<Dirigent>, window: &mut Window) {
     window.on_next_frame(move |window, cx| {
         let Some(this) = app.upgrade() else { return };
         let (perf, overlay, perf_part, viewport) = {
             let this = this.read(cx);
-            // As the wheel and the mouse would: the ambient field holds still.
             this.last_input.set(Instant::now());
             let viewport = match &this.pane {
                 Pane::Thread(t) if !t.timeline.items.is_empty() => Some(t.list.viewport_bounds()),
@@ -4303,9 +4293,7 @@ fn drive_bench(app: gpui::WeakEntity<Dirigent>, window: &mut Window) {
             };
             (this.perf.clone(), this.config.performance_overlay, this.islands.id(Part::Perf), viewport)
         };
-        // The frames so far, before the step: the window's own render may not run for a
-        // frame that only scrolls.
-        if perf.begin_frame(overlay, cx) {
+        if perf.take_drawn_frames(overlay, cx) == perf::Overlay::Stale {
             cx.notify(perf_part);
         }
         let Some(step) = perf.bench_step(viewport.is_some()) else { return };
@@ -4324,8 +4312,8 @@ fn drive_bench(app: gpui::WeakEntity<Dirigent>, window: &mut Window) {
                 };
                 window.dispatch_event(gpui::InputEvent::to_platform_input(wheel), cx);
             }
-            (perf::Step::Select { down }, Some(viewport)) => this.update(cx, |this, cx| {
-                let to = gpui::point(viewport.center().x, viewport.top() + viewport.size.height * down);
+            (perf::Step::Select { viewport_fraction }, Some(viewport)) => this.update(cx, |this, cx| {
+                let to = gpui::point(viewport.center().x, viewport.top() + viewport.size.height * viewport_fraction);
                 if this.selection.press_first(Doc::Thread) {
                     this.drag_selection(to, cx);
                     this.selection.end_drag();
@@ -4333,14 +4321,12 @@ fn drive_bench(app: gpui::WeakEntity<Dirigent>, window: &mut Window) {
                     cx.notify();
                 }
             }),
-            // Nothing to do yet, but frames to keep coming.
             _ => this.update(cx, |_, cx| cx.notify()),
         }
         drive_bench(app, window);
     });
 }
 
-/// Keeps `last_input` at the last time the mouse moved, pressed or scrolled, or a key went down.
 fn note_input(last: Rc<Cell<Instant>>) -> impl IntoElement {
     gpui::canvas(
         |_, _, _| {},
@@ -4398,14 +4384,14 @@ impl Render for Dirigent {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // gpui's spacing (`p_2`, `gap_1`, ...) is in rems: 16px, zoomed like every `u` size.
         window.set_rem_size(u(16.));
-        if self.perf.begin_frame(self.config.performance_overlay, cx) {
+        if self.perf.take_drawn_frames(self.config.performance_overlay, cx) == perf::Overlay::Stale {
             // After this frame: it is being drawn, and takes no notification.
             let perf = self.islands.id(Part::Perf);
             cx.defer(move |cx| cx.notify(perf));
         }
-        self.selection.begin(Doc::Changelog);
+        self.selection.forget_laid(Doc::Changelog);
         if !self.panel_open() {
-            self.selection.begin(Doc::Log);
+            self.selection.forget_laid(Doc::Log);
         }
         menu::Nav::begin(self.menu.as_ref(), cx);
         self.settle_panel();

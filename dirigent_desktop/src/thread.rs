@@ -28,8 +28,6 @@ const MAX_RESULT_CHARS: usize = 20_000;
 const ROW_H: f32 = 22.;
 pub const LOG_WIDTH: f32 = 400.;
 
-/// The pane of a thread or of a draft: the header and the column under it. A thread's side
-/// panel is `side_panel`, an island of its own.
 pub fn render(this: &mut Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Div {
     let pane = div().size_full().flex().flex_col();
     if let Pane::Thread(t) = &mut this.pane
@@ -118,12 +116,10 @@ pub fn render(this: &mut Dirigent, window: &Window, cx: &mut Context<Dirigent>) 
         .min_w_0()
         .child(breadcrumb(project, parent, Some(status), title, pinned, titling, cx))
         .children(branch);
-    // With the side panel open, the actions are in its header.
     let actions = (!panel_open).then(|| header_actions(this, cx)).flatten();
     pane.child(header(crumb, actions).when(panel_open, |d| d.pr_4())).child(column)
 }
 
-/// The open thread's buttons: in the pane's header, or in the side panel's while that is open.
 fn header_actions(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
     let t = this.open()?;
     let (host, id) = (t.host.clone(), t.id.clone());
@@ -278,7 +274,6 @@ fn jump_button(t: &OpenThread, cx: &mut Context<Dirigent>) -> Option<Div> {
     Some(div().absolute().top(-lift).left_0().right_0().h_0().flex().flex_col().items_center().justify_end().child(button))
 }
 
-/// The open thread's side panel: its lineage, and the log of the work it shows.
 pub fn side_panel(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
     let _span = crate::perf::span("side panel");
     let actions = header_actions(this, cx);

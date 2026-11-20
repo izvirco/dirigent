@@ -210,32 +210,23 @@ struct Recording {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
-    /// The thread scrolls, as under the wheel.
     Scroll,
-    /// The same scroll, with every part of the window drawn again every frame: what a frame
-    /// costs that a host's message lands in.
     Redraw,
-    /// A selection is dragged from the top of the thread's viewport to its bottom and back.
     Select,
 }
 
-/// What a bench has the open thread do before its next frame.
-pub enum Step {
-    /// Nothing yet: the thread has no entries, or what its host sends on opening is not in.
-    Wait,
-    Scroll {
-        by: Pixels,
-        whole_window: bool,
-    },
-    /// Drag the selection to this far down the thread's viewport, from 0 to 1.
-    Select {
-        down: f32,
-    },
+#[derive(PartialEq)]
+pub enum Overlay {
+    Current,
+    Stale,
 }
 
-/// A run `DIRIGENT_BENCH` asks for: the open thread doing the same thing every frame, and one
-/// log line with how long those frames took. For comparing two builds on the same thread
-/// (testing.md).
+pub enum Step {
+    Wait,
+    Scroll { by: Pixels, whole_window: bool },
+    Select { viewport_fraction: f32 },
+}
+
 struct Bench {
     kind: Kind,
     scrolls_from: Option<Instant>,
@@ -295,8 +286,6 @@ impl Bench {
     }
 }
 
-/// The overlay's recording and the bench that runs, if any. A handle: a bench steps it from
-/// outside the views, without touching the app's state, as no scroll of the user's does.
 #[derive(Clone)]
 pub struct State(Rc<RefCell<Inner>>);
 
@@ -312,10 +301,7 @@ impl Default for State {
 }
 
 impl State {
-    /// Call as a frame starts to render: takes in the frames shown since the last call. `on`
-    /// is whether the overlay shows; nothing is recorded while neither it nor a bench does.
-    /// True when the overlay's table has new numbers.
-    pub fn begin_frame(&self, on: bool, cx: &App) -> bool {
+    pub fn take_drawn_frames(&self, on: bool, cx: &App) -> Overlay {
         let this = &mut *self.0.borrow_mut();
         let on = on || this.bench.is_some();
         if on != this.recording.is_some() {
@@ -330,7 +316,7 @@ impl State {
                 table_at: now.checked_sub(TABLE_EVERY).unwrap_or(now),
             });
         }
-        let Some(r) = &mut this.recording else { return false };
+        let Some(r) = &mut this.recording else { return Overlay::Current };
         let had = r.frames.len();
         r.frames.extend(r.sealer.push_entries(r.collector.collect_unseen().entries).iter().filter_map(Frame::of));
         let shown = r.frames.len() - had;
@@ -352,7 +338,7 @@ impl State {
                     sum.calls += spent.calls;
                 }
             }
-            let Some(frame) = r.frames.back_mut() else { return false };
+            let Some(frame) = r.frames.back_mut() else { return Overlay::Current };
             frame.spans.resize(n, Spent::default());
             for (sum, spent) in frame.spans.iter_mut().zip(spent) {
                 sum.time += spent.time;
@@ -365,7 +351,7 @@ impl State {
                 r.table_at = now;
                 tracing::debug!("{}", r.table.log_line(r.drawn));
             }
-            due
+            if due { Overlay::Stale } else { Overlay::Current }
         })
     }
 }
@@ -375,9 +361,6 @@ impl State {
         self.0.borrow().bench.is_some()
     }
 
-    /// While a bench runs: what the open thread is to do before this frame. Nothing until
-    /// `loaded` (it has its entries) has held for a moment. The caller asks for the next
-    /// frame. Logs the run when it ends.
     pub fn bench_step(&self, loaded: bool) -> Option<Step> {
         let this = &mut *self.0.borrow_mut();
         let bench = this.bench.as_mut()?;
@@ -394,7 +377,7 @@ impl State {
         let along = (bench.steps % BENCH_LEG + 1) as f32 / BENCH_LEG as f32;
         bench.steps += 1;
         Some(match bench.kind {
-            Kind::Select => Step::Select { down: if forth { along } else { 1. - along } },
+            Kind::Select => Step::Select { viewport_fraction: if forth { along } else { 1. - along } },
             kind => Step::Scroll { by: u(if forth { -BENCH_STEP } else { BENCH_STEP }), whole_window: kind == Kind::Redraw },
         })
     }
@@ -412,9 +395,6 @@ fn graph_top(worst: Duration) -> Duration {
     Duration::from_secs_f64(step * magnitude / 1000.)
 }
 
-/// The overlay, in the window's top right corner. It shows the frames up to the last time
-/// the table was worked out, twice a second: drawn every frame, its 120 bars and 20 rows
-/// took a good part of the frame it measures.
 pub fn overlay(this: &Dirigent) -> AnyElement {
     let perf = this.perf.0.borrow();
     let Some(r) = perf.recording.as_ref().filter(|_| this.config.performance_overlay) else { return Empty.into_any_element() };

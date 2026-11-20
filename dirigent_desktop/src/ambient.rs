@@ -2,7 +2,6 @@ use gpui::{Bounds, Corners, IntoElement, Pixels, RenderImage, canvas, point, pre
 use serde::{Deserialize, Serialize};
 use std::f64::consts::TAU;
 use std::sync::Arc;
-use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -40,11 +39,6 @@ pub enum Reach {
 pub const PANE_FILL_ALPHA: f32 = 0.7;
 
 pub const CLOCK_SECS: u64 = 2;
-
-/// How long the mouse and the keys have to rest before the field moves on. A new picture is
-/// the size of the window in device pixels, and handing it to the GPU stalls the frame it
-/// lands in for longer than the frame may take: a visible hitch in a scroll, none at rest.
-pub const REST: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spec {

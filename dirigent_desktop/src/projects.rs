@@ -19,9 +19,6 @@ pub struct HostState {
     pub update: crate::update::HostUpdate,
 }
 
-/// A host's threads, in the order it listed them. What every frame asks of them (a thread by
-/// its id, its children, whether anything below it is at work) is looked up in an index, built
-/// when first asked and dropped by any change to the list.
 #[derive(Default)]
 pub struct Threads {
     list: Vec<ThreadSummary>,
@@ -45,14 +42,18 @@ impl Index {
             }
         }
         for t in list.iter().filter(|t| t.running() || t.jobs > 0) {
-            let mut up = t.parent_id.as_deref().and_then(|p| index.by_id.get(p)).copied();
-            // Until one already marked: so are all above it, and a loop of parents ends there too.
-            while let Some(i) = up.filter(|&i| !index.busy_below[i]) {
-                index.busy_below[i] = true;
-                up = list[i].parent_id.as_deref().and_then(|p| index.by_id.get(p)).copied();
-            }
+            index.mark_ancestors_not_yet_marked(list, t);
         }
         index
+    }
+
+    fn mark_ancestors_not_yet_marked(&mut self, list: &[ThreadSummary], of: &ThreadSummary) {
+        let parent = |t: &ThreadSummary| t.parent_id.as_deref().and_then(|p| self.by_id.get(p)).copied();
+        let mut up = parent(of);
+        while let Some(i) = up.filter(|&i| !self.busy_below[i]) {
+            self.busy_below[i] = true;
+            up = list[i].parent_id.as_deref().and_then(|p| self.by_id.get(p)).copied();
+        }
     }
 }
 
@@ -65,12 +66,10 @@ impl Threads {
         self.index().by_id.get(id).map(|&i| &self.list[i])
     }
 
-    /// The threads `id` spawned, in the list's order.
     pub fn kids(&self, id: &str) -> impl Iterator<Item = &ThreadSummary> {
         self.index().kids.get(id).into_iter().flatten().map(|&i| &self.list[i])
     }
 
-    /// Whether a thread `id` spawned, or one further down, runs or has jobs.
     pub fn busy_below(&self, id: &str) -> bool {
         let index = self.index();
         index.by_id.get(id).is_some_and(|&i| index.busy_below[i])
@@ -435,9 +434,12 @@ mod tests {
         assert_eq!(drop_slot(&even, 4., 7, 50.), 7);
     }
 
+    fn child(id: &str, parent: &str) -> ThreadSummary {
+        ThreadSummary { parent_id: Some(parent.into()), ..thread(id, None, 0) }
+    }
+
     #[test]
     fn threads_know_who_has_work_below() {
-        let child = |id: &str, parent: &str| ThreadSummary { parent_id: Some(parent.into()), ..thread(id, None, 0) };
         let mut threads = Threads::from(vec![
             thread("p", None, 0),
             child("c1", "p"),
@@ -458,8 +460,10 @@ mod tests {
         threads.retain(|t| t.id != "c1");
         assert_eq!(busy(&threads), [false; 6]);
         assert!(threads.by_id("c1").is_none());
+    }
 
-        // Parents in a loop: a host never lists one, and asking must still end.
+    #[test]
+    fn threads_that_are_each_others_parents_have_work_below_once_one_runs() {
         let looped = Threads::from(vec![ThreadSummary { running_since: Some(1), ..child("a", "b") }, child("b", "a")]);
         assert!(looped.busy_below("a") && looped.busy_below("b"));
     }

@@ -984,8 +984,8 @@ impl Focusable for TextInput {
 /// and ctrl elsewhere.
 pub const MOD: &str = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
 
-/// A binding of `keys` in `context`. gpui's `KeyBinding::new` takes neither `secondary-`
-/// (cmd on macOS, ctrl elsewhere) nor keys put together at run time.
+/// gpui's `KeyBinding::new` takes neither `secondary-` (cmd on macOS, ctrl elsewhere) nor keys
+/// put together at run time.
 pub fn bind(keys: &str, action: impl gpui::Action, context: Option<&str>, cx: &App) -> gpui::KeyBinding {
     let context = context.map(|c| gpui::KeyBindingContextPredicate::parse(c).expect("a key context").into());
     gpui::KeyBinding::load(keys, Box::new(action), context, false, None, cx).expect("keystrokes")
