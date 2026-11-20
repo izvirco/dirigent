@@ -55,9 +55,9 @@ launch only. What it copied: the screen's `clipboard_read({include_text: true})`
 
 The performance overlay (ctrl+shift+p, or Settings) shows each frame's time on the main thread by part. To compare
 two builds, run both through the same scroll: `DIRIGENT_BENCH=scroll` in the app's environment. The app waits
-until a thread is open and has its entries, then scrolls it up and down for 600 frames, 60 px a frame, and logs
-one line (`bench scroll: …`, in `app.log`): the frames over budget, the frame time's average and percentiles, and
-the average of every part and span the overlay names.
+until a thread is open and has its entries, then scrolls it up and down for 600 frames, 60 px a frame, with a
+wheel event over the thread before each, and logs one line (`bench scroll: …`, in `app.log`): the frames over
+budget, the frame time's average and percentiles, and the average of every part and span the overlay names.
 
 A scroll draws the pane alone: the sidebar, the side panel and the overlay keep their last frame (`island.rs`).
 `DIRIGENT_BENCH=redraw` is the same scroll with the whole window drawn every frame, which is what a frame costs

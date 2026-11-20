@@ -69,6 +69,11 @@ impl Islands {
         if kept { view.cached(StyleRefinement::default().size_full()).into_any_element() } else { view.into_any_element() }
     }
 
+    /// The id of `part`'s view, to notify it without a `Dirigent` at hand.
+    pub fn id(&self, part: Part) -> gpui::EntityId {
+        self.of(part).entity_id()
+    }
+
     pub fn redraw(&self, part: Part, cx: &mut Context<Dirigent>) {
         self.of(part).update(cx, |_, cx| cx.notify());
     }

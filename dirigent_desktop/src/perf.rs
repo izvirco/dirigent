@@ -5,6 +5,7 @@ use gpui::profiler::journal::{ForegroundEvent, ForegroundJournalCollector, Frame
 use gpui::{AnyElement, App, Bounds, Div, Empty, FontWeight, Pixels, SharedString, canvas, div, fill, point, prelude::*, px, rgba, size};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -294,14 +295,19 @@ impl Bench {
     }
 }
 
-pub struct State {
+/// The overlay's recording and the bench that runs, if any. A handle: a bench steps it from
+/// outside the views, without touching the app's state, as no scroll of the user's does.
+#[derive(Clone)]
+pub struct State(Rc<RefCell<Inner>>);
+
+struct Inner {
     recording: Option<Recording>,
     bench: Option<Bench>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { recording: None, bench: Bench::asked() }
+        Self(Rc::new(RefCell::new(Inner { recording: None, bench: Bench::asked() })))
     }
 }
 
@@ -309,12 +315,13 @@ impl State {
     /// Call as a frame starts to render: takes in the frames shown since the last call. `on`
     /// is whether the overlay shows; nothing is recorded while neither it nor a bench does.
     /// True when the overlay's table has new numbers.
-    pub fn begin_frame(&mut self, on: bool, cx: &App) -> bool {
-        let on = on || self.bench.is_some();
-        if on != self.recording.is_some() {
+    pub fn begin_frame(&self, on: bool, cx: &App) -> bool {
+        let this = &mut *self.0.borrow_mut();
+        let on = on || this.bench.is_some();
+        if on != this.recording.is_some() {
             ON.store(on, Ordering::Relaxed);
             let now = Instant::now();
-            self.recording = on.then(|| Recording {
+            this.recording = on.then(|| Recording {
                 collector: cx.foreground_journal().collector(),
                 sealer: IntervalSealer::new(now),
                 frames: VecDeque::new(),
@@ -323,12 +330,12 @@ impl State {
                 table_at: now.checked_sub(TABLE_EVERY).unwrap_or(now),
             });
         }
-        let Some(r) = &mut self.recording else { return false };
+        let Some(r) = &mut this.recording else { return false };
         let had = r.frames.len();
         r.frames.extend(r.sealer.push_entries(r.collector.collect_unseen().entries).iter().filter_map(Frame::of));
         let shown = r.frames.len() - had;
         r.drawn += shown as u64;
-        let mut bench = self.bench.as_mut().filter(|b| b.steps > 0);
+        let mut bench = this.bench.as_mut().filter(|b| b.steps > 0);
         if let Some(bench) = &mut bench {
             let scrolled = r.frames.iter().skip(had);
             bench.over_budget += scrolled.clone().filter(|f| f.work() > f.budget).count();
@@ -364,18 +371,23 @@ impl State {
 }
 
 impl State {
+    pub fn benching(&self) -> bool {
+        self.0.borrow().bench.is_some()
+    }
+
     /// While a bench runs: what the open thread is to do before this frame. Nothing until
     /// `loaded` (it has its entries) has held for a moment. The caller asks for the next
     /// frame. Logs the run when it ends.
-    pub fn bench_step(&mut self, loaded: bool) -> Option<Step> {
-        let bench = self.bench.as_mut()?;
+    pub fn bench_step(&self, loaded: bool) -> Option<Step> {
+        let this = &mut *self.0.borrow_mut();
+        let bench = this.bench.as_mut()?;
         let now = Instant::now();
         if !loaded || now < *bench.scrolls_from.get_or_insert(now + BENCH_SETTLE) {
             return Some(Step::Wait);
         }
         if bench.steps == BENCH_LEG * BENCH_LEGS {
             SPANS.with_borrow(|s| tracing::info!("{}", bench.line(&s.names)));
-            self.bench = None;
+            this.bench = None;
             return None;
         }
         let forth = (bench.steps / BENCH_LEG).is_multiple_of(2);
@@ -404,7 +416,8 @@ fn graph_top(worst: Duration) -> Duration {
 /// the table was worked out, twice a second: drawn every frame, its 120 bars and 20 rows
 /// took a good part of the frame it measures.
 pub fn overlay(this: &Dirigent) -> AnyElement {
-    let Some(r) = this.perf.recording.as_ref().filter(|_| this.config.performance_overlay) else { return Empty.into_any_element() };
+    let perf = this.perf.0.borrow();
+    let Some(r) = perf.recording.as_ref().filter(|_| this.config.performance_overlay) else { return Empty.into_any_element() };
     let t = theme::t();
     let mut colors = usage::palette();
     colors[PRESENT] = t.fg_2;

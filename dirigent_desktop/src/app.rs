@@ -686,6 +686,9 @@ impl Dirigent {
             this.open_changelog(cx);
         }
         this.tick(cx);
+        if this.perf.benching() {
+            drive_bench(cx.weak_entity(), window);
+        }
         update::start(cx);
         if let Some(e) = hosts_error {
             this.toast(e, cx);
@@ -2327,34 +2330,6 @@ impl Dirigent {
             Part::Pane => {
                 let _span = perf::span("pane");
                 self.selection.begin(Doc::Thread);
-                if let Pane::Thread(t) = &self.pane
-                    && let Some(step) = self.perf.bench_step(!t.timeline.items.is_empty())
-                {
-                    window.request_animation_frame();
-                    // As the wheel and the mouse would: the ambient field holds still.
-                    self.last_input.set(Instant::now());
-                    match step {
-                        perf::Step::Wait => {}
-                        perf::Step::Scroll { by, whole_window } => {
-                            t.list.scroll_by(by);
-                            if whole_window {
-                                // After this frame: it is being drawn, and takes no notification.
-                                cx.defer_in(window, |_, _, cx| cx.notify());
-                            }
-                        }
-                        perf::Step::Select { down } => {
-                            let viewport = t.list.viewport_bounds();
-                            let to = gpui::point(viewport.center().x, viewport.top() + viewport.size.height * down);
-                            // After this frame, as a move of the mouse comes: its text is laid out by then.
-                            cx.defer_in(window, move |this, _, cx| {
-                                if this.selection.press_first(Doc::Thread) {
-                                    this.drag_selection(to, cx);
-                                    this.selection.end_drag();
-                                }
-                            });
-                        }
-                    }
-                }
                 self.settle_jump(window);
                 if let Pane::Thread(t) = &mut self.pane {
                     t.visuals.spec = Some(visual::Spec::new(window.scale_factor(), &self.fonts));
@@ -4308,6 +4283,59 @@ fn track_mouse(cx: &mut Context<Dirigent>) -> impl IntoElement {
     .size_0()
 }
 
+/// Steps a bench before every frame, from outside the views: a scroll is a wheel event over
+/// the thread, which its list takes as it takes the user's, and notifies its part for. A
+/// scroll step only reads the app's state, as nothing of the user's scroll writes it.
+fn drive_bench(app: gpui::WeakEntity<Dirigent>, window: &mut Window) {
+    window.on_next_frame(move |window, cx| {
+        let Some(this) = app.upgrade() else { return };
+        let (perf, overlay, perf_part, viewport) = {
+            let this = this.read(cx);
+            // As the wheel and the mouse would: the ambient field holds still.
+            this.last_input.set(Instant::now());
+            let viewport = match &this.pane {
+                Pane::Thread(t) if !t.timeline.items.is_empty() => Some(t.list.viewport_bounds()),
+                _ => None,
+            };
+            (this.perf.clone(), this.config.performance_overlay, this.islands.id(Part::Perf), viewport)
+        };
+        // The frames so far, before the step: the window's own render may not run for a
+        // frame that only scrolls.
+        if perf.begin_frame(overlay, cx) {
+            cx.notify(perf_part);
+        }
+        let Some(step) = perf.bench_step(viewport.is_some()) else { return };
+        match (step, viewport) {
+            (perf::Step::Scroll { by, whole_window }, Some(viewport)) => {
+                if whole_window {
+                    this.update(cx, |_, cx| cx.notify());
+                }
+                let wheel = gpui::ScrollEvent {
+                    position: viewport.center(),
+                    // The wheel moves the content: down, to scroll up.
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), -by)),
+                    modifiers: gpui::Modifiers::default(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                    source: gpui::ScrollSource::Pointer,
+                };
+                window.dispatch_event(gpui::InputEvent::to_platform_input(wheel), cx);
+            }
+            (perf::Step::Select { down }, Some(viewport)) => this.update(cx, |this, cx| {
+                let to = gpui::point(viewport.center().x, viewport.top() + viewport.size.height * down);
+                if this.selection.press_first(Doc::Thread) {
+                    this.drag_selection(to, cx);
+                    this.selection.end_drag();
+                } else {
+                    cx.notify();
+                }
+            }),
+            // Nothing to do yet, but frames to keep coming.
+            _ => this.update(cx, |_, cx| cx.notify()),
+        }
+        drive_bench(app, window);
+    });
+}
+
 /// Keeps `last_input` at the last time the mouse moved, pressed or scrolled, or a key went down.
 fn note_input(last: Rc<Cell<Instant>>) -> impl IntoElement {
     gpui::canvas(
@@ -4368,7 +4396,8 @@ impl Render for Dirigent {
         window.set_rem_size(u(16.));
         if self.perf.begin_frame(self.config.performance_overlay, cx) {
             // After this frame: it is being drawn, and takes no notification.
-            cx.defer_in(window, |this, _, cx| this.redraw(Part::Perf, cx));
+            let perf = self.islands.id(Part::Perf);
+            cx.defer(move |cx| cx.notify(perf));
         }
         self.selection.begin(Doc::Changelog);
         if !self.panel_open() {
