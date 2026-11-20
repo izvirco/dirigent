@@ -868,7 +868,7 @@ impl Element for TextElement {
         } else {
             let lines = layout.lines.iter().map(|l| &***l);
             let range = input.shown_offset(input.selected_range.start)..input.shown_offset(input.selected_range.end);
-            (None, select::selection_rows(lines, o, lh, range))
+            (None, select::range_rows(lines, o, lh, range))
         };
         Prepaint { layout, cursor, selection, scroll }
     }

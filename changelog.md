@@ -8,12 +8,14 @@
 - Streamed text arrives as it is written, not in batches 40 ms apart ([#239])
 - A scroll, a selection and streamed text draw their part of the window, not all of it: a frame of scrolling a thread with 60 sub-agents takes 8 ms, not 27 ([#241])
 - The background's pattern holds still while you use the mouse or the keys, and moves on at rest ([#241])
+- A hover in the sidebar draws the sidebar, not the thread beside it ([#243])
 - Fixed: threads in a project whose `flake.nix` has no dev shell warned "nix develop failed" ([#240])
 
 [#238]: https://forge.sebba.dev/izvir/dirigent/changes/238
 [#239]: https://forge.sebba.dev/izvir/dirigent/changes/239
 [#240]: https://forge.sebba.dev/izvir/dirigent/changes/240
 [#241]: https://forge.sebba.dev/izvir/dirigent/changes/241
+[#243]: https://forge.sebba.dev/izvir/dirigent/changes/243
 
 ## 0.0.11
 

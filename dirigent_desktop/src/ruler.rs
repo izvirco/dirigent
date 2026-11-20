@@ -2,8 +2,8 @@ use crate::app::{Dirigent, OpenThread, Pane};
 use crate::theme::{self, text, u};
 use crate::view::Item;
 use gpui::{
-    Anchor, AnyElement, Bounds, Context, Hsla, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    WeakEntity, Window, anchored, canvas, deferred, div, fill, point, prelude::*, px, rgba, size,
+    Anchor, AnyElement, Bounds, Context, HitboxBehavior, Hsla, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, WeakEntity, Window, anchored, canvas, deferred, div, fill, point, prelude::*, px, rgba, size,
 };
 use std::cell::RefCell;
 use std::ops::Range;
@@ -67,16 +67,26 @@ pub struct Ruler {
     layout: Layout,
     last_frame: Option<Instant>,
     hover: Option<Hover>,
-    scrub: Option<usize>,
+    scrub: Option<Scrub>,
+}
+
+#[derive(Clone, Copy)]
+struct Scrub {
+    mark: usize,
+    pointer_y: f32,
 }
 
 impl Ruler {
+    fn y_of(&self, p: Point<Pixels>) -> f32 {
+        f32::from(p.y - self.grid.bounds.top())
+    }
+
     fn hit(&self, p: Point<Pixels>) -> Option<Hover> {
-        self.grid.bounds.contains(&p).then(|| self.layout.hit(f32::from(p.y - self.grid.bounds.top()))).flatten()
+        self.grid.bounds.contains(&p).then(|| self.layout.hit(self.y_of(p))).flatten()
     }
 
     fn shown(&self) -> Option<Hover> {
-        self.scrub.map(Hover::Mark).or(self.hover)
+        self.scrub.map(|scrub| Hover::Mark(scrub.mark)).or(self.hover)
     }
 }
 
@@ -315,8 +325,8 @@ pub fn render(this: &mut Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
     let (list, paint_marks, paint_state) = (t.list.clone(), marks.clone(), state.clone());
     let this = cx.entity().downgrade();
     let strip = canvas(
-        |_, _, _| {},
-        move |bounds, _, window, cx| {
+        |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+        move |bounds, strip, window, cx| {
             let mut s = paint_state.borrow_mut();
             s.grid = Grid { bounds, scale: window.scale_factor() };
             let grid = s.grid;
@@ -329,18 +339,17 @@ pub fn render(this: &mut Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
             let visible = visible_items(&list);
             let first = paint_marks.partition_point(|m| m.item < visible.start).min(n.saturating_sub(1));
             let last = paint_marks.partition_point(|m| m.item < visible.end).saturating_sub(1).max(first);
-            let pointer = f32::from(window.mouse_position().y - bounds.top());
             let (top, bottom) = s.layout.band;
-            let past = if s.scrub.is_none() {
-                0.
-            } else if pointer < top {
-                pointer - top
-            } else {
-                (pointer - bottom).max(0.)
+            let past = match s.scrub.map(|scrub| scrub.pointer_y) {
+                None => 0.,
+                Some(y) if y < top => y - top,
+                Some(y) => (y - bottom).max(0.),
             };
-            let hold = bounds.contains(&window.mouse_position());
-            let target =
-                if s.scrub.is_some() { s.target + past / f.m.pitch * SCRUB * dt } else { keep_in_view(&f, s.target, hold, first, last) };
+            let target = match s.scrub {
+                Some(_) => s.target + past / f.m.pitch * SCRUB * dt,
+                // Not `is_hovered`: gpui-fast answers false to that for 100 ms after a wheel event.
+                None => keep_in_view(&f, s.target, strip.should_handle_scroll(window), first, last),
+            };
             s.target = target.clamp(0., f.max_scroll);
             let scroll = s.scroll.map_or(s.target, |v| v + (s.target - v) * k);
             let scroll = if (s.target - scroll).abs() < 0.01 { s.target } else { scroll };
@@ -374,11 +383,11 @@ pub fn render(this: &mut Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
                     window.paint_quad(fill(Bounds::new(point(x, y), size(px(w), h)), color));
                 }
             }
-            if let Some(scrubbed) = s.scrub
-                && let Some(i) = lay.scrub_target(pointer)
-                && i != scrubbed
+            if let Some(scrub) = s.scrub
+                && let Some(i) = lay.scrub_target(scrub.pointer_y)
+                && i != scrub.mark
             {
-                s.scrub = Some(i);
+                s.scrub = Some(Scrub { mark: i, ..scrub });
                 let (this, item) = (this.clone(), paint_marks[i].item);
                 cx.defer(move |cx| {
                     this.update(cx, |this, cx| this.jump_to(item, cx)).ok();
@@ -425,14 +434,16 @@ pub fn render(this: &mut Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
                 // Keeps the root from taking focus: whatever input was focused stays so.
                 window.prevent_default();
                 let mut s = down_state.borrow_mut();
+                let pointer_y = s.y_of(ev.position);
                 match s.hit(ev.position) {
                     Some(Hover::Mark(i)) => {
-                        s.scrub = s.layout.marks.iter().any(|p| p.mark == i && s.layout.in_band(p)).then_some(i);
+                        let in_band = s.layout.marks.iter().any(|p| p.mark == i && s.layout.in_band(p));
+                        s.scrub = in_band.then_some(Scrub { mark: i, pointer_y });
                         drop(s);
                         this.jump_to(marks[i].item, cx);
                     }
                     Some(Hover::Gap(_)) => {
-                        s.scrub = s.layout.scrub_target(f32::from(ev.position.y - s.grid.bounds.top()));
+                        s.scrub = s.layout.scrub_target(pointer_y).map(|mark| Scrub { mark, pointer_y });
                         cx.notify();
                     }
                     None => {}
@@ -450,8 +461,10 @@ fn scrub_across_window(window: &mut Window, state: State, this: WeakEntity<Dirig
         move |ev: &MouseMoveEvent, phase, window, _| {
             let mut s = state.borrow_mut();
             if phase.bubble() && s.scrub.is_some() {
+                let pointer_y = s.y_of(ev.position);
+                s.scrub = s.scrub.map(|scrub| Scrub { pointer_y, ..scrub });
                 if ev.pressed_button != Some(MouseButton::Left) {
-                    s.hover = s.scrub.take().map(Hover::Mark);
+                    s.hover = s.scrub.take().map(|scrub| Hover::Mark(scrub.mark));
                 }
                 window.refresh();
             }
