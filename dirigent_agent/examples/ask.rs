@@ -59,11 +59,12 @@ async fn main() -> Result<()> {
         effort: effort.as_deref(),
         max_output: None,
         cache_key: "",
+        compact_at: None,
     };
     let mut block = None;
     let mut on = |chunk: Chunk| {
         let (index, text) = match chunk {
-            Chunk::Start => return,
+            Chunk::Start | Chunk::Compacting | Chunk::Compacted => return,
             Chunk::Thinking { index, delta } => (index, format!("\x1b[2m{delta}\x1b[0m")),
             Chunk::Text { index, delta } => (index, delta),
             Chunk::ToolCall { index, name, input, .. } => (index, format!("[{name} {input}]")),

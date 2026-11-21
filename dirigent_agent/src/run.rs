@@ -2,7 +2,7 @@ use crate::Out;
 use crate::config::Config;
 use crate::context::{self, Plan};
 use crate::proxy::{Chunk, Failure, Model, Reply, Request};
-use crate::session::{Counted, Queued, ServersFor, Session, State};
+use crate::session::{Counted, Queued, SERVER_COMPACTION, ServersFor, Session, State};
 use crate::tool::{Call, Content, Tool, ToolOutput};
 use crate::tools::images;
 use anyhow::Result;
@@ -168,12 +168,17 @@ impl Session {
         let config = Config::load(&self.env.dirs)?;
         let effort = effort.filter(|e| model.efforts.contains(e));
         let limit = model.context_window.saturating_sub(config.reserve(&model.id));
-        let mut compacted = context::tokens(&self.window()) > limit && self.compact(&model, effort.as_deref(), &config, cancel).await;
+        let mut on_server =
+            model.api == Api::Anthropic && self.is_on(SERVER_COMPACTION) && !self.no_server_compaction.lock().unwrap().contains(&model.id);
+        let mut compacted =
+            !on_server && context::tokens(&self.window()) > limit && self.compact(&model, effort.as_deref(), &config, cancel).await;
         loop {
             self.servers_ready(ServersFor::Request).await;
             let specs = self.declared();
             let system = self.prompt.system(&specs, self.scripted_servers());
-            let messages = context::messages(&self.window(), &model.id, model.images, &mut |blob| self.image(blob));
+            let window = self.window();
+            let tokens = context::tokens(&window);
+            let messages = context::messages(&window, &model.id, model.images, &mut |blob| self.image(blob));
             let request = Request {
                 model: &model,
                 system: &system,
@@ -182,6 +187,7 @@ impl Session {
                 effort: effort.as_deref(),
                 max_output: None,
                 cache_key: &self.env.thread_id,
+                compact_at: on_server.then_some(limit),
             };
             let started = Instant::now();
             let retry = |attempt: u32, delay: Duration, error: &str| {
@@ -191,6 +197,8 @@ impl Session {
                 let mut on_chunk = |chunk| {
                     self.emit(Out::Event(match chunk {
                         Chunk::Start => Event::MessageStart,
+                        Chunk::Compacting => Event::CompactionStart,
+                        Chunk::Compacted => Event::CompactionEnd,
                         Chunk::Text { index, delta } => Event::Text { index, delta },
                         Chunk::Thinking { index, delta } => Event::Thinking { index, delta },
                         Chunk::ToolCall { index, id, name, input } => Event::ToolCall { index, id, name, input },
@@ -199,6 +207,12 @@ impl Session {
                 self.llm.stream(&request, &mut on_chunk, cancel).await
             })
             .await;
+            if reply.failure == Some(Failure::NoServerCompaction) && on_server {
+                self.no_server_compaction.lock().unwrap().insert(model.id.clone());
+                on_server = false;
+                compacted = tokens > limit && self.compact(&model, effort.as_deref(), &config, cancel).await;
+                continue;
+            }
             if reply.failure == Some(Failure::Overflow) && !compacted {
                 compacted = true;
                 if self.compact(&model, effort.as_deref(), &config, cancel).await {
@@ -206,6 +220,30 @@ impl Session {
                 }
             }
             let mut message = reply.message;
+            match reply.compaction {
+                // Nothing was compacted, and the next request would try again, and pay again:
+                // the context is compacted here from now on. What the try cost goes on the reply,
+                // whose counts stay its own, as the context's size is read from them.
+                Some(compaction) if compaction.summary.is_empty() => {
+                    self.no_server_compaction.lock().unwrap().insert(model.id.clone());
+                    let (cost, tried) = (&mut message.usage.cost, compaction.usage.cost);
+                    cost.input += tried.input;
+                    cost.output += tried.output;
+                    cost.cache_read += tried.cache_read;
+                    cost.cache_write += tried.cache_write;
+                }
+                Some(compaction) => {
+                    let body = Body::Compaction {
+                        summary: compaction.summary,
+                        first_kept: String::new(),
+                        tokens_before: tokens,
+                        model: model.id.clone(),
+                        usage: compaction.usage,
+                    };
+                    self.append_compaction(body);
+                }
+                None => {}
+            }
             message.model = model.id.clone();
             message.provider = model.owner.clone();
             message.api = model.api;
@@ -232,8 +270,7 @@ impl Session {
                     model: model.id.clone(),
                     usage,
                 };
-                self.append(&mut self.state.lock().unwrap(), body);
-                self.keep_images(&self.window());
+                self.append_compaction(body);
             }
             Err(_) if cancel.is_cancelled() => {}
             Err(e) => {
@@ -242,6 +279,11 @@ impl Session {
         }
         self.emit(Out::Event(Event::CompactionEnd));
         done
+    }
+
+    fn append_compaction(&self, body: Body) {
+        self.append(&mut self.state.lock().unwrap(), body);
+        self.keep_images(&self.window());
     }
 
     async fn call_tools(&self, calls: Vec<(String, String, Value)>, cut_off: bool, cancel: &CancellationToken) -> Vec<ToolResult> {
@@ -576,6 +618,117 @@ mod tests {
         assert!(requests[1].1.contains("context summarization assistant") && requests[1].0.contains("[User]: the first question"));
         assert!(requests[2].0.contains("compacted into the following summary") && !requests[2].0.contains("the first question"));
         assert!(requests[2].0.contains("echo out"));
+    }
+
+    #[tokio::test]
+    async fn claude_compacts_as_it_answers_when_the_thread_lets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        std::fs::write(dir.path().join("config/agent.toml"), "[compaction]\nreserve = 50\n").unwrap();
+        let steps =
+            vec![Step::Say(vec![bash("c1", "echo out")]), Step::Compact("so far", vec![text("done")]), Step::Say(vec![text("next")])];
+        let script = Script::with_window(steps, 150);
+        let (host, session) = session(dir.path(), script.clone());
+        let on = Some(vec![SERVER_COMPACTION.to_owned()]);
+        session.prompt(Prompt { tools: on, ..prompt("the first question") }).await.unwrap();
+        host.settled(1).await;
+        session.prompt(prompt("and then?")).await.unwrap();
+        host.settled(2).await;
+        assert_eq!(
+            host.transcript()[2..],
+            ["result: out\n", "compaction: so far (kept from )", "assistant: done", "user: and then?", "assistant: next"]
+        );
+        assert_eq!(*script.compact_at.lock().unwrap(), [Some(100); 3]);
+        let last = &script.requests.lock().unwrap()[2].0;
+        assert!(last.contains("compacted into the following summary") && last.contains("so far") && !last.contains("the first question"));
+    }
+
+    #[tokio::test]
+    async fn a_summary_that_came_to_nothing_hands_compaction_back_to_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        std::fs::write(dir.path().join("config/agent.toml"), "[compaction]\nreserve = 50\nkeep_recent = 1\n").unwrap();
+        let steps = vec![
+            Step::Say(vec![bash("c1", "echo out")]),
+            Step::Compact("", vec![text("done")]),
+            Step::Say(vec![text("what was asked")]),
+            Step::Say(vec![text("next")]),
+        ];
+        let script = Script::with_window(steps, 150);
+        let (host, session) = session(dir.path(), script.clone());
+        let on = Some(vec![SERVER_COMPACTION.to_owned()]);
+        session.prompt(Prompt { tools: on, ..prompt("the first question") }).await.unwrap();
+        host.settled(1).await;
+        let Body::Assistant(done) = &host.entries()[3].body else { panic!("{:#?}", host.transcript()) };
+        assert_eq!((done.content.as_slice(), done.usage.cost.input), ([text("done")].as_slice(), 0.25));
+        session.prompt(prompt("and then?")).await.unwrap();
+        host.settled(2).await;
+        let transcript = host.transcript();
+        assert!(transcript[5].starts_with("compaction: ") && transcript[6] == "assistant: next", "{transcript:#?}");
+        assert_eq!(*script.compact_at.lock().unwrap(), [Some(100), Some(100), None, None]);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_cannot_compact_as_it_answers_is_compacted_before() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        std::fs::write(dir.path().join("config/agent.toml"), "[compaction]\nreserve = 50\nkeep_recent = 1\n").unwrap();
+        let steps = vec![
+            Step::Say(vec![bash("c1", "echo out")]),
+            Step::Fail(Failure::NoServerCompaction, "does not support compact_20260112"),
+            Step::Say(vec![text("what was asked")]),
+            Step::Say(vec![text("done")]),
+            Step::Say(vec![text("what was asked since")]),
+            Step::Say(vec![text("next")]),
+        ];
+        let script = Script::with_window(steps, 150);
+        let (host, session) = session(dir.path(), script.clone());
+        let on = Some(vec![SERVER_COMPACTION.to_owned()]);
+        session.prompt(Prompt { tools: on, ..prompt("the first question") }).await.unwrap();
+        host.settled(1).await;
+        session.prompt(prompt("and then?")).await.unwrap();
+        host.settled(2).await;
+        let transcript = host.transcript();
+        assert!(transcript[3].starts_with("compaction: ") && transcript[4] == "assistant: done", "{transcript:#?}");
+        assert!(!transcript.iter().any(|line| line.contains("does not support")), "{transcript:#?}");
+        assert_eq!(*script.compact_at.lock().unwrap(), [Some(100), Some(100), None, None, None, None]);
+    }
+
+    #[tokio::test]
+    async fn a_context_too_long_for_claude_is_compacted_here() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        std::fs::write(dir.path().join("config/agent.toml"), "[compaction]\nreserve = 50\nkeep_recent = 1\n").unwrap();
+        let steps = vec![
+            Step::Say(vec![bash("c1", "echo out")]),
+            Step::Fail(Failure::Overflow, "prompt is too long"),
+            Step::Say(vec![text("what was asked")]),
+            Step::Say(vec![text("done")]),
+        ];
+        let script = Script::with_window(steps, 150);
+        let (host, session) = session(dir.path(), script.clone());
+        let on = Some(vec![SERVER_COMPACTION.to_owned()]);
+        session.prompt(Prompt { tools: on, ..prompt("the first question") }).await.unwrap();
+        host.settled(1).await;
+        let (transcript, kept) = (host.transcript(), host.entries()[1].id.clone());
+        assert!(transcript[3].starts_with("compaction: ") && transcript[3].ends_with(&format!("(kept from {kept})")), "{transcript:#?}");
+        assert_eq!(transcript[4..], ["assistant: done"]);
+        assert_eq!(*script.compact_at.lock().unwrap(), [Some(100), Some(100), None, Some(100)]);
+    }
+
+    #[tokio::test]
+    async fn the_other_wire_is_compacted_here_whatever_the_switch_says() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        std::fs::write(dir.path().join("config/agent.toml"), "[compaction]\nreserve = 50\nkeep_recent = 1\n").unwrap();
+        let steps = vec![Step::Say(vec![bash("c1", "echo out")]), Step::Say(vec![text("what was asked")]), Step::Say(vec![text("done")])];
+        let script = Script::with_window(steps, 150);
+        let (host, session) = session(dir.path(), script.clone());
+        let on = Some(vec![SERVER_COMPACTION.to_owned()]);
+        session.prompt(Prompt { tools: on, model: Some("gpt".into()), ..prompt("the first question") }).await.unwrap();
+        host.settled(1).await;
+        assert!(host.transcript()[3].starts_with("compaction: "), "{:#?}", host.transcript());
+        assert_eq!(*script.compact_at.lock().unwrap(), [None, None, None]);
     }
 
     #[tokio::test]

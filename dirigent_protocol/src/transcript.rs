@@ -36,7 +36,9 @@ pub enum Body {
     /// Something the model was told that nobody typed.
     Notice(Notice),
     /// The context was compacted here: `summary` stands for everything before the entry
-    /// `first_kept`. `model` and `usage` are of the request that wrote the summary.
+    /// `first_kept`, or before this one when `first_kept` names no entry before it (empty: the
+    /// model compacted as it answered, and the reply after it answers the summary). `model`
+    /// and `usage` are of the request that wrote the summary.
     Compaction {
         summary: String,
         first_kept: String,

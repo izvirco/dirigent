@@ -2240,6 +2240,10 @@ impl Dirigent {
         self.edit_config(|c| c.telemetry = !c.telemetry, cx);
     }
 
+    pub fn toggle_server_compaction(&mut self, cx: &mut Context<Self>) {
+        self.edit_config(|c| c.compaction.server = !c.compaction.server, cx);
+    }
+
     pub fn toggle_performance_overlay(&mut self, cx: &mut Context<Self>) {
         self.edit_config(|c| c.performance_overlay = !c.performance_overlay, cx);
     }
@@ -3405,7 +3409,7 @@ impl Dirigent {
                 effort: self.effort.clone(),
                 images: wire_images(&images),
                 title: Some(self.config.title.clone()),
-                tools: Some(self.config.tools.enabled()),
+                tools: Some(self.config.switches()),
             };
             let id = self.next_id();
             let now = now_ms();
@@ -3517,7 +3521,7 @@ impl Dirigent {
                 effort: self.effort.clone(),
                 images: wire_images(images),
                 title,
-                tools: Some(self.config.tools.enabled()),
+                tools: Some(self.config.switches()),
             },
         );
         let sent = SentPrompt { host: host.to_owned(), thread_id: thread_id.to_owned(), text: text.clone(), images: images.to_vec(), mode };
@@ -3946,7 +3950,7 @@ impl Dirigent {
                 model: self.model.clone(),
                 effort: self.effort.clone(),
                 images: wire_images(&images),
-                tools: Some(self.config.tools.enabled()),
+                tools: Some(self.config.switches()),
             },
         );
         self.attachments = e.images;

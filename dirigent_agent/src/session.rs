@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 const SWITCHED: [&str; 5] = ["async_bash", "ask_user", "dirigent", COMPUTER, CODEMODE];
 pub(crate) const CODEMODE: &str = "codemode";
+pub(crate) const SERVER_COMPACTION: &str = "server_compaction";
 const SERVERS_WAIT: Duration = Duration::from_secs(10);
 const MAX_LINKED_IMAGE: u64 = 16 * 1024 * 1024;
 
@@ -36,7 +37,8 @@ pub struct Thread {
     /// The model (its id) and reasoning effort it last ran with, if it ran.
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// The tool switches that are on (of `SWITCHED`) and the option `bash_background`.
+    /// The tool switches that are on (of `SWITCHED`) and the options `bash_background` and
+    /// `server_compaction`.
     pub tools: Vec<String>,
 }
 
@@ -119,6 +121,7 @@ pub struct Session {
     pub(crate) host_calls: watch::Sender<usize>,
     prompts: watch::Sender<usize>,
     active: Mutex<std::time::Instant>,
+    pub(crate) no_server_compaction: Mutex<HashSet<String>>,
 }
 
 impl Session {
@@ -191,6 +194,7 @@ impl Session {
                 images: Mutex::default(),
                 host_calls: watch::channel(0).0,
                 prompts: watch::channel(0).0,
+                no_server_compaction: Mutex::default(),
             }
         });
         if nix {

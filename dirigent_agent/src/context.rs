@@ -236,7 +236,7 @@ pub async fn complete(
 ) -> Result<Assistant> {
     let messages = [Message::User(vec![Part::Text(text.to_owned())])];
     let effort = effort.filter(|e| model.efforts.iter().any(|m| m.as_str() == *e));
-    let request = Request { model, system, messages: &messages, tools: &[], effort, max_output: None, cache_key: "" };
+    let request = Request { model, system, messages: &messages, tools: &[], effort, max_output: None, cache_key: "", compact_at: None };
     let reply = crate::run::with_retries(cancel, |_, _, _| {}, || async { llm.stream(&request, &mut |_| {}, cancel).await }).await;
     match reply.message.stop {
         Stop::End => Ok(reply.message),

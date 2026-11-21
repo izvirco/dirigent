@@ -51,7 +51,7 @@ Host (service)                          dirigent_agent
   prompt ──────────────────────► Session::prompt(text, images, mode, …)
                                    run: loop {
                                      steers / notices in  → Out::Entry
-                                     compact if the context is near the window
+                                     compact if the context is near the window (Claude: as it answers)
                                      llm.stream(request) → Out::Event (deltas) → Out::Entry (the reply)
                                      tool calls, side by side → Out::Event, Out::Entry (results)
                                      nothing left to do and no follow-up → Event::RunEnd
@@ -74,6 +74,12 @@ Host (service)                          dirigent_agent
   tools end what they started.
 - A failed request is retried when the proxy says it is worth it (`Failure::Transient`);
   one too long for the window compacts and goes again (`Failure::Overflow`).
+- Compaction: with the thread's `server_compaction` on, a Claude request asks the API to
+  compact past the window less the reserve (`Request::compact_at`); the summary it writes
+  before the reply becomes a `Compaction` entry that keeps nothing before it: no recent
+  messages verbatim, and no read and modified file lists, which the local summary has. A model that
+  turns that down (`Failure::NoServerCompaction`), the other wire, and an overflow compact
+  here instead: a model summarizes what is before the newest `keep_recent` tokens.
 - Every command is a job with a log (`tools/shell.rs`): `bash` waits for its own, and hands
   one that takes long to the background when the thread allows it; `async_bash` starts them
   there. A job's end is a notice.

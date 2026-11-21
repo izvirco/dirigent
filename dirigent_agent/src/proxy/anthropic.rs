@@ -4,16 +4,24 @@
 //! whatever the request asks, and drops what is over four. The ones set here are thus what a
 //! proxy that does none of this needs, and do no harm with one that does.
 
-use super::{Chunk, Error, Message, Part, Partial, Progress, Request, STILL_STREAMING, Wire, sse};
-use dirigent_protocol::transcript::{Api, Block, Stop};
+use super::{Chunk, Error, Message, Part, Partial, Progress, Request, STILL_STREAMING, Summary, Wire, sse};
+use dirigent_protocol::transcript::{Api, Block, Stop, Usage};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
 pub(super) const PATH: &str = "/v1/messages";
 
+pub(super) const COMPACT: &str = "compact_20260112";
+pub(super) const COMPACT_BETA: &str = "compact-2026-01-12";
+/// The fewest prompt tokens the API compacts at.
+const MIN_COMPACT_AT: u64 = 50_000;
+
 pub(super) fn headers(request: &Request<'_>) -> Vec<(&'static str, String)> {
     let mut headers = vec![("anthropic-version", "2023-06-01".to_owned())];
     headers.extend(super::session(request).map(|id| ("x-session-id", id.to_owned())));
+    if request.compact_at.is_some() {
+        headers.push(("anthropic-beta", COMPACT_BETA.to_owned()));
+    }
     headers
 }
 
@@ -44,6 +52,17 @@ pub(super) fn body(request: &Request<'_>) -> Value {
         if let Some(effort) = request.effort {
             body["output_config"] = json!({"effort": effort});
         }
+    }
+    if let Some(at) = request.compact_at {
+        // A request with edits of its own gets none of CLIProxyAPI's (8.0.77), which keeps
+        // the thinking of earlier turns when the model thinks: so does this one, and the API
+        // wants that edit first.
+        let mut edits = vec![];
+        if !model.efforts.is_empty() {
+            edits.push(json!({"type": "clear_thinking_20251015", "keep": "all"}));
+        }
+        edits.push(json!({"type": COMPACT, "trigger": {"type": "input_tokens", "value": at.max(MIN_COMPACT_AT)}}));
+        body["context_management"] = json!({"edits": edits});
     }
     body
 }
@@ -166,6 +185,9 @@ fn assistant(block: &Block, api: Api) -> Option<Value> {
 pub(super) struct Stream {
     partial: Partial,
     open: HashMap<u64, Open>,
+    /// The index of the compaction block while it streams, and its summary so far.
+    summary_at: Option<u64>,
+    summary: String,
 }
 
 struct Open {
@@ -197,6 +219,11 @@ impl Wire for Stream {
                     // Reasoning the provider keeps to itself: all of it is the data to send back.
                     "redacted_thinking" => Block::Thinking { text: String::new(), signature: Some(text("data")), redacted: true },
                     "tool_use" => Block::ToolCall { id: text("id"), name: text("name"), input: STILL_STREAMING },
+                    "compaction" => {
+                        (self.summary_at, self.summary) = (Some(index), text("content"));
+                        on(Chunk::Compacting);
+                        return Ok(Progress::Continue);
+                    }
                     _ => return Ok(Progress::Continue),
                 };
                 match &block {
@@ -208,8 +235,12 @@ impl Wire for Stream {
                 self.open.insert(index, Open { at, input: String::new() });
             }
             "content_block_delta" => {
-                let Some(open) = self.open.get_mut(&index) else { return Ok(Progress::Continue) };
                 let delta = &data["delta"];
+                if self.summary_at == Some(index) {
+                    self.summary.push_str(delta["content"].as_str().unwrap_or_default());
+                    return Ok(Progress::Continue);
+                }
+                let Some(open) = self.open.get_mut(&index) else { return Ok(Progress::Continue) };
                 let piece = |key: &str| delta[key].as_str().unwrap_or_default();
                 match (delta["type"].as_str().unwrap_or_default(), &mut self.partial.content[open.at]) {
                     ("text_delta", Block::Text { text, .. }) => {
@@ -228,6 +259,13 @@ impl Wire for Stream {
                 }
             }
             "content_block_stop" => {
+                if self.summary_at == Some(index) {
+                    self.summary_at = None;
+                    let text = std::mem::take(&mut self.summary);
+                    self.partial.compaction = (!text.is_empty()).then(|| Summary { text, ..Summary::default() });
+                    on(Chunk::Compacted);
+                    return Ok(Progress::Continue);
+                }
                 let Some(open) = self.open.remove(&index) else { return Ok(Progress::Continue) };
                 if let Block::ToolCall { id, name, input } = &mut self.partial.content[open.at] {
                     *input = super::call_input(&open.input);
@@ -286,6 +324,28 @@ impl Stream {
         take(&mut counts.cache_read, &usage["cache_read_input_tokens"]);
         take(&mut counts.cache_write, &usage["cache_creation_input_tokens"]);
         take(cache_write_1h, &usage["cache_creation"]["ephemeral_1h_input_tokens"]);
+        // A request that compacted counts its steps apart (`iterations`): the summary's, then
+        // the reply's. The counts above are the reply's, but for the hour of cache, which the
+        // first event had of the summary. A summary step without a summary (the model called a
+        // tool instead of writing it) is a compaction with no text.
+        let compacted = |steps: &&Vec<Value>| steps.iter().any(|step| step["type"] == "compaction");
+        let Some(steps) = usage["iterations"].as_array().filter(compacted) else { return };
+        let summary = self.partial.compaction.get_or_insert_default();
+        (summary.usage, summary.cache_write_1h) = (Usage::default(), 0);
+        let (mut reply, mut reply_1h) = (Usage::default(), 0);
+        for step in steps {
+            let (counts, hour) = match step["type"] == "compaction" {
+                true => (&mut summary.usage, &mut summary.cache_write_1h),
+                false => (&mut reply, &mut reply_1h),
+            };
+            let tokens = |key: &str| step[key].as_u64().unwrap_or(0);
+            counts.input += tokens("input_tokens");
+            counts.output += tokens("output_tokens");
+            counts.cache_read += tokens("cache_read_input_tokens");
+            counts.cache_write += tokens("cache_creation_input_tokens");
+            *hour += step["cache_creation"]["ephemeral_1h_input_tokens"].as_u64().unwrap_or(0);
+        }
+        (self.partial.usage, self.partial.cache_write_1h) = (reply, reply_1h);
     }
 }
 
@@ -312,6 +372,7 @@ mod tests {
             effort: Some("high"),
             max_output: None,
             cache_key: "thread-1",
+            compact_at: None,
         };
         let cached = json!({"type": "ephemeral"});
         assert_eq!(
@@ -364,6 +425,7 @@ mod tests {
             effort: Some("high"),
             max_output: Some(100),
             cache_key: "",
+            compact_at: None,
         };
         assert_eq!(
             body(&request),
@@ -381,6 +443,76 @@ mod tests {
     }
 
     #[test]
+    fn a_request_has_claude_compact_past_the_point_it_names() {
+        let (system, messages, _) = request_parts();
+        let model = claude();
+        let request = Request {
+            model: &model,
+            system,
+            messages: &messages,
+            tools: &[],
+            effort: None,
+            max_output: None,
+            cache_key: "",
+            compact_at: Some(180_000),
+        };
+        assert_eq!(
+            body(&request)["context_management"],
+            json!({"edits": [
+                {"type": "clear_thinking_20251015", "keep": "all"},
+                {"type": "compact_20260112", "trigger": {"type": "input_tokens", "value": 180_000}},
+            ]})
+        );
+        assert!(headers(&request).contains(&("anthropic-beta", "compact-2026-01-12".to_owned())));
+
+        let plain = Model { efforts: vec![], ..claude() };
+        let request = Request { model: &plain, compact_at: Some(1000), ..request };
+        assert_eq!(
+            body(&request)["context_management"],
+            json!({"edits": [{"type": "compact_20260112", "trigger": {"type": "input_tokens", "value": 50_000}}]})
+        );
+    }
+
+    #[test]
+    fn a_summary_that_came_to_nothing_is_still_counted() {
+        let stream = concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"compaction\",\"content\":null}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"Done.\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":3,",
+            "\"iterations\":[{\"type\":\"compaction\",\"input_tokens\":900,\"output_tokens\":20},{\"type\":\"message\",\"input_tokens\":5,\"output_tokens\":3}]}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (partial, _, outcome) = replay(Stream::default(), stream);
+        assert_eq!(outcome, Ok(Progress::Complete));
+        let summary = partial.compaction.expect("the summary step is lost");
+        assert_eq!((summary.text.as_str(), summary.usage), ("", Usage { input: 900, output: 20, ..Usage::default() }));
+        assert_eq!(partial.usage, Usage { input: 5, output: 3, ..Usage::default() });
+
+        let plain = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":5,\"output_tokens\":3,\"iterations\":[{\"type\":\"message\",\"input_tokens\":5,\"output_tokens\":3}]}}\n\n";
+        assert!(replay(Stream::default(), plain).0.compaction.is_none());
+    }
+
+    #[test]
+    fn a_reply_that_compacted_has_the_summary_and_what_each_cost() {
+        let (partial, chunks, outcome) = replay(Stream::default(), include_str!("fixtures/anthropic_compaction.sse"));
+        assert_eq!(outcome, Ok(Progress::Complete));
+        let summary = partial.compaction.expect("no compaction");
+        assert!(summary.text.starts_with("The user asked me to read a set of Rust source files"), "{}", summary.text);
+        let counts = (summary.usage, summary.cache_write_1h);
+        assert_eq!(counts, (Usage { input: 48, output: 486, cache_write: 99950, ..Usage::default() }, 99950));
+        assert_eq!((partial.usage, partial.cache_write_1h), (Usage { input: 2, output: 150, cache_write: 575, ..Usage::default() }, 0));
+        assert!(
+            matches!(partial.content.as_slice(), [Block::Thinking { .. }, Block::Text { text, .. }] if text.starts_with("`context.rs` builds")),
+            "{:?}",
+            partial.content
+        );
+        assert_eq!(chunks[..2], [Chunk::Compacting, Chunk::Compacted]);
+        assert!(chunks[2..].iter().all(|c| matches!(c, Chunk::Thinking { index: 0, .. } | Chunk::Text { index: 1, .. })), "{chunks:?}");
+    }
+
+    #[test]
     fn breakpoints_stay_within_the_four_the_api_allows() {
         let (system, _, tools) = request_parts();
         let model = claude();
@@ -389,7 +521,16 @@ mod tests {
         };
         let mut messages: Vec<Message> = ["one", "two", "three", "four"].iter().flat_map(|text| turn(text)).collect();
         messages.push(Message::User(vec![Part::Text("five".into())]));
-        let request = Request { model: &model, system, messages: &messages, tools: &tools, effort: None, max_output: None, cache_key: "" };
+        let request = Request {
+            model: &model,
+            system,
+            messages: &messages,
+            tools: &tools,
+            effort: None,
+            max_output: None,
+            cache_key: "",
+            compact_at: None,
+        };
         let body = body(&request);
         assert_eq!(body.to_string().matches("cache_control").count(), 4);
         let marked: Vec<&str> = body["messages"]
