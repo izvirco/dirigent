@@ -1705,6 +1705,7 @@ impl Dirigent {
                     this.clock = second;
                     this.ticks += 1;
                     if this.ticks % USAGE_REFRESH_SECS == 0 && this.modal == Some(Modal::Usage) {
+                        this.usage.catch_up();
                         match this.usage.tab {
                             usage::Tab::Mine if this.usage.at_now() => this.request_usage(cx),
                             usage::Tab::Board => this.fetch_board(cx),
@@ -2089,6 +2090,7 @@ impl Dirigent {
         self.modal = Some(Modal::Usage);
         self.menu = None;
         self.focus(self.focus_handle.clone(), cx);
+        self.usage.catch_up();
         self.request_usage(cx);
         if self.usage.tab == usage::Tab::Board {
             self.fetch_board(cx);

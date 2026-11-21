@@ -161,6 +161,8 @@ pub struct State {
     pub limit: String,
     pub hover: Option<Point<Pixels>>,
     plot: Rc<RefCell<Bounds<Pixels>>>,
+    /// The window is a range up to now (not paged back, not custom), so it moves on with now.
+    follows_now: bool,
 }
 
 impl State {
@@ -206,7 +208,15 @@ impl State {
         self.range = range;
         self.until = align(now_ms(), bucket_for(span)) + bucket_for(span);
         self.since = self.until - span;
+        self.follows_now = true;
         self.drop_window();
+    }
+
+    /// Moves a window that follows now on, once now has left it.
+    pub fn catch_up(&mut self) {
+        if self.follows_now && !self.at_now() {
+            self.set_range(self.range);
+        }
     }
 
     pub fn page(&mut self, dir: i64) {
@@ -217,6 +227,7 @@ impl State {
         }
         self.since += dir * span;
         self.until += dir * span;
+        self.follows_now = false;
         self.drop_window();
         if self.until > now {
             self.set_range(self.range);
@@ -226,6 +237,7 @@ impl State {
     pub fn set_custom(&mut self, from: NaiveDate, to: NaiveDate) {
         let (from, to) = if from <= to { (from, to) } else { (to, from) };
         self.range = Range::Custom;
+        self.follows_now = false;
         self.since = midnight(from);
         self.until = midnight(to) + DAY;
         self.drop_window();
@@ -324,6 +336,8 @@ struct Series {
     from: usize,
     avatar: Option<Arc<Image>>,
     you: bool,
+    member_of: Option<String>,
+    pool: Option<Pool>,
 }
 
 impl Series {
@@ -339,6 +353,8 @@ impl Series {
             from: 0,
             avatar: None,
             you: false,
+            member_of: None,
+            pool: None,
         }
     }
 
@@ -361,6 +377,23 @@ struct Model {
     series: Vec<Series>,
     total: Totals,
     label_line_ends: bool,
+    end: i64,
+    accounts: Vec<Series>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Pool {
+    capacity: f64,
+    now: Option<i64>,
+    used_now: f64,
+    resets: Vec<Reset>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Reset {
+    at: i64,
+    /// How much of the pool is still used once the account has started over.
+    used_after: f64,
 }
 
 impl Model {
@@ -368,7 +401,9 @@ impl Model {
         let palette = palette();
         let mut total = Totals::default();
         for (i, s) in series.iter_mut().enumerate() {
-            s.color = palette[i % palette.len()];
+            if s.color == 0 {
+                s.color = palette[i % palette.len()];
+            }
             s.hidden = view.hidden.contains(&s.key);
             if !s.hidden {
                 total.sum(&s.total);
@@ -380,16 +415,29 @@ impl Model {
                 }
             }
         }
-        Self { since, bucket, slots, metric: view.metric, running: view.running, series, total, label_line_ends }
+        let end = since + slots as i64 * bucket;
+        Self { since, bucket, slots, metric: view.metric, running: view.running, series, total, label_line_ends, end, accounts: vec![] }
     }
 
     fn visible(&self) -> impl Iterator<Item = &Series> {
         self.series.iter().filter(|s| !s.hidden)
     }
 
+    fn moves(&self, line: &Series, i: usize) -> Vec<(&Series, f64)> {
+        let mut moves: Vec<(&Series, f64)> = self
+            .accounts
+            .iter()
+            .filter(|a| !a.hidden && a.member_of.as_ref() == Some(&line.key) && i > 0)
+            .map(|s| (s, s.slots[i].used - s.slots[i - 1].used))
+            .filter(|(_, d)| d.abs() >= 0.005)
+            .collect();
+        moves.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+        moves
+    }
+
     fn scale(&self) -> f64 {
         if self.metric == Metric::Used {
-            return 1.;
+            return self.visible().filter_map(|s| Some(s.pool.as_ref()?.capacity)).fold(1., f64::max);
         }
         let max = self.visible().flat_map(|s| (s.from..self.slots).map(|i| s.at(i, self.metric))).fold(0., f64::max);
         if max <= 0. {
@@ -434,12 +482,16 @@ fn mine(s: &State) -> Model {
     Model::new(s.since, bucket, slots, series, &s.mine, false)
 }
 
-fn proxy(s: &State) -> Model {
+fn proxy(s: &State, now: i64) -> Model {
     let bucket = s.bucket();
-    let slots = ((s.until - s.since + bucket - 1) / bucket).max(1) as usize;
+    let at_now = s.since <= now && now < s.until;
+    // Up to the slot now is in: what comes after is the resets'.
+    let until = if at_now { now + 1 } else { s.until };
+    let slots = ((until - s.since + bucket - 1) / bucket).max(1) as usize;
     let limit = s.limit();
     let many = s.proxies.values().filter(|p| !p.accounts.is_empty()).count() > 1;
-    let mut series = vec![];
+    let mut accounts = vec![];
+    let mut live: HashMap<String, (f64, Option<i64>)> = HashMap::new();
     for (host, p) in &s.proxies {
         for a in &p.accounts {
             let detail = if many { format!("{} · {host}", a.provider) } else { a.provider.clone() };
@@ -450,18 +502,76 @@ fn proxy(s: &State) -> Model {
                 sampled[i] = Some(sampled[i].map_or(x.used, |v| v.max(x.used)));
             }
             line.from = sampled.iter().position(Option::is_some).unwrap_or(slots);
-            let mut last = 0.;
+            // Before its first sample the account had that sample's use: a limit only moves when the account works or starts over.
+            let mut last = sampled.get(line.from).copied().flatten().unwrap_or(0.);
             for (slot, used) in line.slots.iter_mut().zip(sampled) {
                 last = used.unwrap_or(last);
                 slot.used = last.min(1.);
             }
-            series.push(line);
+            let current = a.limits.iter().find(|l| l.name == limit);
+            let pool = if many { format!("{host}/{}", a.provider) } else { a.provider.clone() };
+            line.member_of = (current.is_some() || line.from < slots).then_some(pool);
+            line.color = provider_color(&a.provider);
+            line.hidden = s.proxy.hidden.contains(&line.key);
+            let used = current.map_or(last.min(1.), |l| l.used_at(now).clamp(0., 1.));
+            live.insert(line.key.clone(), (used, current.and_then(|l| l.resets_at).filter(|at| *at > now)));
+            accounts.push(line);
         }
     }
-    series.sort_by(|a, b| a.key.cmp(&b.key));
-    let mut model = Model::new(s.since, bucket, slots, series, &s.proxy, false);
+    accounts.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut pools: Vec<&String> = accounts.iter().filter_map(|a| a.member_of.as_ref()).collect();
+    pools.sort();
+    pools.dedup();
+    let mut lines = vec![];
+    for key in pools {
+        let members: Vec<&Series> = accounts.iter().filter(|a| !a.hidden && a.member_of.as_ref() == Some(key)).collect();
+        let Some(first) = members.first() else { continue };
+        let capacity = members.len() as f64;
+        let label = if many { first.detail.clone() } else { key.clone() };
+        let mut line = Series::new(key.clone(), label, String::new(), slots);
+        line.color = first.color;
+        line.from = members.iter().map(|m| m.from).min().unwrap_or(slots);
+        for (i, slot) in line.slots.iter_mut().enumerate() {
+            slot.used = members.iter().map(|m| m.slots[i].used).sum::<f64>();
+        }
+        let now_used: Vec<(f64, Option<i64>)> = members.iter().map(|m| live[&m.key]).collect();
+        let used_now = now_used.iter().map(|m| m.0).sum::<f64>();
+        let mut resets: Vec<(i64, f64)> =
+            now_used.iter().filter(|m| at_now && m.0 > 0.).filter_map(|&(used, at)| Some((at?, used))).collect();
+        resets.sort_by_key(|r| r.0);
+        let mut used = used_now;
+        let resets = resets
+            .into_iter()
+            .map(|(at, freed)| {
+                used = (used - freed).max(0.);
+                Reset { at, used_after: used }
+            })
+            .collect();
+        line.pool = Some(Pool { capacity, now: at_now.then_some(now), used_now, resets });
+        lines.push(line);
+    }
+    let mut model = Model::new(s.since, bucket, slots, lines, &s.proxy, false);
     model.metric = Metric::Used;
+    model.end = model.end.max(s.until);
+    let last = model.series.iter().filter_map(|l| l.pool.as_ref()?.resets.last()).map(|r| r.at).max();
+    if let Some(last) = last {
+        model.end = model.end.max(last + (last - s.since) / 25);
+    }
+    model.accounts = accounts;
     model
+}
+
+fn provider_color(provider: &str) -> u32 {
+    match provider {
+        "claude" | "anthropic" => 0xd97757ff,
+        "codex" | "openai" => theme::t().fg,
+        name => {
+            let h = name.bytes().fold(0x811c9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x01000193));
+            let c = gpui::Rgba::from(gpui::hsla((h % 360) as f32 / 360., 0.55, 0.65, 1.));
+            let byte = |v: f32| (v * 255.).round() as u32;
+            byte(c.r) << 24 | byte(c.g) << 16 | byte(c.b) << 8 | 0xff
+        }
+    }
 }
 
 fn account_key(host: &str, id: &str) -> String {
@@ -528,23 +638,32 @@ fn board(board: Option<&Board>, view: &View, you: Option<&str>, avatars: &HashMa
 struct Layout {
     bounds: Bounds<Pixels>,
     plot: Bounds<Pixels>,
+    since: i64,
+    end: i64,
+    bucket: i64,
+    slots: usize,
 }
 
 impl Layout {
-    fn new(bounds: Bounds<Pixels>, labels: bool) -> Self {
+    fn new(bounds: Bounds<Pixels>, model: &Model) -> Self {
         let h = (bounds.size.height - u(AXIS + BAND)).max(px(0.));
-        let w = (bounds.size.width - if labels { u(LABELS_W) } else { px(0.) }).max(px(0.));
+        let w = (bounds.size.width - if model.label_line_ends { u(LABELS_W) } else { px(0.) }).max(px(0.));
         let plot = Bounds::new(point(bounds.left(), bounds.top() + u(BAND)), size(w, h));
-        Self { bounds, plot }
+        Self { bounds, plot, since: model.since, end: model.end, bucket: model.bucket, slots: model.slots }
     }
 
-    fn x(&self, i: usize, n: usize) -> Pixels {
-        self.plot.left() + self.plot.size.width * ((i as f32 + 0.5) / n as f32)
+    fn at(&self, t: i64) -> Pixels {
+        self.plot.left() + self.plot.size.width * ((t - self.since) as f64 / (self.end - self.since).max(1) as f64) as f32
     }
 
-    fn slot_at(&self, x: Pixels, n: usize) -> Option<usize> {
+    fn x(&self, i: usize) -> Pixels {
+        self.at(self.since + i as i64 * self.bucket + self.bucket / 2)
+    }
+
+    fn slot_at(&self, x: Pixels) -> Option<usize> {
         let f = f32::from(x - self.plot.left()) / f32::from(self.plot.size.width);
-        (0. ..1.).contains(&f).then(|| ((f * n as f32) as usize).min(n - 1))
+        let t = self.since + (f as f64 * (self.end - self.since) as f64) as i64;
+        ((0. ..1.).contains(&f) && t < self.since + self.slots as i64 * self.bucket).then(|| ((t - self.since) / self.bucket) as usize)
     }
 }
 
@@ -554,9 +673,9 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
     let model = Rc::new(match s.tab {
         Tab::Mine => mine(s),
         Tab::Board => board(lb.board.as_ref(), &s.board, lb.active(&this.forge.status).map(|a| a.id.as_str()), &lb.avatars),
-        Tab::Proxy => proxy(s),
+        Tab::Proxy => proxy(s, now_ms()),
     });
-    let hover_slot = s.hover.and_then(|p| Layout::new(*s.plot.borrow(), model.label_line_ends).slot_at(p.x, model.slots));
+    let hover_slot = s.hover.and_then(|p| Layout::new(*s.plot.borrow(), &model).slot_at(p.x));
     let (when, hero, list) = match s.tab {
         Tab::Mine => {
             let [metric, mode] = view_controls(this, &model, cx);
@@ -915,8 +1034,8 @@ fn empty_text(this: &Dirigent, model: &Model) -> Option<&'static str> {
             Some(_) if model.series.iter().all(|s| s.total.messages == 0) => Some("Nothing burned in this window yet"),
             Some(_) => None,
         },
-        Tab::Proxy if model.series.is_empty() => None,
-        Tab::Proxy if model.series.iter().all(|s| s.from + 1 >= model.slots) => Some("No history in this window yet"),
+        Tab::Proxy if model.accounts.is_empty() => None,
+        Tab::Proxy if model.accounts.iter().all(|s| s.from + 1 >= model.slots) => Some("No history in this window yet"),
         Tab::Proxy => None,
     }
 }
@@ -929,14 +1048,14 @@ fn chart(this: &Dirigent, model: Rc<Model>, hover_slot: Option<usize>, cx: &mut 
         |_, _, _| {},
         move |bounds, _, window, cx| {
             *plot.borrow_mut() = bounds;
-            paint(&paint_model, &Layout::new(bounds, paint_model.label_line_ends), hover_slot, window, cx);
+            paint(&paint_model, &Layout::new(bounds, &paint_model), hover_slot, window, cx);
         },
     )
     .size_full();
     let empty = empty_text(this, &model).map(|text| {
         div().absolute().inset_0().flex().items_center().justify_center().pb(u(AXIS)).text_color(rgba(theme::t().fg_2)).child(text)
     });
-    let card = hover_slot.zip(s.hover).map(|(i, p)| readout(&model, i, p, &Layout::new(*s.plot.borrow(), model.label_line_ends)));
+    let card = hover_slot.zip(s.hover).map(|(i, p)| readout(&model, i, p, &Layout::new(*s.plot.borrow(), &model)));
     div()
         .id("usage-chart")
         .relative()
@@ -965,7 +1084,7 @@ fn paint(model: &Model, layout: &Layout, hover: Option<usize>, window: &mut Wind
     let soft: Hsla = rgba(theme::t().line_soft).into();
     let (bounds, plot) = (layout.bounds, layout.plot);
 
-    let span = model.bucket * n as i64;
+    let span = model.end - model.since;
     let px_per_ms = f32::from(plot.size.width) / span as f32;
     let step = TICKS.into_iter().find(|t| *t as f32 * px_per_ms >= TICK_MIN_PX * theme::zoom()).unwrap_or(TICKS[TICKS.len() - 1]);
     let mut t = align(model.since, step);
@@ -985,25 +1104,45 @@ fn paint(model: &Model, layout: &Layout, hover: Option<usize>, window: &mut Wind
     let max = model.scale();
     let y_of = |v: f64| plot.bottom() - plot.size.height * (v / max) as f32;
     window.paint_quad(fill(Bounds::new(point(plot.left(), plot.bottom()), size(plot.size.width, px(1.))), line));
-    for f in GRID {
-        let y = y_of(max * f);
+    let grid: Vec<f64> = match metric {
+        Metric::Used if (2. ..=8.).contains(&max) => (1..=max as usize).map(|k| k as f64).collect(),
+        _ => GRID.map(|f| max * f).into(),
+    };
+    for v in grid {
+        let y = y_of(v);
         window.paint_quad(fill(Bounds::new(point(plot.left(), y), size(plot.size.width, px(1.))), soft));
-        let label = metric.fmt(max * f);
+        let label = metric.fmt(v);
         let w = text_width(&label, text::xs(), window);
         paint_text(&label, text::xs(), theme::t().fg_2, point(plot.right() - w, y - u(16.)), window, cx);
     }
 
+    if let Some(now) = model.visible().find_map(|s| s.pool.as_ref()?.now) {
+        window.paint_quad(fill(Bounds::new(point(layout.at(now), plot.top()), size(px(1.), plot.size.height)), line));
+    }
+
     for series in model.visible().collect::<Vec<_>>().into_iter().rev() {
-        let pts: Vec<Point<Pixels>> = (series.from..n).map(|i| point(layout.x(i, n), y_of(series.at(i, metric)))).collect();
+        let mut pts: Vec<Point<Pixels>> =
+            (series.from..n).map(|i| point(slot_x_until_now(layout, series, i), y_of(series.at(i, metric)))).collect();
+        let future = series.pool.as_ref().and_then(|p| Some((p, p.now?)));
+        if let Some((pool, now)) = future.filter(|_| !pts.is_empty()) {
+            pts.push(point(layout.at(now), y_of(pool.used_now)));
+        }
         let color: Hsla = rgba(series.color).into();
-        if metric != Metric::Used
-            && let Some(area) = area_path(&pts, plot.bottom())
-        {
-            let fade = linear_gradient(180., linear_color_stop(color.opacity(0.22), 0.), linear_color_stop(color.opacity(0.), 1.));
-            window.paint_path(area, fade);
+        let fade = |k: f32| linear_gradient(180., linear_color_stop(color.opacity(0.22 * k), 0.), linear_color_stop(color.opacity(0.), 1.));
+        if let Some(area) = area_path(&pts, plot.bottom()) {
+            window.paint_path(area, fade(1.));
         }
         if let Some(stroke) = line_path(&pts) {
             window.paint_path(stroke, color);
+        }
+        if let Some((pool, now)) = future {
+            let steps = future_steps(pool, now, layout, &y_of);
+            if let Some(area) = steps_area(&steps, plot.bottom()) {
+                window.paint_path(area, fade(0.5));
+            }
+            if let Some(stroke) = dashed_steps(&steps) {
+                window.paint_path(stroke, color.opacity(0.8));
+            }
         }
     }
 
@@ -1012,12 +1151,55 @@ fn paint(model: &Model, layout: &Layout, hover: Option<usize>, window: &mut Wind
     }
 
     if let Some(i) = hover {
-        let x = layout.x(i, n);
+        let x = model.visible().next().map_or(layout.x(i), |s| slot_x_until_now(layout, s, i));
         window.paint_quad(fill(Bounds::new(point(x, plot.top()), size(px(1.), plot.size.height)), rgba(theme::t().fg_2)));
         for series in model.visible().filter(|s| i >= s.from) {
             dot(point(x, y_of(series.at(i, metric))), series.color, window);
         }
     }
+}
+
+/// A pool's slot now is drawn at now, not in its middle, where its dashed line goes on.
+fn slot_x_until_now(layout: &Layout, series: &Series, i: usize) -> Pixels {
+    let x = layout.x(i);
+    match series.pool.as_ref().and_then(|p| p.now) {
+        Some(now) => x.min(layout.at(now)),
+        None => x,
+    }
+}
+
+fn future_steps(pool: &Pool, now: i64, layout: &Layout, y_of: &dyn Fn(f64) -> Pixels) -> Vec<Point<Pixels>> {
+    let mut y = y_of(pool.used_now);
+    let mut pts = vec![point(layout.at(now), y)];
+    for r in &pool.resets {
+        let x = layout.at(r.at);
+        pts.push(point(x, y));
+        y = y_of(r.used_after);
+        pts.push(point(x, y));
+    }
+    pts.push(point(layout.plot.right(), y));
+    pts
+}
+
+fn dashed_steps(pts: &[Point<Pixels>]) -> Option<gpui::Path<Pixels>> {
+    let mut p = PathBuilder::stroke(u(LINE_W)).dash_array(&[u(4.), u(3.)]);
+    p.move_to(*pts.first()?);
+    for pt in &pts[1..] {
+        p.line_to(*pt);
+    }
+    p.build().ok()
+}
+
+fn steps_area(pts: &[Point<Pixels>], base: Pixels) -> Option<gpui::Path<Pixels>> {
+    let (first, last) = (pts.first()?, pts.last()?);
+    let mut p = PathBuilder::fill();
+    p.move_to(point(first.x, base));
+    for pt in pts {
+        p.line_to(*pt);
+    }
+    p.line_to(point(last.x, base));
+    p.close();
+    p.build().ok()
 }
 
 fn dot(c: Point<Pixels>, color: u32, window: &mut Window) {
@@ -1039,7 +1221,7 @@ fn paint_labels(model: &Model, layout: &Layout, y_of: &dyn Fn(f64) -> Pixels, wi
     let size_text = text::xs();
     for ((series, y_end), y) in ends.into_iter().zip(placed) {
         let y = px(y);
-        dot(point(layout.x(n - 1, n), y_end), series.color, window);
+        dot(point(layout.x(n - 1), y_end), series.color, window);
         let left = layout.plot.right() + u(12.);
         let ring = Bounds::new(point(left - px(1.5), y - half - px(1.5)), size(half * 2. + px(3.), half * 2. + px(3.)));
         window.paint_quad(fill(ring, rgba(series.color)).corner_radii(half + px(1.5)));
@@ -1175,18 +1357,7 @@ fn readout(model: &Model, i: usize, mouse: Point<Pixels>, layout: &Layout) -> An
         (false, false) => format!("{} {} – {}", a.format("%b %-d"), a.format("%H:%M"), b.format("%H:%M")),
         (false, true) => format!("Through {}", b.format("%b %-d %H:%M")),
     };
-    let mut lines: Vec<&Series> = model.visible().filter(|s| i >= s.from).collect();
-    lines.sort_by(|x, y| y.at(i, model.metric).total_cmp(&x.at(i, model.metric)));
-    let rows = div().grid().grid_cols_max_content(4).gap_x_2().gap_y_1().items_center().children(lines.iter().flat_map(|s| {
-        let t = s.slots[i];
-        let split = if model.metric == Metric::Used { String::new() } else { t.split() };
-        [
-            div().size(u(7.)).rounded_full().bg(rgba(s.color)),
-            div().w(u(140.)).truncate().child(s.label.clone()),
-            div().min_w(u(56.)).whitespace_nowrap().text_color(rgba(theme::t().fg)).child(model.metric.fmt(model.metric.of(&t))),
-            div().whitespace_nowrap().text_color(rgba(theme::t().fg_1)).child(split),
-        ]
-    }));
+    let body = rows(model, i);
     let card = div()
         .flex()
         .flex_col()
@@ -1201,7 +1372,7 @@ fn readout(model: &Model, i: usize, mouse: Point<Pixels>, layout: &Layout) -> An
         .text_size(text::sm())
         .line_height(u(17.))
         .child(div().text_color(rgba(theme::t().fg_2)).child(when))
-        .when(!lines.is_empty(), |d| d.child(rows));
+        .children(body);
     let right_half = mouse.x > layout.plot.left() + layout.plot.size.width / 2.;
     let (anchor, dx) = if right_half { (Anchor::TopRight, u(-16.)) } else { (Anchor::TopLeft, u(16.)) };
     div()
@@ -1213,6 +1384,35 @@ fn readout(model: &Model, i: usize, mouse: Point<Pixels>, layout: &Layout) -> An
             anchored().anchor(anchor).position(point(mouse.x + dx, mouse.y + u(16.))).snap_to_window_with_margin(u(8.)).child(card),
         ))
         .into_any()
+}
+
+fn rows(model: &Model, i: usize) -> Option<Div> {
+    let t = theme::t();
+    let mut lines: Vec<&Series> = model.visible().filter(|s| i >= s.from).collect();
+    lines.sort_by(|x, y| y.at(i, model.metric).total_cmp(&x.at(i, model.metric)));
+    let rows = div().grid().grid_cols_max_content(4).gap_x_2().gap_y_1().items_center().children(lines.iter().flat_map(|s| {
+        let slot = s.slots[i];
+        let split = match &s.pool {
+            Some(pool) => format!("used of {}", percent(pool.capacity)),
+            None => slot.split(),
+        };
+        let line = [
+            div().size(u(7.)).rounded_full().bg(rgba(s.color)),
+            div().w(u(140.)).truncate().child(s.label.clone()),
+            div().min_w(u(56.)).whitespace_nowrap().text_color(rgba(t.fg)).child(model.metric.fmt(model.metric.of(&slot))),
+            div().whitespace_nowrap().text_color(rgba(t.fg_1)).child(split),
+        ];
+        let moves = model.moves(s, i).into_iter().flat_map(|(a, d)| {
+            let what = if d > 0. { format!("used {}", percent(d)) } else { format!("started over, {} back", percent(-d)) };
+            [
+                div(),
+                div().w(u(140.)).truncate().text_color(rgba(t.fg_1)).child(a.label.clone()),
+                div().col_span(2).whitespace_nowrap().text_color(rgba(t.fg_1)).child(what),
+            ]
+        });
+        line.into_iter().chain(moves).collect::<Vec<_>>()
+    }));
+    (!lines.is_empty()).then_some(rows)
 }
 
 fn col(w: f32, text: impl Into<SharedString>, color: u32) -> Div {
@@ -1309,7 +1509,7 @@ fn accounts(this: &Dirigent, model: &Model, cx: &mut Context<Dirigent>) -> Div {
         div().w(u(LIMIT_W)).flex_shrink_0().flex().flex_row().child(title)
     }));
     let rows: Vec<Stateful<Div>> = model
-        .series
+        .accounts
         .iter()
         .filter_map(|series| {
             let a = by_key.get(&series.key)?;
@@ -1510,25 +1710,107 @@ mod tests {
             },
         );
         assert_eq!((s.limits(), s.limit()), (vec!["7d", "7d_oi"], "7d"));
-        let m = proxy(&s);
+        let m = proxy(&s, now_ms());
         let used = |x: &Series| x.slots.iter().take(5).map(|t| t.used).collect::<Vec<_>>();
-        assert_eq!((m.series[0].label.as_str(), m.series[0].from), ("a", m.slots));
-        assert_eq!((m.series[1].label.as_str(), m.series[1].from, used(&m.series[1])), ("b", 1, vec![0., 0.2, 0.2, 1., 1.]));
-        assert_eq!((m.metric, m.scale()), (Metric::Used, 1.));
+        let (a, b) = (&m.accounts[0], &m.accounts[1]);
+        assert_eq!((a.label.as_str(), a.from, a.member_of.as_deref()), ("a", m.slots, None));
+        assert_eq!((b.label.as_str(), b.from, used(b)), ("b", 1, vec![0.2, 0.2, 0.2, 1., 1.]));
+        assert_eq!((m.series.len(), m.series[0].label.as_str(), used(&m.series[0])), (1, "claude", vec![0.2, 0.2, 0.2, 1., 1.]));
+        assert_eq!((m.metric, m.scale(), m.end), (Metric::Used, 1., s.until));
+        assert_eq!(m.series[0].pool, Some(Pool { capacity: 1., now: None, used_now: 0., resets: vec![] }));
         s.limit = "5h".into();
         assert_eq!(s.limit(), "7d");
         s.page(-1);
         assert_eq!((s.proxies["local"].accounts.len(), s.proxies["local"].samples.len()), (2, 0));
         let theirs = Proxy { url: "http://q".into(), accounts: vec![account("b", vec![limit("7d", 0.1, 0)])], ..Proxy::default() };
         s.proxies.insert("remote".into(), theirs);
-        let m = proxy(&s);
-        let rows = |m: &Model| m.series.iter().map(|x| (x.key.clone(), x.detail.clone())).collect::<Vec<_>>();
+        let m = proxy(&s, now_ms());
+        let rows = |m: &Model| m.accounts.iter().map(|x| (x.key.clone(), x.detail.clone())).collect::<Vec<_>>();
         let want = [("local/a", "claude · local"), ("local/b", "claude · local"), ("remote/b", "claude · remote")];
         assert_eq!(rows(&m), want.map(|(key, detail)| (key.to_owned(), detail.to_owned())));
+        let lines = m.series.iter().map(|x| (x.key.as_str(), x.label.as_str())).collect::<Vec<_>>();
+        assert_eq!(lines, [("local/claude", "claude · local"), ("remote/claude", "claude · remote")]);
         let failing = ProxyAccount { error: Some("token expired".into()), ..ProxyAccount::default() };
         assert_eq!((trouble(&ProxyAccount::default()), trouble(&failing)), (None, Some("failing")));
         assert_eq!(trouble(&ProxyAccount { disabled: true, ..failing }), Some("disabled"));
         assert_eq!([time_left(59_000, 0), time_left(125 * MINUTE, 0), time_left(100 * HOUR, 0)], ["0m", "2h 05m", "4d 4h"]);
+    }
+
+    #[test]
+    fn proxy_pools_a_line_per_provider_down_to_its_last_reset() {
+        let now = now_ms();
+        let mut s = State { limit: "7d".into(), ..State::default() };
+        s.set_range(Range::Day);
+        let k = ((s.until - s.since) / s.bucket()) as usize - 3;
+        let at = |slot: usize| s.since + slot as i64 * s.bucket();
+        let account = |id: &str, provider: &str, limits: Vec<ProxyLimit>| ProxyAccount {
+            id: id.into(),
+            provider: provider.into(),
+            name: id.into(),
+            limits,
+            ..ProxyAccount::default()
+        };
+        let week = |used: f64, resets_at: i64| vec![ProxyLimit { name: "7d".into(), used, resets_at: Some(resets_at) }];
+        let sample =
+            |slot: usize, account: &str, used: f64| ProxySample { start: at(slot), account: account.into(), limit: "7d".into(), used };
+        s.proxies.insert(
+            "local".into(),
+            Proxy {
+                accounts: vec![
+                    account("x", "claude", week(0.5, now + 2 * HOUR)),
+                    account("w", "claude", week(0.25, now + DAY)),
+                    account("y", "codex", week(0.25, now + 3 * HOUR)),
+                    account("z", "claude", vec![]),
+                ],
+                samples: vec![sample(k, "x", 0.25), sample(k + 1, "x", 0.5), sample(k, "w", 0.25), sample(k, "y", 0.25)],
+                ..Proxy::default()
+            },
+        );
+        let m = proxy(&s, now);
+        let (claude, codex) = (&m.series[0], &m.series[1]);
+        assert_eq!(
+            (claude.label.as_str(), claude.color, codex.label.as_str(), codex.color),
+            ("claude", 0xd97757ff, "codex", theme::t().fg)
+        );
+        assert_eq!((claude.slots[k].used, claude.slots[k + 1].used, codex.slots[k + 1].used), (0.5, 0.75, 0.25));
+        assert_eq!(m.moves(claude, k + 1).iter().map(|(a, d)| (a.label.as_str(), *d)).collect::<Vec<_>>(), [("x", 0.25)]);
+        let reset = |at: i64, used_after: f64| Reset { at, used_after };
+        let want = Pool { capacity: 2., now: Some(now), used_now: 0.75, resets: vec![reset(now + 2 * HOUR, 0.25), reset(now + DAY, 0.)] };
+        assert_eq!(claude.pool, Some(want));
+        assert_eq!(codex.pool, Some(Pool { capacity: 1., now: Some(now), used_now: 0.25, resets: vec![reset(now + 3 * HOUR, 0.)] }));
+        assert!(m.scale() == 2. && m.end > now + DAY);
+        assert_eq!(m.slots as i64, (now - s.since) / s.bucket() + 1, "the slots stop at now");
+        let mut later = State { limit: "7d".into(), proxies: s.proxies.clone(), ..State::default() };
+        let tomorrow = local(now + DAY).date_naive();
+        later.set_custom(tomorrow, tomorrow);
+        assert!(proxy(&later, now).series.iter().all(|l| l.pool.as_ref().unwrap().now.is_none()), "a window after now has no now");
+        s.proxy.hidden.insert("local/x".into());
+        let pool = proxy(&s, now).series.remove(0).pool.unwrap();
+        assert_eq!((pool.capacity, pool.used_now), (1., 0.25));
+        assert_eq!(provider_color("gemini"), provider_color("gemini"));
+        assert_ne!(provider_color("gemini"), provider_color("claude"));
+    }
+
+    #[test]
+    fn a_range_follows_now_until_paged_back() {
+        let mut s = State::new();
+        s.set_range(Range::Day);
+        let (since, until) = (s.since, s.until);
+        let stale = |s: &mut State| {
+            s.since -= DAY;
+            s.until -= DAY;
+        };
+        stale(&mut s);
+        s.catch_up();
+        assert_eq!((s.since, s.until), (since, until));
+        s.page(-1);
+        s.catch_up();
+        assert_eq!(s.until, until - DAY);
+        s.set_custom(local(since).date_naive(), local(since).date_naive());
+        stale(&mut s);
+        let custom = s.until;
+        s.catch_up();
+        assert_eq!(s.until, custom);
     }
 
     #[test]
