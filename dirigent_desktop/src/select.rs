@@ -1,7 +1,7 @@
 use gpui::{
     App, Bounds, CursorStyle, ElementId, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, SharedString, StyledText, TextLayout, Window,
-    WrappedLineLayout, point, prelude::*, px, rgba,
+    MouseDownEvent, MouseUpEvent, PathBuilder, Pixels, Point, SharedString, StyledText, TextLayout, Window, WrappedLineLayout, point,
+    prelude::*, px, rgba, size,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -230,9 +230,14 @@ fn link_at(links: &[(Range<usize>, SharedString)], layout: &TextLayout, p: Point
     links.iter().find(|(r, _)| r.contains(&ix)).map(|(_, url)| url.clone())
 }
 
+pub struct Hitboxes {
+    block: Hitbox,
+    link_rows: Vec<Hitbox>,
+}
+
 impl Element for Block {
     type RequestLayoutState = ();
-    type PrepaintState = Hitbox;
+    type PrepaintState = Hitboxes;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -260,9 +265,23 @@ impl Element for Block {
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
-    ) -> Hitbox {
+    ) -> Hitboxes {
         self.text.prepaint(None, id, bounds, &mut (), window, cx);
-        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+        let block = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        if self.links.is_empty() {
+            return Hitboxes { block, link_rows: vec![] };
+        }
+        let layout = self.text.layout();
+        let (origin, lh) = (layout.bounds().origin, layout.line_height());
+        let lines = layout.line_layouts();
+        let link_rows = self
+            .links
+            .iter()
+            .flat_map(|(range, _)| range_rows(lines.iter().map(|l| &**l), origin, lh, range.clone()))
+            .filter(|row| row.x1 > row.x0)
+            .map(|row| window.insert_hitbox(Bounds::new(point(row.x0, row.y), size(row.x1 - row.x0, lh)), HitboxBehavior::Normal))
+            .collect();
+        Hitboxes { block, link_rows }
     }
 
     fn paint(
@@ -271,23 +290,18 @@ impl Element for Block {
         _: Option<&InspectorElementId>,
         _: Bounds<Pixels>,
         _: &mut (),
-        hitbox: &mut Hitbox,
+        hitboxes: &mut Hitboxes,
         window: &mut Window,
         cx: &mut App,
     ) {
+        let hitbox = &hitboxes.block;
         let layout = self.text.layout().clone();
         let links = Rc::new(std::mem::take(&mut self.links));
-        let hovered = link_at(&links, &layout, window.mouse_position());
-        window.set_cursor_style(if hovered.is_some() { CursorStyle::PointingHand } else { CursorStyle::IBeam }, hitbox);
+        window.set_cursor_style(CursorStyle::IBeam, hitbox);
+        for link_row in &hitboxes.link_rows {
+            window.set_cursor_style(CursorStyle::PointingHand, link_row);
+        }
         if !links.is_empty() {
-            window.on_mouse_event({
-                let (links, layout) = (links.clone(), layout.clone());
-                move |ev: &MouseMoveEvent, phase, window, _| {
-                    if phase.bubble() && link_at(&links, &layout, ev.position) != hovered {
-                        window.refresh();
-                    }
-                }
-            });
             window.on_mouse_event({
                 let (sel, links, layout, hitbox) = (self.sel.clone(), links.clone(), layout.clone(), hitbox.clone());
                 move |ev: &MouseUpEvent, phase, window, cx| {
@@ -325,7 +339,7 @@ impl Element for Block {
         if let Some(range) = self.sel.block_range(self.key, layout.len()) {
             let (bounds, lh) = (layout.bounds(), layout.line_height());
             let lines = layout.line_layouts();
-            paint_selection(&selection_rows(lines.iter().map(|l| &**l), bounds.origin, lh, range), lh, window);
+            paint_selection(&range_rows(lines.iter().map(|l| &**l), bounds.origin, lh, range), lh, window);
         }
         let _ = layout.paint_foreground(window, cx);
     }
@@ -338,7 +352,7 @@ pub struct Row {
     pub x1: Pixels,
 }
 
-pub fn selection_rows<'a>(
+pub fn range_rows<'a>(
     lines: impl IntoIterator<Item = &'a WrappedLineLayout>,
     origin: Point<Pixels>,
     lh: Pixels,

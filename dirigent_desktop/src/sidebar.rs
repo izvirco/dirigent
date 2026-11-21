@@ -531,7 +531,7 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
             } else if this.hovered_card == Some(me) {
                 this.hovered_card = None;
             }
-            cx.notify();
+            this.redraw(Part::Sidebar, cx);
         }))
         .child(
             div().flex().flex_row().items_center().gap_2().child(small(place, theme::t().fg_2).flex_1()).child(
