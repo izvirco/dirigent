@@ -2,9 +2,10 @@ use crate::app::Dirigent;
 use crate::theme::{self, text, u};
 use crate::{titlebar, usage};
 use gpui::profiler::journal::{ForegroundEvent, ForegroundJournalCollector, FrameSnapshot, IntervalBoundary, IntervalSealer};
-use gpui::{AnyElement, App, Bounds, Div, FontWeight, SharedString, canvas, div, fill, point, prelude::*, px, rgba, size};
+use gpui::{AnyElement, App, Bounds, Div, Empty, FontWeight, Pixels, SharedString, canvas, div, fill, point, prelude::*, px, rgba, size};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,11 @@ const GUTTER: f32 = 30.;
 const ROW_H: f32 = 17.;
 const NUMBER_W: f32 = 48.;
 const TABLE_EVERY: Duration = Duration::from_millis(500);
+
+const BENCH_SETTLE: Duration = Duration::from_secs(4);
+const BENCH_LEG: usize = 150;
+const BENCH_LEGS: usize = 4;
+const BENCH_STEP: f32 = 60.;
 
 const PARTS: [&str; 6] = ["input", "tasks", "render", "layout", "paint", "present"];
 const INPUT: usize = 0;
@@ -202,17 +208,106 @@ struct Recording {
     table_at: Instant,
 }
 
-#[derive(Default)]
-pub struct State(Option<Recording>);
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Scroll,
+    Redraw,
+    Select,
+}
+
+#[derive(PartialEq)]
+pub enum Overlay {
+    Current,
+    Stale,
+}
+
+pub enum Step {
+    Wait,
+    Scroll { by: Pixels, whole_window: bool },
+    Select { viewport_fraction: f32 },
+}
+
+struct Bench {
+    kind: Kind,
+    scrolls_from: Option<Instant>,
+    steps: usize,
+    frames: Vec<[Duration; PARTS.len()]>,
+    over_budget: usize,
+    spans: Vec<Spent>,
+}
+
+impl Bench {
+    fn asked() -> Option<Self> {
+        let kind = match std::env::var("DIRIGENT_BENCH").ok()?.as_str() {
+            "scroll" => Kind::Scroll,
+            "redraw" => Kind::Redraw,
+            "select" => Kind::Select,
+            other => {
+                tracing::warn!("DIRIGENT_BENCH={other}: the benches are `scroll`, `redraw` and `select`");
+                return None;
+            }
+        };
+        Some(Self { kind, scrolls_from: None, steps: 0, frames: vec![], over_budget: 0, spans: vec![] })
+    }
+
+    fn name(&self) -> &'static str {
+        match self.kind {
+            Kind::Scroll => "scroll",
+            Kind::Redraw => "redraw",
+            Kind::Select => "select",
+        }
+    }
+
+    fn line(&self, names: &[Named]) -> String {
+        let n = self.frames.len().max(1) as u32;
+        let mut work: Vec<Duration> = self.frames.iter().map(|parts| parts.iter().sum()).collect();
+        work.sort();
+        let at = |q: f64| ms(work.get(((work.len().max(1) - 1) as f64 * q) as usize).copied().unwrap_or_default());
+        let avg = ms(work.iter().sum::<Duration>() / n);
+        let mut line = format!(
+            "bench {}: {} frames, {} over budget. frame {avg} avg, {} p50, {} p95, {} p99, {} max. avg:",
+            self.name(),
+            self.frames.len(),
+            self.over_budget,
+            at(0.5),
+            at(0.95),
+            at(0.99),
+            at(1.)
+        );
+        for (part, name) in PARTS.iter().enumerate() {
+            line.push_str(&format!(" {name} {}", ms(self.frames.iter().map(|parts| parts[part]).sum::<Duration>() / n)));
+        }
+        line.push_str(" |");
+        for (named, spent) in names.iter().zip(&self.spans).filter(|(_, spent)| spent.calls > 0) {
+            let nested = if named.parent.is_some() { ">" } else { "" };
+            line.push_str(&format!(" {nested}{} x{:.1} {}", named.name, spent.calls as f32 / n as f32, ms(spent.time / n)));
+        }
+        line
+    }
+}
+
+#[derive(Clone)]
+pub struct State(Rc<RefCell<Inner>>);
+
+struct Inner {
+    recording: Option<Recording>,
+    bench: Option<Bench>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self(Rc::new(RefCell::new(Inner { recording: None, bench: Bench::asked() })))
+    }
+}
 
 impl State {
-    /// Call as a frame starts to render: takes in the frames shown since the last call. `on`
-    /// is whether the overlay shows; nothing is recorded while it doesn't.
-    pub fn begin_frame(&mut self, on: bool, cx: &App) {
-        if on != self.0.is_some() {
+    pub fn take_drawn_frames(&self, on: bool, cx: &App) -> Overlay {
+        let this = &mut *self.0.borrow_mut();
+        let on = on || this.bench.is_some();
+        if on != this.recording.is_some() {
             ON.store(on, Ordering::Relaxed);
             let now = Instant::now();
-            self.0 = on.then(|| Recording {
+            this.recording = on.then(|| Recording {
                 collector: cx.foreground_journal().collector(),
                 sealer: IntervalSealer::new(now),
                 frames: VecDeque::new(),
@@ -221,28 +316,73 @@ impl State {
                 table_at: now.checked_sub(TABLE_EVERY).unwrap_or(now),
             });
         }
-        let Some(r) = &mut self.0 else { return };
+        let Some(r) = &mut this.recording else { return Overlay::Current };
         let had = r.frames.len();
         r.frames.extend(r.sealer.push_entries(r.collector.collect_unseen().entries).iter().filter_map(Frame::of));
         let shown = r.frames.len() - had;
+        if shown == 0 {
+            return Overlay::Current;
+        }
         r.drawn += shown as u64;
+        let mut bench = this.bench.as_mut().filter(|b| b.steps > 0);
+        if let Some(bench) = &mut bench {
+            let scrolled = r.frames.iter().skip(had);
+            bench.over_budget += scrolled.clone().filter(|f| f.work() > f.budget).count();
+            bench.frames.extend(scrolled.map(|f| f.parts));
+        }
         r.frames.drain(..r.frames.len().saturating_sub(FRAMES));
         SPANS.with_borrow_mut(|s| {
             let n = s.names.len();
             let spent = std::mem::replace(&mut s.spent, vec![Spent::default(); n]);
-            let Some(frame) = r.frames.back_mut() else { return };
+            if let Some(bench) = bench {
+                bench.spans.resize(n, Spent::default());
+                for (sum, spent) in bench.spans.iter_mut().zip(&spent) {
+                    sum.time += spent.time;
+                    sum.calls += spent.calls;
+                }
+            }
+            let Some(frame) = r.frames.back_mut() else { return Overlay::Current };
             frame.spans.resize(n, Spent::default());
             for (sum, spent) in frame.spans.iter_mut().zip(spent) {
                 sum.time += spent.time;
                 sum.calls += spent.calls;
             }
             let now = Instant::now();
-            if shown > 0 && now.duration_since(r.table_at) >= TABLE_EVERY {
+            let due = now.duration_since(r.table_at) >= TABLE_EVERY;
+            if due {
                 r.table = Table::of(&r.frames, &s.names, now);
                 r.table_at = now;
                 tracing::debug!("{}", r.table.log_line(r.drawn));
             }
-        });
+            if due { Overlay::Stale } else { Overlay::Current }
+        })
+    }
+}
+
+impl State {
+    pub fn benching(&self) -> bool {
+        self.0.borrow().bench.is_some()
+    }
+
+    pub fn bench_step(&self, loaded: bool) -> Option<Step> {
+        let this = &mut *self.0.borrow_mut();
+        let bench = this.bench.as_mut()?;
+        let now = Instant::now();
+        if !loaded || now < *bench.scrolls_from.get_or_insert(now + BENCH_SETTLE) {
+            return Some(Step::Wait);
+        }
+        if bench.steps == BENCH_LEG * BENCH_LEGS {
+            SPANS.with_borrow(|s| tracing::info!("{}", bench.line(&s.names)));
+            this.bench = None;
+            return None;
+        }
+        let forth = (bench.steps / BENCH_LEG).is_multiple_of(2);
+        let along = (bench.steps % BENCH_LEG + 1) as f32 / BENCH_LEG as f32;
+        bench.steps += 1;
+        Some(match bench.kind {
+            Kind::Select => Step::Select { viewport_fraction: if forth { along } else { 1. - along } },
+            kind => Step::Scroll { by: u(if forth { -BENCH_STEP } else { BENCH_STEP }), whole_window: kind == Kind::Redraw },
+        })
     }
 }
 
@@ -258,8 +398,9 @@ fn graph_top(worst: Duration) -> Duration {
     Duration::from_secs_f64(step * magnitude / 1000.)
 }
 
-pub fn overlay(this: &Dirigent) -> Option<AnyElement> {
-    let r = this.perf.0.as_ref()?;
+pub fn overlay(this: &Dirigent) -> AnyElement {
+    let perf = this.perf.0.borrow();
+    let Some(r) = perf.recording.as_ref().filter(|_| this.config.performance_overlay) else { return Empty.into_any_element() };
     let t = theme::t();
     let mut colors = usage::palette();
     colors[PRESENT] = t.fg_2;
@@ -273,15 +414,19 @@ pub fn overlay(this: &Dirigent) -> Option<AnyElement> {
         move |bounds, _, window, _| {
             let (w, h) = (bounds.size.width / FRAMES as f32, bounds.size.height);
             let mut x = bounds.right() - w * bars.len() as f32;
-            for parts in &bars {
-                let mut y = bounds.bottom();
-                for (part, color) in parts.iter().zip(colors) {
-                    let part = (h * *part).min(y - bounds.top());
-                    y -= part;
-                    window.paint_quad(fill(Bounds::new(point(x, y), size(w, part)), rgba(color)));
+            // One layer: gpui then finds one place in the frame's order for the 720 quads,
+            // not one for each.
+            window.paint_layer(bounds, |window| {
+                for parts in &bars {
+                    let mut y = bounds.bottom();
+                    for (part, color) in parts.iter().zip(colors) {
+                        let part = (h * *part).min(y - bounds.top());
+                        y -= part;
+                        window.paint_quad(fill(Bounds::new(point(x, y), size(w, part)), rgba(color)));
+                    }
+                    x += w;
                 }
-                x += w;
-            }
+            });
             let line = Bounds::new(point(bounds.left(), bounds.bottom() - h * budget), size(bounds.size.width, px(1.)));
             window.paint_quad(fill(line, rgba(theme::alpha(t.fg, 0x70))));
         },
@@ -372,7 +517,7 @@ pub fn overlay(this: &Dirigent) -> Option<AnyElement> {
         .child(rule())
         .children(parts)
         .when(!table.spans.is_empty(), |d| d.child(rule()).children(spans));
-    Some(div().absolute().top(u(titlebar::HEIGHT + 4.)).right(u(12.)).child(card).into_any())
+    div().size_full().child(div().absolute().top(u(titlebar::HEIGHT + 4.)).right(u(12.)).child(card)).into_any()
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ mod icons;
 mod images;
 mod input;
 mod instance;
+mod island;
 mod leaderboard;
 mod lists;
 mod login;
@@ -51,10 +52,19 @@ use app::{
 use cache::Cache;
 use dirigent_protocol::release;
 use dirigent_service::hosts;
-use gpui::{App, AppContext, Focusable, KeyBinding, Keystroke, QuitMode, TitlebarOptions, WindowOptions};
+use gpui::{App, AppContext, Focusable, Keystroke, QuitMode, TitlebarOptions, WindowOptions};
 use gpui_platform::application;
 
 fn main() {
+    // gpui-fast can keep a list's rows over a scroll and only paint them again. Not for this
+    // app yet: a frame that renders the thread again paints twice with it (17.6 ms against
+    // 11.4 with every part drawn), and text blocks say where they are as they paint, which
+    // kept rows do not, so a selection would lose them. gpui-fast reads this once per
+    // window and has no other switch.
+    if std::env::var_os("GPUI_SCROLL_LAYERS").is_none() {
+        // SAFETY: the first statement of `main`, before any other thread exists.
+        unsafe { std::env::set_var("GPUI_SCROLL_LAYERS", "0") };
+    }
     let operands = match dirigent_service::init_dirs() {
         Ok(operands) => operands,
         Err(e) => {
@@ -87,29 +97,32 @@ fn main() {
             async {}
         })
         .detach();
-        cx.bind_keys(input::key_bindings());
+        cx.bind_keys(input::key_bindings(cx));
         let outside_input = format!("{} && !{}", app::KEY_CONTEXT, input::KEY_CONTEXT);
         // `secondary-`: cmd on macOS, ctrl elsewhere.
         cx.bind_keys([
-            KeyBinding::new("secondary-n", NewThread, Some(app::KEY_CONTEXT)),
-            KeyBinding::new("escape", Dismiss, Some(app::KEY_CONTEXT)),
-            KeyBinding::new("i", FocusComposer, Some(&outside_input)),
-            KeyBinding::new("[", ToggleSidebar, Some(app::KEY_CONTEXT)),
-            KeyBinding::new("]", ToggleLog, Some(app::KEY_CONTEXT)),
-            KeyBinding::new("secondary-q", Quit, Some(app::KEY_CONTEXT)),
-            KeyBinding::new("secondary-c", input::Copy, Some(app::KEY_CONTEXT)),
+            input::bind("secondary-n", NewThread, Some(app::KEY_CONTEXT), cx),
+            input::bind("escape", Dismiss, Some(app::KEY_CONTEXT), cx),
+            input::bind("i", FocusComposer, Some(&outside_input), cx),
+            input::bind("[", ToggleSidebar, Some(app::KEY_CONTEXT), cx),
+            input::bind("]", ToggleLog, Some(app::KEY_CONTEXT), cx),
+            input::bind("secondary-q", Quit, Some(app::KEY_CONTEXT), cx),
+            input::bind("secondary-c", input::Copy, Some(app::KEY_CONTEXT), cx),
             // The text size (`[fonts] size`), like zoom in a browser; `+` is shift-= on most layouts.
-            KeyBinding::new("secondary-=", TextBigger, Some(app::KEY_CONTEXT)),
-            KeyBinding::new("secondary-+", TextBigger, Some(app::KEY_CONTEXT)),
-            KeyBinding::new("secondary--", TextSmaller, Some(app::KEY_CONTEXT)),
-            KeyBinding::new("secondary-0", TextReset, Some(app::KEY_CONTEXT)),
-            KeyBinding::new("secondary-shift-p", TogglePerformance, Some(app::KEY_CONTEXT)),
-            KeyBinding::new("enter", onboarding::Continue, Some(onboarding::KEY_CONTEXT)),
+            input::bind("secondary-=", TextBigger, Some(app::KEY_CONTEXT), cx),
+            input::bind("secondary-+", TextBigger, Some(app::KEY_CONTEXT), cx),
+            input::bind("secondary--", TextSmaller, Some(app::KEY_CONTEXT), cx),
+            input::bind("secondary-0", TextReset, Some(app::KEY_CONTEXT), cx),
+            input::bind("secondary-shift-p", TogglePerformance, Some(app::KEY_CONTEXT), cx),
+            input::bind("enter", onboarding::Continue, Some(onboarding::KEY_CONTEXT), cx),
         ]);
         // After the input's: in one, the open menu's arrows and Enter win.
         cx.bind_keys(menu::key_bindings());
         rekey_repeats(cx);
-        cx.observe_keystrokes(|ev, _, _| tracing::debug!("key {} ctx={:?}", ev.keystroke.unparse(), ev.context_stack)).detach();
+        cx.observe_keystrokes(|ev, _, cx| {
+            tracing::debug!("key {} ctx={:?}", ev.keystroke.unparse(cx.platform_info().os), ev.context_stack)
+        })
+        .detach();
 
         start(open, launches, cx);
     });

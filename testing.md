@@ -51,6 +51,30 @@ scripts/ui.sh run sh -c 'sqlite3 $UI_DIR/data/service.db "select id, name from t
 The app shows what the service pushes at once. Its own state (`data/desktop.db`: model, drafts, pane) is read at
 launch only. What it copied: the screen's `clipboard_read({include_text: true})`.
 
+## Frame times
+
+The performance overlay (ctrl+shift+p, or Settings) shows each frame's time on the main thread by part. To compare
+two builds, run both through the same scroll: `DIRIGENT_BENCH=scroll` in the app's environment. The app waits
+until a thread is open and has its entries, then scrolls it up and down for 600 frames, 60 px a frame, with a
+wheel event over the thread before each, and logs one line (`bench scroll: …`, in `app.log`): the frames over
+budget, the frame time's average and percentiles, and the average of every part and span the overlay names.
+
+A scroll draws the pane alone: the sidebar, the side panel and the overlay keep their last frame (`island.rs`).
+`DIRIGENT_BENCH=redraw` is the same scroll with the whole window drawn every frame, which is what a frame costs
+when a host's message lands in it. `DIRIGENT_BENCH=select` drags a selection from the top of the thread's viewport
+to its bottom and back instead of scrolling.
+
+```sh
+# with the thread to scroll open (the app reopens it at launch):
+DIRIGENT_BENCH=scroll UI_RELEASE=1 scripts/ui.sh start $S
+scripts/ui.sh log 400 | grep 'bench scroll'
+```
+
+- A release build: a debug one is several times slower, and not in the same places.
+- The same thread, window size and panels for both builds, and nothing else building on the machine.
+- A private screen draws with lavapipe, so `present` there says little. The other parts are the main thread's
+  own work and compare well.
+
 ## States that take setting up
 
 - **A remote host, and one that is offline**: a `dirigent_service` of your own (`--data-dir`, `--config-dir`,

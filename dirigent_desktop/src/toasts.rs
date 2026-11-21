@@ -3,6 +3,7 @@ use crate::icons::icon;
 use crate::menu::{self, ROW_H, Side};
 use crate::theme::{self, text, u};
 use gpui::{AnyElement, Context, Div, ElementId, div, prelude::*, rgba};
+use std::time::Duration;
 
 const TTL_MS: i64 = 8000;
 const MAX_IN_CORNER: usize = 3;
@@ -83,6 +84,15 @@ impl Dirigent {
         self.toasts.push(text, thread, now_ms());
         self.toasts.unseen = self.menu != Some(Menu::Toasts);
         cx.notify();
+        Self::redraw_when_toast_leaves_corner(cx);
+    }
+
+    fn redraw_when_toast_leaves_corner(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(TTL_MS as u64 + 50)).await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
     }
 
     fn toggle_toast_history(&mut self, cx: &mut Context<Self>) {

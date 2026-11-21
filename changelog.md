@@ -6,11 +6,14 @@
 - While agents work the window draws about 20 frames a second, not the display's rate ([#239])
 - A host sends its thread list at most 10 times a second for what agents write, not with every entry ([#239])
 - Streamed text arrives as it is written, not in batches 40 ms apart ([#239])
+- A scroll, a selection and streamed text draw their part of the window, not all of it: a frame of scrolling a thread with 60 sub-agents takes 8 ms, not 27 ([#241])
+- The background's pattern holds still while you use the mouse or the keys, and moves on at rest ([#241])
 - Fixed: threads in a project whose `flake.nix` has no dev shell warned "nix develop failed" ([#240])
 
 [#238]: https://forge.sebba.dev/izvir/dirigent/changes/238
 [#239]: https://forge.sebba.dev/izvir/dirigent/changes/239
 [#240]: https://forge.sebba.dev/izvir/dirigent/changes/240
+[#241]: https://forge.sebba.dev/izvir/dirigent/changes/241
 
 ## 0.0.11
 

@@ -49,8 +49,8 @@ struct State {
 pub struct Selection(Rc<RefCell<State>>);
 
 impl Selection {
-    pub fn begin_frame(&self) {
-        self.0.borrow_mut().laid.clear();
+    pub fn forget_laid(&self, doc: Doc) {
+        self.0.borrow_mut().laid.retain(|(key, _)| key.doc != doc);
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -93,6 +93,13 @@ impl Selection {
         }
         s.head = Some(pos);
         s.dragging = true;
+    }
+
+    pub fn press_first(&self, doc: Doc) -> bool {
+        let first = self.0.borrow().laid.iter().map(|(key, _)| *key).filter(|key| key.doc == doc).min();
+        let Some(key) = first else { return false };
+        self.press(key, "", 0, 1, false);
+        true
     }
 
     pub fn drag_to(&self, p: Point<Pixels>) -> bool {
@@ -221,13 +228,6 @@ impl Block {
 fn link_at(links: &[(Range<usize>, SharedString)], layout: &TextLayout, p: Point<Pixels>) -> Option<SharedString> {
     let ix = layout.index_for_position(p).ok()?;
     links.iter().find(|(r, _)| r.contains(&ix)).map(|(_, url)| url.clone())
-}
-
-impl IntoElement for Block {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for Block {

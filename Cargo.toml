@@ -38,3 +38,10 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.zune-jpeg]
 opt-level = 3
+
+# gpui asks for taffy 0.15.0 by exact version. This is 0.15.x one commit before its 0.15.1
+# release, still versioned 0.15.0, with what 0.15.1 does for flexbox speed: above all, an item
+# stretched to a line of known size is no longer measured for its cross size, which had a
+# nested column lay its content out once per level. Drop it once gpui asks for 0.15.1 or later.
+[patch.crates-io]
+taffy = { git = "https://github.com/DioxusLabs/taffy", rev = "e4a7fc8fc3802b25583b44bf3703f96789ef38aa" }

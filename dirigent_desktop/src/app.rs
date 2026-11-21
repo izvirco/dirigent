@@ -3,6 +3,7 @@ use crate::ambient::{self, Pattern, Reach};
 use crate::cache::Cache;
 use crate::hosts_tab;
 use crate::input::{self, Arrow, ImagePasted, Submitted, TextInput, image_token};
+use crate::island::{Islands, Part};
 use crate::mcp;
 use crate::net::{CONNECT_LIST_ID, HostStatus, Incoming, Net};
 use crate::orchestra::{self, LineageNode};
@@ -27,7 +28,9 @@ use gpui::{
     ListAlignment, ListOffset, ListState, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Window, actions, div,
     prelude::*, px, rgba,
 };
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -57,6 +60,7 @@ const COPIED_TTL: Duration = Duration::from_millis(1200);
 const USAGE_REFRESH_SECS: u64 = 30;
 const PROXY_UPDATE_CHECK_SECS: u64 = 60 * 60;
 const TITLING_TTL: Duration = Duration::from_secs(60);
+const AT_REST_AFTER_INPUT: Duration = Duration::from_secs(3);
 const VISUAL_WAIT: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -459,7 +463,9 @@ pub struct Dirigent {
     pub config: config::Config,
     pub fonts: theme::Fonts,
     pub field: ambient::Field,
+    last_input: Rc<Cell<Instant>>,
     pub perf: perf::State,
+    islands: Islands,
     watch: config::Watch,
     config_edit: u64,
     pub settings: settings::State,
@@ -638,7 +644,9 @@ impl Dirigent {
             config,
             fonts,
             field: ambient::Field::default(),
+            last_input: Rc::new(Cell::new(Instant::now())),
             perf: perf::State::default(),
+            islands: Islands::new(cx),
             watch: config::Watch::new(),
             config_edit: 0,
             settings,
@@ -679,6 +687,9 @@ impl Dirigent {
             this.open_changelog(cx);
         }
         this.tick(cx);
+        if this.perf.benching() {
+            drive_bench(cx.weak_entity(), window);
+        }
         update::start(cx);
         if let Some(e) = hosts_error {
             this.toast(e, cx);
@@ -766,7 +777,7 @@ impl Dirigent {
     }
 
     pub fn summary(&self, host: &str, id: &str) -> Option<&ThreadSummary> {
-        self.host(host)?.threads.iter().find(|t| t.id == id)
+        self.host(host)?.threads.by_id(id)
     }
 
     fn is_pending(&self, host: &str, id: &str) -> bool {
@@ -833,11 +844,7 @@ impl Dirigent {
     }
 
     fn has_busy_children(&self, host: &str, id: &str) -> bool {
-        let Some(h) = self.host(host) else { return false };
-        h.threads
-            .iter()
-            .filter(|t| t.parent_id.as_deref() == Some(id))
-            .any(|t| t.running() || t.jobs > 0 || self.has_busy_children(host, &t.id))
+        self.host(host).is_some_and(|h| h.threads.busy_below(id))
     }
 
     pub fn pinned(&self, host: &str, thread_id: &str) -> bool {
@@ -987,7 +994,7 @@ impl Dirigent {
                         h.outbox.disconnected();
                         h.proxy_update = None;
                         h.update.disconnected();
-                        for t in &mut h.threads {
+                        for t in h.threads.iter_mut() {
                             t.running_since = None;
                         }
                     }
@@ -1133,7 +1140,7 @@ impl Dirigent {
                     if listed_on_connect {
                         h.outbox.host_listed_its_threads(&threads);
                     }
-                    h.threads = threads;
+                    h.threads = threads.into();
                     h.outbox.apply(&mut h.projects, &mut h.threads);
                     for t in ours {
                         if !h.threads.iter().any(|x| x.id == t.id) {
@@ -1357,44 +1364,9 @@ impl Dirigent {
                 self.toast(format!("{host}: {message}"), cx)
             }
             ServerMessage::Entry { thread_id, entry } => {
-                if let Pane::Thread(t) = &mut self.pane
-                    && t.host == host
-                    && t.id == thread_id
-                {
-                    cx.notify();
-                    let folded_by_snapshot = t.entries.last().is_some_and(|e| entry.seq <= e.seq);
-                    if folded_by_snapshot {
-                        if matches!(entry.body, Body::Assistant(_)) && !t.streaming.steps.is_empty() {
-                            t.streaming.steps.clear();
-                            let tail = t.timeline.items.len();
-                            t.list.remeasure_items(tail..tail + 1);
-                            if t.log.is_some() {
-                                t.log_list.remeasure();
-                            }
-                        }
-                        return;
-                    }
-                    let n = t.timeline.items.len();
-                    let changed = t.fold(entry);
-                    let m = t.timeline.items.len();
-                    if t.log == Some(thread::TAIL) {
-                        t.log = Some(t.timeline.open_work().unwrap_or(thread::TAIL));
-                    }
-                    if m > n {
-                        t.list.splice(n..n, m - n);
-                    } else if m < n {
-                        t.list.splice(m..n, 0);
-                    }
-                    if let Some(c) = changed {
-                        t.list.remeasure_items(c..n.min(m));
-                    }
-                    t.new_output |= (m != n || changed.is_some()) && !t.list.is_following_tail();
-                    t.list.remeasure_items(m..m + 1);
-                    if t.log.is_some() {
-                        t.log_list.remeasure();
-                    }
-                    self.end_stale_edit(cx);
-                    self.fetch_blobs();
+                if self.open().is_some_and(|t| t.host == host && t.id == thread_id) {
+                    self.take_entry(entry, cx);
+                    self.redraw_thread(cx);
                 }
             }
             ServerMessage::Event { thread_id, event } => {
@@ -1415,7 +1387,6 @@ impl Dirigent {
                     && t.id == thread_id
                     && t.streaming.apply(&event, now_ms())
                 {
-                    cx.notify();
                     t.new_output |= !t.list.is_following_tail();
                     let tail = t.timeline.items.len();
                     t.list.remeasure_items(tail..tail + 1);
@@ -1425,9 +1396,47 @@ impl Dirigent {
                             self.show_latest_log();
                         }
                     }
+                    self.redraw_thread(cx);
                 }
             }
         }
+    }
+
+    fn take_entry(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        let Pane::Thread(t) = &mut self.pane else { return };
+        let folded_by_snapshot = t.entries.last().is_some_and(|e| entry.seq <= e.seq);
+        if folded_by_snapshot {
+            if matches!(entry.body, Body::Assistant(_)) && !t.streaming.steps.is_empty() {
+                t.streaming.steps.clear();
+                let tail = t.timeline.items.len();
+                t.list.remeasure_items(tail..tail + 1);
+                if t.log.is_some() {
+                    t.log_list.remeasure();
+                }
+            }
+            return;
+        }
+        let n = t.timeline.items.len();
+        let changed = t.fold(entry);
+        let m = t.timeline.items.len();
+        if t.log == Some(thread::TAIL) {
+            t.log = Some(t.timeline.open_work().unwrap_or(thread::TAIL));
+        }
+        if m > n {
+            t.list.splice(n..n, m - n);
+        } else if m < n {
+            t.list.splice(m..n, 0);
+        }
+        if let Some(c) = changed {
+            t.list.remeasure_items(c..n.min(m));
+        }
+        t.new_output |= (m != n || changed.is_some()) && !t.list.is_following_tail();
+        t.list.remeasure_items(m..m + 1);
+        if t.log.is_some() {
+            t.log_list.remeasure();
+        }
+        self.end_stale_edit(cx);
+        self.fetch_blobs();
     }
 
     pub fn show(&mut self, pane: Pane, cx: &mut Context<Self>) {
@@ -1732,7 +1741,8 @@ impl Dirigent {
                     let titling = &this.titling;
                     this.retitles.retain(|_, thread| titling.contains_key(thread));
                     this.tick_update(cx);
-                    this.redraw_field(this.ticks.is_multiple_of(ambient::CLOCK_SECS), cx);
+                    let rested = this.rested();
+                    this.redraw_field(rested && this.ticks.is_multiple_of(ambient::CLOCK_SECS), cx);
                     if this.ticks.is_multiple_of(VCS_REFRESH_SECS) {
                         match &this.pane {
                             Pane::Draft { .. } => this.refresh_draft_vcs(),
@@ -1743,7 +1753,11 @@ impl Dirigent {
                             _ => {}
                         }
                     }
-                    cx.notify()
+                    if rested {
+                        cx.notify();
+                    } else {
+                        this.redraw_parts_that_count_a_running_thread(cx);
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -2145,6 +2159,10 @@ impl Dirigent {
             t.list.remeasure();
             t.log_list.remeasure();
         }
+        // The theme and the zoom are statics. gpui keeps a view's frame while nothing it read
+        // through an entity changed, and a text input is a view of its own that reads nothing
+        // of this one: no view keeps its frame.
+        cx.refresh_windows();
         cx.notify();
         missing
     }
@@ -2268,6 +2286,74 @@ impl Dirigent {
             .ok();
         })
         .detach();
+    }
+
+    pub fn island(&self, part: Part) -> AnyElement {
+        self.islands.element(part)
+    }
+
+    fn take_drawn_frames(&self, cx: &mut Context<Self>) {
+        if self.perf.take_drawn_frames(self.config.performance_overlay, cx) == perf::Overlay::Stale {
+            // After this frame: it is being drawn, and takes no notification.
+            let perf = self.islands.id(Part::Perf);
+            cx.defer(move |cx| cx.notify(perf));
+        }
+    }
+
+    pub fn redraw(&self, part: Part, cx: &mut Context<Self>) {
+        self.islands.redraw(part, cx);
+    }
+
+    fn redraw_thread(&mut self, cx: &mut Context<Self>) {
+        self.settle_panel();
+        self.redraw(Part::Pane, cx);
+        self.redraw(Part::Panel, cx);
+    }
+
+    fn rested(&self) -> bool {
+        self.last_input.get().elapsed() >= AT_REST_AFTER_INPUT
+    }
+
+    fn redraw_parts_that_count_a_running_thread(&mut self, cx: &mut Context<Self>) {
+        if self.hosts.iter().any(|h| h.threads.iter().any(|t| t.running())) {
+            self.redraw(Part::Sidebar, cx);
+        }
+        let family_runs = match self.open() {
+            Some(open) => match self.lineage(&open.host, &open.id) {
+                Some(family) => family.iter().any(|n| matches!(n.line, orchestra::Line::Thread(t) if t.running())),
+                None => self.is_running(),
+            },
+            None => true,
+        };
+        if family_runs {
+            self.redraw_thread(cx);
+        }
+    }
+
+    pub fn render_part(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.take_drawn_frames(cx);
+        menu::Nav::begin(menu::Renderer::Part(part), self.menu.as_ref(), cx);
+        match part {
+            Part::Sidebar => sidebar::content(self, cx).into_any_element(),
+            Part::Pane => {
+                let _span = perf::span("pane");
+                self.selection.forget_laid(Doc::Thread);
+                self.settle_jump(window);
+                if let Pane::Thread(t) = &mut self.pane {
+                    t.visuals.spec = Some(visual::Spec::new(window.scale_factor(), &self.fonts));
+                }
+                match &self.pane {
+                    Pane::Thread(_) | Pane::Draft { .. } => thread::render(self, window, cx),
+                    _ => lists::render(self, window, cx),
+                }
+                .into_any_element()
+            }
+            Part::Panel => {
+                self.selection.forget_laid(Doc::Log);
+                thread::side_panel(self, cx).into_any_element()
+            }
+            Part::Perf => perf::overlay(self),
+        }
     }
 
     pub fn render_with_visuals(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -3648,11 +3734,19 @@ impl Dirigent {
             let overshoot = if p.y < viewport.top() { p.y - viewport.top() } else { (p.y - viewport.bottom()).max(px(0.)) };
             if overshoot != px(0.) {
                 list.scroll_by(overshoot * 0.3);
-                cx.notify();
+                self.redraw_selection(cx);
             }
         }
         if self.selection.drag_to(p) {
-            cx.notify();
+            self.redraw_selection(cx);
+        }
+    }
+
+    fn redraw_selection(&self, cx: &mut Context<Self>) {
+        match self.selection.doc() {
+            Some(Doc::Thread) => self.redraw(Part::Pane, cx),
+            Some(Doc::Log) => self.redraw(Part::Panel, cx),
+            Some(Doc::Changelog) | None => cx.notify(),
         }
     }
 
@@ -4127,7 +4221,7 @@ fn host_state(cache: &Cache, name: &str, host: &hosts::Host) -> HostState {
         status: HostStatus::Disconnected,
         error: None,
         projects: cache.projects(name).unwrap_or_default(),
-        threads: cache.threads(name).unwrap_or_default(),
+        threads: cache.threads(name).unwrap_or_default().into(),
         models: cache.models(name),
         service_id: None,
         outbox: Outbox::new(cache.outbox(name)),
@@ -4196,6 +4290,79 @@ fn track_mouse(cx: &mut Context<Dirigent>) -> impl IntoElement {
     .size_0()
 }
 
+fn drive_bench(app: gpui::WeakEntity<Dirigent>, window: &mut Window) {
+    window.on_next_frame(move |window, cx| {
+        let Some(this) = app.upgrade() else { return };
+        let (perf, overlay, perf_part, viewport) = {
+            let this = this.read(cx);
+            this.last_input.set(Instant::now());
+            let viewport = match &this.pane {
+                Pane::Thread(t) if !t.timeline.items.is_empty() => Some(t.list.viewport_bounds()),
+                _ => None,
+            };
+            (this.perf.clone(), this.config.performance_overlay, this.islands.id(Part::Perf), viewport)
+        };
+        if perf.take_drawn_frames(overlay, cx) == perf::Overlay::Stale {
+            cx.notify(perf_part);
+        }
+        let Some(step) = perf.bench_step(viewport.is_some()) else { return };
+        match (step, viewport) {
+            (perf::Step::Scroll { by, whole_window }, Some(viewport)) => {
+                if whole_window {
+                    this.update(cx, |_, cx| cx.notify());
+                }
+                let wheel = gpui::ScrollEvent {
+                    position: viewport.center(),
+                    // The wheel moves the content: down, to scroll up.
+                    delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), -by)),
+                    modifiers: gpui::Modifiers::default(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                    source: gpui::ScrollSource::Pointer,
+                };
+                window.dispatch_event(gpui::InputEvent::to_platform_input(wheel), cx);
+            }
+            (perf::Step::Select { viewport_fraction }, Some(viewport)) => this.update(cx, |this, cx| {
+                let to = gpui::point(viewport.center().x, viewport.top() + viewport.size.height * viewport_fraction);
+                if this.selection.press_first(Doc::Thread) {
+                    this.drag_selection(to, cx);
+                    this.selection.end_drag();
+                } else {
+                    cx.notify();
+                }
+            }),
+            _ => this.update(cx, |_, cx| cx.notify()),
+        }
+        drive_bench(app, window);
+    });
+}
+
+fn note_input(last: Rc<Cell<Instant>>) -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            fn note<E: gpui::MouseEvent>(window: &mut Window, last: &Rc<Cell<Instant>>) {
+                let last = last.clone();
+                window.on_mouse_event(move |_: &E, phase, _, _| {
+                    if phase == gpui::DispatchPhase::Capture {
+                        last.set(Instant::now());
+                    }
+                });
+            }
+            note::<MouseMoveEvent>(window, &last);
+            note::<gpui::MouseDownEvent>(window, &last);
+            note::<gpui::ScrollEvent>(window, &last);
+            let last = last.clone();
+            window.on_key_event(move |_: &gpui::KeyDownEvent, phase, _, _| {
+                if phase == gpui::DispatchPhase::Capture {
+                    last.set(Instant::now());
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_0()
+}
+
 /// Clears `menu_dismissed` at the start of every press, before any menu's
 /// `on_mouse_down_out` (capture runs in paint order and this paints first). A window-level
 /// listener rather than the root's `capture_any_mouse_down`: that one only fires while the
@@ -4226,17 +4393,16 @@ impl Render for Dirigent {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // gpui's spacing (`p_2`, `gap_1`, ...) is in rems: 16px, zoomed like every `u` size.
         window.set_rem_size(u(16.));
-        self.perf.begin_frame(self.config.performance_overlay, cx);
-        self.selection.begin_frame();
-        menu::Nav::begin(self.menu.as_ref(), cx);
-        self.settle_jump(window);
+        self.take_drawn_frames(cx);
+        self.selection.forget_laid(Doc::Changelog);
+        if !self.panel_open() {
+            self.selection.forget_laid(Doc::Log);
+        }
+        menu::Nav::begin(menu::Renderer::Window, self.menu.as_ref(), cx);
         self.settle_panel();
         self.sync_screen(cx);
         self.field.want = self.field_spec(window);
         self.redraw_field(false, cx);
-        if let Pane::Thread(t) = &mut self.pane {
-            t.visuals.spec = Some(visual::Spec::new(window.scale_factor(), &self.fonts));
-        }
         let docked = !self.sidebar_hidden;
         let bg = self.config.background;
         let mut fill = theme::t().panel;
@@ -4248,13 +4414,14 @@ impl Render for Dirigent {
             window.request_animation_frame();
         }
         let app = (!self.onboarding_taking_input()).then(|| {
-            let main = {
-                let _span = perf::span("pane");
-                match &self.pane {
-                    Pane::Thread(_) | Pane::Draft { .. } => thread::render(self, window, cx),
-                    _ => lists::render(self, window, cx),
-                }
-            };
+            let side_panel = self.panel_open().then(|| div().w(u(self.log_width)).min_w_0().h_full().child(self.island(Part::Panel)));
+            let main = div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_row()
+                .child(div().flex_1().min_w(u(PANE_MIN)).h_full().child(self.island(Part::Pane)))
+                .children(side_panel);
             let panel = div()
                 .relative()
                 .flex_1()
@@ -4308,6 +4475,7 @@ impl Render for Dirigent {
             .on_action(cx.listener(Self::onboarding_continue))
             .child(reset_press_flags(cx))
             .child(track_mouse(cx))
+            .child(note_input(self.last_input.clone()))
             .relative()
             .size_full()
             .flex()
@@ -4333,7 +4501,7 @@ impl Render for Dirigent {
             .children(self.preview.clone().map(|image| thread::preview(image, cx)))
             .children(crate::screen::preview(self, window.viewport_size(), cx))
             .children(toasts::corner(self, cx))
-            .children(perf::overlay(self))
+            .children(self.config.performance_overlay.then(|| div().absolute().inset_0().child(self.island(Part::Perf))))
             .when(titlebar::CUSTOM, |d| d.child(titlebar::controls(window)))
     }
 }

@@ -1,4 +1,4 @@
-use crate::app::{ArchiveAt, AskForm, Blob, Dirigent, Menu, OpenThread, PANE_MIN, Pane, PanelPart, Resize, Target};
+use crate::app::{ArchiveAt, AskForm, Blob, Dirigent, Menu, OpenThread, Pane, PanelPart, Resize, Target};
 use crate::icons::icon;
 use crate::lists::{Via, breadcrumb, header};
 use crate::markdown;
@@ -29,7 +29,7 @@ const ROW_H: f32 = 22.;
 pub const LOG_WIDTH: f32 = 400.;
 
 pub fn render(this: &mut Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Div {
-    let pane = div().flex_1().min_w_0().h_full().flex().flex_col();
+    let pane = div().size_full().flex().flex_col();
     if let Pane::Thread(t) = &mut this.pane
         && t.list.is_following_tail()
     {
@@ -54,97 +54,19 @@ pub fn render(this: &mut Dirigent, window: &Window, cx: &mut Context<Dirigent>) 
         .map(|w| missing_banner(&host, &id, w, this.fonts.mono.clone(), cx));
     let title = summary.as_ref().and_then(|s| s.name.clone()).unwrap_or_else(|| "Untitled".into());
     let status = summary.as_ref().map(|s| this.status(&host, s)).unwrap_or(Status::Done);
-    let archived = summary.as_ref().is_some_and(|s| s.archived);
     let project = summary.as_ref().and_then(|s| {
         let pid = s.project_id.as_deref()?;
         Some((this.group_key_of(&host, pid)?, this.project_name(&host, s)))
     });
-
-    let (h1, i1) = (host.clone(), id.clone());
-    let (h3, i3) = (host.clone(), id.clone());
-    let (h4, i4) = (host.clone(), id.clone());
-    let (thread_id, copy_btn) = (id.clone(), ElementId::from("hdr-copy-id"));
-    let id_copied = t.copied.as_ref() == Some(&copy_btn);
-    let snoozed = status == Status::Snoozed;
     let pinned = this.pinned(&host, &id);
     let panel_open = this.panel_open();
     let workspace = summary.as_ref().and_then(|s| s.workspace.clone());
-    let confirm_open = this.menu == Some(Menu::ConfirmDelete);
-    let confirm = confirm_open.then(|| {
-        let (h, i) = (host.clone(), id.clone());
-        let note = if workspace.is_some() {
-            "This removes the thread, its history and its workspace."
-        } else {
-            "This removes the thread and its history."
-        };
-        menu::popup(
-            Side::BelowRight { trigger_h: 26. },
-            vec![menu::header(note), menu::danger("del", "Delete thread", move |this, cx| this.delete_thread(&h, &i, cx), cx)],
-            cx,
-        )
-    });
-    let archive_confirm = archive_confirm(&host, &id, ArchiveAt::Header, Side::BelowRight { trigger_h: 26. }, this, cx);
-    let archive_open = archive_confirm.is_some();
-    let fork_source = summary.as_ref().and_then(|s| s.forked_from.clone()).and_then(|from| {
-        let name = this.summary(&host, &from.thread_id)?.name.clone().unwrap_or_else(|| "Untitled".into());
-        let host = host.clone();
-        Some(
-            theme::icon_button("hdr-fork", "git-fork", cx, move |this, cx| this.open_fork_source(&host, &from, cx))
-                .tooltip(theme::tooltip(format!("Forked from {name}"))),
-        )
-    });
-    let actions = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .font_weight(FontWeight::NORMAL)
-        .children(fork_source)
-        .child(
-            theme::icon_button(copy_btn.clone(), if id_copied { "check" } else { "copy" }, cx, move |this, cx| {
-                this.copy_item(copy_btn.clone(), thread_id.clone(), cx)
-            })
-            .tooltip(theme::tooltip("Copy thread id")),
-        )
-        .when(summary.as_ref().is_some_and(|s| this.snoozable(&host, s)), |d| {
-            d.child(theme::tinted_icon_button(
-                "hdr-snooze",
-                "moon",
-                if snoozed { theme::t().warn } else { theme::t().fg_1 },
-                cx,
-                move |this, cx| this.set_snoozed(&h3, &i3, !snoozed, cx),
-            ))
-        })
-        .child(theme::tinted_icon_button("hdr-pin", "pin", if pinned { theme::t().warn } else { theme::t().fg_1 }, cx, move |this, cx| {
-            this.set_pinned(&h4, &i4, !pinned, cx)
-        }))
-        .when(archived || summary.as_ref().is_some_and(|s| this.at_rest(&host, s)), |d| {
-            d.child(
-                theme::icon_button("hdr-archive", if archived { "archive-restore" } else { "archive" }, cx, move |this, cx| {
-                    this.set_archived(&h1, &i1, !archived, ArchiveAt::Header, cx)
-                })
-                .when(archive_open, |d| d.bg(rgba(theme::t().hover)))
-                .children(archive_confirm),
-            )
-        })
-        .child(
-            theme::icon_button("hdr-delete", "trash-2", cx, |this, cx| this.toggle_menu(Menu::ConfirmDelete, cx))
-                .when(confirm_open, |d| d.bg(rgba(theme::t().hover)))
-                .children(confirm),
-        )
-        .child(
-            theme::icon_button("hdr-panel", if panel_open { "panel-right-close" } else { "panel-right-open" }, cx, |this, cx| {
-                this.toggle_panel(cx)
-            })
-            .ml_2(),
-        )
-        .into_any_element();
 
     let column = div()
         .relative()
         .flex_1()
-        .min_w_0()
-        .h_full()
+        .min_h_0()
+        .w_full()
         .flex()
         .flex_col()
         .child(list(list_state, cx.processor(|this, ix, _window, cx| this.render_with_visuals(ix, cx))).flex_1().min_h_0().w_full())
@@ -194,16 +116,96 @@ pub fn render(this: &mut Dirigent, window: &Window, cx: &mut Context<Dirigent>) 
         .min_w_0()
         .child(breadcrumb(project, parent, Some(status), title, pinned, titling, cx))
         .children(branch);
-    let (actions, panel) = if panel_open { (None, Some(side_panel(this, actions, cx))) } else { (Some(actions), None) };
-    let main = div()
-        .flex_1()
-        .min_w(u(PANE_MIN))
-        .h_full()
+    let actions = (!panel_open).then(|| header_actions(this, cx)).flatten();
+    pane.child(header(crumb, actions).when(panel_open, |d| d.pr_4())).child(column)
+}
+
+fn header_actions(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
+    let t = this.open()?;
+    let (host, id) = (t.host.clone(), t.id.clone());
+    let summary = this.summary(&host, &id);
+    let status = summary.map(|s| this.status(&host, s)).unwrap_or(Status::Done);
+    let archived = summary.is_some_and(|s| s.archived);
+    let (h1, i1) = (host.clone(), id.clone());
+    let (h3, i3) = (host.clone(), id.clone());
+    let (h4, i4) = (host.clone(), id.clone());
+    let (thread_id, copy_btn) = (id.clone(), ElementId::from("hdr-copy-id"));
+    let id_copied = t.copied.as_ref() == Some(&copy_btn);
+    let snoozed = status == Status::Snoozed;
+    let pinned = this.pinned(&host, &id);
+    let panel_open = this.panel_open();
+    let workspace = summary.and_then(|s| s.workspace.as_deref());
+    let confirm_open = this.menu == Some(Menu::ConfirmDelete);
+    let confirm = confirm_open.then(|| {
+        let (h, i) = (host.clone(), id.clone());
+        let note = if workspace.is_some() {
+            "This removes the thread, its history and its workspace."
+        } else {
+            "This removes the thread and its history."
+        };
+        menu::popup(
+            Side::BelowRight { trigger_h: 26. },
+            vec![menu::header(note), menu::danger("del", "Delete thread", move |this, cx| this.delete_thread(&h, &i, cx), cx)],
+            cx,
+        )
+    });
+    let archive_confirm = archive_confirm(&host, &id, ArchiveAt::Header, Side::BelowRight { trigger_h: 26. }, this, cx);
+    let archive_open = archive_confirm.is_some();
+    let fork_source = summary.and_then(|s| s.forked_from.clone()).and_then(|from| {
+        let name = this.summary(&host, &from.thread_id)?.name.clone().unwrap_or_else(|| "Untitled".into());
+        let host = host.clone();
+        Some(
+            theme::icon_button("hdr-fork", "git-fork", cx, move |this, cx| this.open_fork_source(&host, &from, cx))
+                .tooltip(theme::tooltip(format!("Forked from {name}"))),
+        )
+    });
+    let actions = div()
         .flex()
-        .flex_col()
-        .child(header(crumb, actions).when(panel_open, |d| d.pr_4()))
-        .child(div().relative().flex_1().min_h_0().flex().flex_row().child(column));
-    pane.child(div().flex_1().min_h_0().flex().flex_row().child(main).children(panel))
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .font_weight(FontWeight::NORMAL)
+        .children(fork_source)
+        .child(
+            theme::icon_button(copy_btn.clone(), if id_copied { "check" } else { "copy" }, cx, move |this, cx| {
+                this.copy_item(copy_btn.clone(), thread_id.clone(), cx)
+            })
+            .tooltip(theme::tooltip("Copy thread id")),
+        )
+        .when(summary.is_some_and(|s| this.snoozable(&host, s)), |d| {
+            d.child(theme::tinted_icon_button(
+                "hdr-snooze",
+                "moon",
+                if snoozed { theme::t().warn } else { theme::t().fg_1 },
+                cx,
+                move |this, cx| this.set_snoozed(&h3, &i3, !snoozed, cx),
+            ))
+        })
+        .child(theme::tinted_icon_button("hdr-pin", "pin", if pinned { theme::t().warn } else { theme::t().fg_1 }, cx, move |this, cx| {
+            this.set_pinned(&h4, &i4, !pinned, cx)
+        }))
+        .when(archived || summary.is_some_and(|s| this.at_rest(&host, s)), |d| {
+            d.child(
+                theme::icon_button("hdr-archive", if archived { "archive-restore" } else { "archive" }, cx, move |this, cx| {
+                    this.set_archived(&h1, &i1, !archived, ArchiveAt::Header, cx)
+                })
+                .when(archive_open, |d| d.bg(rgba(theme::t().hover)))
+                .children(archive_confirm),
+            )
+        })
+        .child(
+            theme::icon_button("hdr-delete", "trash-2", cx, |this, cx| this.toggle_menu(Menu::ConfirmDelete, cx))
+                .when(confirm_open, |d| d.bg(rgba(theme::t().hover)))
+                .children(confirm),
+        )
+        .child(
+            theme::icon_button("hdr-panel", if panel_open { "panel-right-close" } else { "panel-right-open" }, cx, |this, cx| {
+                this.toggle_panel(cx)
+            })
+            .ml_2(),
+        )
+        .into_any_element();
+    Some(actions)
 }
 
 fn ask_layer(ask: Option<Div>, cx: &mut Context<Dirigent>) -> Div {
@@ -272,8 +274,9 @@ fn jump_button(t: &OpenThread, cx: &mut Context<Dirigent>) -> Option<Div> {
     Some(div().absolute().top(-lift).left_0().right_0().h_0().flex().flex_col().items_center().justify_end().child(button))
 }
 
-fn side_panel(this: &Dirigent, actions: AnyElement, cx: &mut Context<Dirigent>) -> Div {
+pub fn side_panel(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
     let _span = crate::perf::span("side panel");
+    let actions = header_actions(this, cx);
     let lineage = this.panel_shows(PanelPart::Lineage);
     let tree = if lineage { crate::orchestra::tree(this, cx) } else { None };
     let log = log_body(this, cx);
@@ -328,14 +331,12 @@ fn side_panel(this: &Dirigent, actions: AnyElement, cx: &mut Context<Dirigent>) 
         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.start_resize(Resize::Log, cx)));
     div()
         .relative()
-        .w(u(this.log_width))
-        .min_w_0()
-        .h_full()
+        .size_full()
         .border_l_1()
         .border_color(rgba(theme::t().line_soft))
         .flex()
         .flex_col()
-        .child(header(toggles, Some(actions)).justify_end())
+        .child(header(toggles, actions).justify_end())
         .children(crate::screen::section(this, cx))
         .children(tree)
         .children(log)

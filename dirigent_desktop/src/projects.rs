@@ -1,7 +1,9 @@
 use crate::net::HostStatus;
 use crate::outbox::Outbox;
 use dirigent_protocol::{ModelInfo, Project, ProxyUpdate, ThreadSummary};
+use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 
 pub struct HostState {
     pub name: String,
@@ -9,12 +11,90 @@ pub struct HostState {
     pub status: HostStatus,
     pub error: Option<String>,
     pub projects: Vec<Project>,
-    pub threads: Vec<ThreadSummary>,
+    pub threads: Threads,
     pub models: Vec<ModelInfo>,
     pub service_id: Option<String>,
     pub outbox: Outbox,
     pub proxy_update: Option<ProxyUpdate>,
     pub update: crate::update::HostUpdate,
+}
+
+#[derive(Default)]
+pub struct Threads {
+    list: Vec<ThreadSummary>,
+    index: OnceCell<Index>,
+}
+
+#[derive(Default)]
+struct Index {
+    by_id: HashMap<String, usize>,
+    kids: HashMap<String, Vec<usize>>,
+    busy_below: Vec<bool>,
+}
+
+impl Index {
+    fn of(list: &[ThreadSummary]) -> Self {
+        let mut index = Self { busy_below: vec![false; list.len()], ..Default::default() };
+        for (i, t) in list.iter().enumerate() {
+            index.by_id.insert(t.id.clone(), i);
+            if let Some(parent) = &t.parent_id {
+                index.kids.entry(parent.clone()).or_default().push(i);
+            }
+        }
+        for t in list.iter().filter(|t| t.running() || t.jobs > 0) {
+            index.mark_ancestors_not_yet_marked(list, t);
+        }
+        index
+    }
+
+    fn mark_ancestors_not_yet_marked(&mut self, list: &[ThreadSummary], of: &ThreadSummary) {
+        let parent = |t: &ThreadSummary| t.parent_id.as_deref().and_then(|p| self.by_id.get(p)).copied();
+        let mut up = parent(of);
+        while let Some(i) = up.filter(|&i| !self.busy_below[i]) {
+            self.busy_below[i] = true;
+            up = list[i].parent_id.as_deref().and_then(|p| self.by_id.get(p)).copied();
+        }
+    }
+}
+
+impl Threads {
+    fn index(&self) -> &Index {
+        self.index.get_or_init(|| Index::of(&self.list))
+    }
+
+    pub fn by_id(&self, id: &str) -> Option<&ThreadSummary> {
+        self.index().by_id.get(id).map(|&i| &self.list[i])
+    }
+
+    pub fn kids(&self, id: &str) -> impl Iterator<Item = &ThreadSummary> {
+        self.index().kids.get(id).into_iter().flatten().map(|&i| &self.list[i])
+    }
+
+    pub fn busy_below(&self, id: &str) -> bool {
+        let index = self.index();
+        index.by_id.get(id).is_some_and(|&i| index.busy_below[i])
+    }
+}
+
+impl From<Vec<ThreadSummary>> for Threads {
+    fn from(list: Vec<ThreadSummary>) -> Self {
+        Self { list, index: OnceCell::new() }
+    }
+}
+
+impl Deref for Threads {
+    type Target = Vec<ThreadSummary>;
+
+    fn deref(&self) -> &Vec<ThreadSummary> {
+        &self.list
+    }
+}
+
+impl DerefMut for Threads {
+    fn deref_mut(&mut self) -> &mut Vec<ThreadSummary> {
+        self.index.take();
+        &mut self.list
+    }
 }
 
 pub const ORPHANS: &str = "orphans";
@@ -235,7 +315,7 @@ mod tests {
             error: None,
             status: HostStatus::Connected,
             projects,
-            threads,
+            threads: threads.into(),
             models: vec![],
             service_id: None,
             outbox: Outbox::default(),
@@ -352,6 +432,40 @@ mod tests {
         assert_eq!(drop_slot(&up, 4., 1, 30.), 0);
         assert_eq!(drop_slot(&down, 4., 0, 30.), 0);
         assert_eq!(drop_slot(&even, 4., 7, 50.), 7);
+    }
+
+    fn child(id: &str, parent: &str) -> ThreadSummary {
+        ThreadSummary { parent_id: Some(parent.into()), ..thread(id, None, 0) }
+    }
+
+    #[test]
+    fn threads_know_who_has_work_below() {
+        let mut threads = Threads::from(vec![
+            thread("p", None, 0),
+            child("c1", "p"),
+            child("c2", "p"),
+            ThreadSummary { jobs: 1, ..child("g", "c2") },
+            thread("q", None, 0),
+            child("orphan", "gone"),
+        ]);
+        let busy = |threads: &Threads| ["p", "c1", "c2", "g", "q", "gone"].map(|id| threads.busy_below(id));
+        assert_eq!(busy(&threads), [true, false, true, false, false, false]);
+        assert_eq!(threads.kids("p").map(|t| t.id.as_str()).collect::<Vec<_>>(), ["c1", "c2"]);
+        assert_eq!(threads.by_id("g").map(|t| t.jobs), Some(1));
+        assert!(threads.by_id("gone").is_none());
+
+        threads.iter_mut().find(|t| t.id == "g").unwrap().jobs = 0;
+        threads.iter_mut().find(|t| t.id == "c1").unwrap().running_since = Some(1);
+        assert_eq!(busy(&threads), [true, false, false, false, false, false]);
+        threads.retain(|t| t.id != "c1");
+        assert_eq!(busy(&threads), [false; 6]);
+        assert!(threads.by_id("c1").is_none());
+    }
+
+    #[test]
+    fn threads_that_are_each_others_parents_have_work_below_once_one_runs() {
+        let looped = Threads::from(vec![ThreadSummary { running_since: Some(1), ..child("a", "b") }, child("b", "a")]);
+        assert!(looped.busy_below("a") && looped.busy_below("b"));
     }
 
     #[test]
