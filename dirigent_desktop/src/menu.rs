@@ -242,6 +242,7 @@ pub const ROW_H: f32 = 26.;
 
 pub enum Side {
     Above,
+    AboveRight,
     Below { trigger_h: f32 },
     BelowRight { trigger_h: f32 },
     Right,
@@ -284,18 +285,19 @@ pub fn popup(side: Side, items: Vec<AnyElement>, cx: &mut Context<Dirigent>) -> 
 fn float(side: Side, menu: Stateful<Div>) -> AnyElement {
     let (anchor, dx, dy) = match side {
         Side::Above => (Anchor::BottomLeft, 0., -GAP),
+        Side::AboveRight => (Anchor::BottomRight, 0., -GAP),
         Side::Below { trigger_h } => (Anchor::TopLeft, 0., trigger_h + GAP),
         Side::BelowRight { trigger_h } => (Anchor::TopRight, 0., trigger_h + GAP),
         Side::Right => (Anchor::TopLeft, GAP, 0.),
         Side::At(_) => (Anchor::TopLeft, 0., 0.),
     };
-    let pin_right = matches!(side, Side::BelowRight { .. } | Side::Right);
+    let pin_right = matches!(side, Side::AboveRight | Side::BelowRight { .. } | Side::Right);
     canvas(
         move |bounds, window, cx| {
             let height = window.viewport_size().height;
             let y = bounds.origin.y + u(dy);
             let room = match side {
-                Side::Above => y - u(MARGIN),
+                Side::Above | Side::AboveRight => y - u(MARGIN),
                 Side::Below { .. } | Side::BelowRight { .. } => height - y - u(MARGIN),
                 Side::Right | Side::At(_) => height - u(MARGIN) * 2.,
             };

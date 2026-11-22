@@ -35,7 +35,7 @@ bubble = "#1a243b"
 # the glow's strength).
 glow = "#1a243b"
 
-# The stop button: fill, hover fill, icon.
+# The stop button under the pointer: fill, pressed fill, square.
 danger = "#4a1a24"
 danger_active = "#5e2230"
 danger_ink = "#f2a0ad"
