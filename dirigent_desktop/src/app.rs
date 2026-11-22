@@ -890,9 +890,25 @@ impl Dirigent {
         cx.notify();
     }
 
-    pub fn inbox_threads(&self) -> Vec<(&str, &ThreadSummary)> {
+    pub fn pinned_threads(&self) -> Vec<(&str, &ThreadSummary)> {
+        let mut rows: Vec<_> = self
+            .hosts
+            .iter()
+            .flat_map(|h| h.threads.iter().filter(|t| t.pinned && !t.archived).map(move |t| (h.name.as_str(), t)))
+            .collect();
+        rows.sort_by_key(|(_, t)| t.created_at);
+        rows
+    }
+
+    pub fn inbox_cards(&self) -> Vec<(&str, &ThreadSummary)> {
         let mut rows = self.inbox_all();
-        rows.retain(|(_, t)| !t.snoozed);
+        rows.retain(|(_, t)| !t.snoozed && !t.pinned);
+        rows
+    }
+
+    pub fn workpool_cards(&self) -> Vec<(&str, &ThreadSummary)> {
+        let mut rows = self.busy_threads();
+        rows.retain(|(_, t)| !t.pinned);
         rows
     }
 
@@ -905,10 +921,9 @@ impl Dirigent {
     }
 
     fn on_sidebar(&self, host: &str, id: &str) -> bool {
-        let shown = |section, rows: Vec<(&str, &ThreadSummary)>| {
-            !self.collapsed.contains(&section) && rows.iter().any(|(h, t)| *h == host && t.id == id)
-        };
-        shown(Section::Inbox, self.inbox_threads()) || shown(Section::Workpool, self.busy_threads())
+        let listed = |rows: Vec<(&str, &ThreadSummary)>| rows.iter().any(|(h, t)| *h == host && t.id == id);
+        let shown = |section: Section, rows| !self.collapsed.contains(&section) && listed(rows);
+        listed(self.pinned_threads()) || shown(Section::Inbox, self.inbox_cards()) || shown(Section::Workpool, self.workpool_cards())
     }
 
     fn drop_gone_card(&mut self, cx: &mut Context<Self>) {
@@ -1633,7 +1648,7 @@ impl Dirigent {
 
     fn request_sidebar_vcs(&mut self, host: &str, ran: &HashSet<String>) {
         let mut paths: Vec<String> = vec![];
-        for (h, t) in self.inbox_threads().into_iter().chain(self.busy_threads()) {
+        for (h, t) in self.inbox_cards().into_iter().chain(self.workpool_cards()) {
             if h != host || t.workspace.is_some() {
                 continue;
             }

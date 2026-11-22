@@ -17,6 +17,7 @@
 - The send arrow shows clearly in the light themes ([#248])
 - Once a day, the update check asks to count your install. It sends no ID, and the server keeps only totals per day, week, version and platform ([#253])
 - Settings › General has no Telemetry switch: it did nothing ([#253])
+- A pinned thread keeps its place in the sidebar, under the pinned projects, while it works, waits or is snoozed ([#246])
 - Fixed: threads in a project whose `flake.nix` has no dev shell warned "nix develop failed" ([#240])
 
 [#238]: https://forge.sebba.dev/izvir/dirigent/changes/238
@@ -25,6 +26,7 @@
 [#241]: https://forge.sebba.dev/izvir/dirigent/changes/241
 [#243]: https://forge.sebba.dev/izvir/dirigent/changes/243
 [#245]: https://forge.sebba.dev/izvir/dirigent/changes/245
+[#246]: https://forge.sebba.dev/izvir/dirigent/changes/246
 [#248]: https://forge.sebba.dev/izvir/dirigent/changes/248
 [#249]: https://forge.sebba.dev/izvir/dirigent/changes/249
 [#252]: https://forge.sebba.dev/izvir/dirigent/changes/252
