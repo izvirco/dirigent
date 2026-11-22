@@ -151,7 +151,7 @@ an agent to run and operate GUI apps on, when it asks for one: nothing runs befo
 [Cua Driver](https://github.com/trycua/cua) (MIT) operates the screen, as an MCP server of the thread: one
 executable, `cua-driver[.exe]`, which the Windows and Linux installs ship next to the binaries.
 `packaging/cua-driver.sh` downloads it from the driver's GitHub release for the release workflow, checks its
-sha256 and fetches its license; the version and hashes are pinned there, and `flake.nix` (`cuaDriver`) pins the
+sha256 and fetches its license; the version and hashes are pinned there, and `nix/dirigent.nix` (`cuaDriver`) pins the
 same version for the nix packages and the dev shell: bump both together. The driver moves
 fast and drops things on dated notices, so an update is a release to try, not a number to raise: `testing.md` has
 how. A private screen offers a named few of its tools and a guide of ours in the place of its own (`PRIVATE_TOOLS`,
@@ -421,7 +421,7 @@ version is also what makes the build Dirigent Nightly (above).
 1. Make the section final (`## <version> (draft)` becomes `## <version>`) and push to GitHub. The workflow
    refuses `stable` without a final section.
 2. Actions › Release › Run workflow, channel `stable`.
-3. Right after, bump the version for the next release (with `Cargo.lock` and the `cargoDeps` hash in `flake.nix`)
+3. Right after, bump the version for the next release (with `Cargo.lock` and the `cargoDeps` hash in `nix/dirigent.nix`)
    and open its `## <version> (draft)` section.
 
 Channels are independent: each is a build of its own (the update url is baked in) with its own versions, and an
@@ -490,15 +490,33 @@ builds, dev and nix too), or `DIRIGENT_API_URL` at run time for tests.
 
 ## Nix (x86_64-linux)
 
-`flake.nix` packages all three: `dirigent_desktop` (the default), `dirigent_service` for remote hosts, and
-`dirigent_api`, e.g. `nix profile install <flake url>#dirigent_service`. The first two come with the `dirigent`
-command line and are laid out like an install: the binaries in `libexec/dirigent/`, next to Cua Driver (patched
-to find its libraries in the store), sway and wtype, and symlinked into `bin/`. Nix builds never self-update (no update url is baked in). The desktop needs a Vulkan
-driver: on NixOS `hardware.graphics.enable`; elsewhere nix's vulkan-loader may not find the system's drivers
-(nixGL).
+The flake packages all three, each in a file of its own in `nix/packages/`: `dirigent_desktop` (the default),
+`dirigent_service` for remote hosts, and `dirigent_api`. What they share is `nix/dirigent.nix` (the toolchain,
+the sources, Cua Driver, the install's layout), which the dev shells take their toolchain, Cua Driver and gpui's
+libraries from too. `nix run <flake url>#<name>` runs one (`apps`, from each package's `meta.mainProgram`), and
+`nix profile install <flake url>#<name>` installs it. On NixOS the overlay adds them to `pkgs`:
 
-One hash in `flake.nix` follows the lockfile: `cargoDeps` (Cargo.lock). After changing it, set the hash to
-`lib.fakeHash` and run `nix build .#dirigent_service`, which doesn't build gpui; it prints the right hash.
+```nix
+nixpkgs.overlays = [ inputs.dirigent.overlays.default ]; # the flake, as an input of the system's
+environment.systemPackages = [ pkgs.dirigent_desktop ];
+```
+
+The overlay builds them with the system's nixpkgs and the flake's toolchain (`rust-toolchain.toml`, through the
+flake's rust-overlay, which it doesn't add to `pkgs`); the flake's own `packages` are the same files built with
+its locked nixpkgs.
+
+The desktop and the service are laid out like an install: the binaries in `libexec/dirigent/`, next to Cua Driver
+(patched to find its libraries in the store), sway and wtype, and symlinked into `bin/`. The desktop comes with
+the `dirigent` command line, the app menu's entry (`share/applications/dirigent.desktop`, as `install.sh`
+writes it but for `Exec` and `Icon`, which name `dirigent_desktop` on PATH and the icon theme's `dirigent`) and its icon
+(`share/icons/hicolor/scalable/apps/dirigent.svg`). The service comes alone, as a headless install does: its
+commands are its own (`dirigent_service key …`, `dirigent_service login`). Nix builds never self-update: no
+update url is baked in, and a service only updates the install it runs from, which it finds by
+`lib/dirigent/install.sh` (`update::install_prefix`), not in a package. The desktop needs a Vulkan driver: on
+NixOS `hardware.graphics.enable`; elsewhere nix's vulkan-loader may not find the system's drivers (nixGL).
+
+One hash follows the lockfile: `cargoDeps` in `nix/dirigent.nix` (Cargo.lock). After changing it, set the hash
+to `lib.fakeHash` and run `nix build .#dirigent_service`, which doesn't build gpui; it prints the right hash.
 
 Not built yet: an AUR package could repackage the Linux tarball (pacman would then update it, so its installs
 shouldn't self-update).

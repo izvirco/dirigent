@@ -33,7 +33,7 @@ mkdir -p "$BASE"
 NIX=(nix develop --option warn-dirty false "$ROOT" -c)
 NIX_BUILD=("${NIX[@]}")
 [ -n "${DIRIGENT_DEV_SHELL:-}" ] && NIX_BUILD=()
-ENV=$BASE/devenv-$(cat flake.nix flake.lock | sha256sum | cut -c1-16).sh
+ENV=$BASE/devenv-$(cat flake.nix flake.lock nix/dirigent.nix | sha256sum | cut -c1-16).sh
 if [ ! -s "$ENV" ]; then
   # shellcheck disable=SC2016
   "${NIX[@]}" bash -c 'printf "export PATH=%q LD_LIBRARY_PATH=%q DIRIGENT_UI_VK_ICD=%q DIRIGENT_LILEX_DIR=%q\n" "$PATH" "$LD_LIBRARY_PATH" "$DIRIGENT_UI_VK_ICD" "$DIRIGENT_LILEX_DIR"' >"$ENV.tmp"
