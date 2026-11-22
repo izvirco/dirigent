@@ -29,10 +29,16 @@ pub enum Step {
     Thinking(String),
     Text(String),
     Tool(ToolCall),
-    Steer { text: String, images: Vec<String>, queued: bool },
+    Steer { text: String, images: Vec<String>, pending: Option<Pending> },
     Notice(String),
     CacheMiss(String),
     Child { thread_id: String, text: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pending {
+    Answer,
+    Queued(Echo),
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -64,7 +70,7 @@ impl Work {
         self.steps
             .iter()
             .rev()
-            .take_while(|s| !matches!(s, Step::Steer { queued: false, .. }))
+            .take_while(|s| !matches!(s, Step::Steer { pending: None, .. }))
             .find_map(|s| if let Step::Text(t) = s { Some(t.as_str()) } else { None })
     }
 
@@ -243,7 +249,7 @@ impl Timeline {
     fn said(&mut self, text: String, images: Vec<String>, at: i64) -> usize {
         match self.open_work() {
             Some(ix) => {
-                self.work_mut(ix).steps.push(Step::Steer { text, images, queued: false });
+                self.work_mut(ix).steps.push(Step::Steer { text, images, pending: None });
                 ix
             }
             None => self.add(Item::User { text, images, at }),
@@ -527,11 +533,24 @@ fn args_multiline(args: Option<&Value>) -> String {
         .join("\n")
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Echo {
+    pub text: String,
+    pub mode: PromptMode,
+    pub queued: Option<String>,
+}
+
+impl Echo {
+    pub fn sent(text: String, mode: PromptMode) -> Self {
+        Self { text, mode, queued: None }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Streaming {
     pub steps: Vec<Step>,
     pub running_tools: std::collections::HashMap<String, i64>,
-    pub echo: Vec<(String, PromptMode)>,
+    pub echo: Vec<Echo>,
     pub answers: Vec<(String, String)>,
 }
 
@@ -549,15 +568,11 @@ impl Streaming {
         let i = self
             .echo
             .iter()
-            .position(|(_, m)| *m == PromptMode::Prompt)
-            .or_else(|| self.echo.iter().position(|(t, _)| split_image_refs(text).0 == t));
+            .position(|e| e.mode == PromptMode::Prompt)
+            .or_else(|| self.echo.iter().position(|e| e.queued.is_none() && split_image_refs(text).0 == e.text));
         if let Some(i) = i {
             self.echo.remove(i);
         }
-    }
-
-    pub fn queued_steers(&self) -> impl Iterator<Item = &str> {
-        self.echo.iter().filter_map(|(t, m)| (*m == PromptMode::Steer).then_some(t.as_str()))
     }
 
     pub fn live_steps(&self) -> impl Iterator<Item = Step> {
@@ -566,8 +581,11 @@ impl Streaming {
             Step::Thinking(x) => x.contains('\n').then(|| Step::Thinking(markdown::committed(x).to_owned())),
             tool => Some(tool.clone()),
         });
-        let queued = self.queued_steers().chain(self.answers.iter().map(|(_, text)| text.as_str()));
-        streamed.chain(queued.map(|text| Step::Steer { text: text.to_owned(), images: vec![], queued: true }))
+        let queued = self.echo.iter().filter(|e| e.mode == PromptMode::Steer).map(|e| (&e.text, Pending::Queued(e.clone())));
+        let answers = self.answers.iter().map(|(_, text)| (text, Pending::Answer));
+        let pending =
+            queued.chain(answers).map(|(text, pending)| Step::Steer { text: text.clone(), images: vec![], pending: Some(pending) });
+        streamed.chain(pending)
     }
 
     pub fn apply(&mut self, event: &Event, now: i64) -> bool {
@@ -582,10 +600,11 @@ impl Streaming {
             Event::ToolEnd { id } => {
                 self.running_tools.remove(id);
             }
-            Event::Queue { steering, follow_up } => {
-                self.echo.retain(|(t, m)| *m == PromptMode::Prompt && !follow_up.iter().any(|f| split_image_refs(f).0 == t));
-                self.echo.extend(steering.iter().map(|t| (t.clone(), PromptMode::Steer)));
-                self.echo.extend(follow_up.iter().map(|t| (t.clone(), PromptMode::FollowUp)));
+            Event::Queue { steering, follow_up, ids } => {
+                self.echo.retain(|e| e.mode == PromptMode::Prompt && !follow_up.iter().any(|f| split_image_refs(f).0 == e.text));
+                let queued = steering.iter().map(|t| (t, PromptMode::Steer)).chain(follow_up.iter().map(|t| (t, PromptMode::FollowUp)));
+                let mut ids = ids.iter().cloned();
+                self.echo.extend(queued.map(|(text, mode)| Echo { text: text.clone(), mode, queued: ids.next() }));
             }
             Event::RunEnd => self.settle(),
             _ => return false,
@@ -764,16 +783,16 @@ mod tests {
         let changed: Vec<_> = entries.iter().map(|e| t.push(e)).collect();
         assert_eq!(changed[3], Some(1));
         let Item::Work(w) = &t.items[1] else { panic!() };
-        assert_eq!(w.steps[2], Step::Steer { text: "no, other way".into(), images: vec!["abc".into()], queued: false });
+        assert_eq!(w.steps[2], Step::Steer { text: "no, other way".into(), images: vec!["abc".into()], pending: None });
         assert_eq!(blobs_shown(&t.items, &HashSet::new()), ["abc"]);
         assert_eq!(w.tool_count(), 2);
         assert_eq!(t.items[2], Item::Assistant("done".into()));
         assert_eq!(t.items[3], Item::User { text: "next prompt".into(), images: vec![], at: 8 });
         let mut w = w.clone();
         assert_eq!(w.latest_text(), Some("after"));
-        w.steps.push(Step::Steer { text: "again".into(), images: vec![], queued: true });
+        w.steps.push(Step::Steer { text: "again".into(), images: vec![], pending: Some(Pending::Answer) });
         assert_eq!(w.latest_text(), Some("after"));
-        w.steps.push(Step::Steer { text: "again".into(), images: vec![], queued: false });
+        w.steps.push(Step::Steer { text: "again".into(), images: vec![], pending: None });
         assert_eq!(w.latest_text(), None);
     }
 
@@ -820,35 +839,42 @@ mod tests {
     fn queued_steers_follow_the_streaming_message() {
         let s = Streaming {
             steps: vec![Step::Thinking("hm\nhalf a line".into()), Step::Text("no line yet".into())],
-            echo: vec![("wait".into(), PromptMode::Steer), ("later".into(), PromptMode::FollowUp)],
+            echo: vec![Echo::sent("wait".into(), PromptMode::Steer), Echo::sent("later".into(), PromptMode::FollowUp)],
             answers: vec![("ask".into(), "pg".into())],
             ..Default::default()
         };
-        let steer = |text: &str| Step::Steer { text: text.into(), images: vec![], queued: true };
-        assert_eq!(s.live_steps().collect::<Vec<_>>(), vec![Step::Thinking("hm\n".into()), steer("wait"), steer("pg")]);
+        let steer = |text: &str, pending| Step::Steer { text: text.into(), images: vec![], pending: Some(pending) };
+        let wait = steer("wait", Pending::Queued(s.echo[0].clone()));
+        assert_eq!(s.live_steps().collect::<Vec<_>>(), vec![Step::Thinking("hm\n".into()), wait, steer("pg", Pending::Answer)]);
     }
 
     #[test]
     fn the_queue_owns_steer_and_follow_up_echoes() {
         let queue = |steering: &[&str], follow_up: &[&str]| {
             let texts = |list: &[&str]| list.iter().map(|t| (*t).to_owned()).collect();
-            Event::Queue { steering: texts(steering), follow_up: texts(follow_up) }
+            Event::Queue { steering: texts(steering), follow_up: texts(follow_up), ids: vec![] }
         };
-        let echo = vec![("p".into(), PromptMode::Prompt), ("s1".into(), PromptMode::Steer), ("s2".into(), PromptMode::Steer)];
+        let sent = |text: &str, mode| Echo::sent(text.into(), mode);
+        let echo = vec![sent("p", PromptMode::Prompt), sent("s1", PromptMode::Steer), sent("s2", PromptMode::Steer)];
         let mut s = Streaming { echo, ..Streaming::default() };
         assert!(s.apply(&queue(&["s2"], &["f"]), 0));
-        assert_eq!(s.echo, vec![("p".into(), PromptMode::Prompt), ("s2".into(), PromptMode::Steer), ("f".into(), PromptMode::FollowUp)]);
-        assert_eq!(s.queued_steers().collect::<Vec<_>>(), vec!["s2"]);
+        assert_eq!(s.echo, vec![sent("p", PromptMode::Prompt), sent("s2", PromptMode::Steer), sent("f", PromptMode::FollowUp)]);
         s.confirm_prompt("p");
         assert_eq!(s.echo.len(), 2);
         s.confirm_prompt("s2\n\n[image-1]: /a.png");
-        assert_eq!(s.echo, vec![("f".into(), PromptMode::FollowUp)]);
-        s.echo.push(("late".into(), PromptMode::Prompt));
+        assert_eq!(s.echo, vec![sent("f", PromptMode::FollowUp)]);
+        s.echo.push(sent("late", PromptMode::Prompt));
         s.apply(&queue(&[], &["late"]), 0);
-        assert_eq!(s.echo, vec![("late".into(), PromptMode::FollowUp)]);
-        s.echo = vec![("see [image-1]".into(), PromptMode::Prompt)];
+        assert_eq!(s.echo, vec![sent("late", PromptMode::FollowUp)]);
+        s.echo = vec![sent("see [image-1]", PromptMode::Prompt)];
         s.apply(&queue(&[], &["see [image-1]\n\n[image-1]: /a.png"]), 0);
-        assert_eq!(s.echo, vec![("see [image-1]\n\n[image-1]: /a.png".into(), PromptMode::FollowUp)]);
+        assert_eq!(s.echo, vec![sent("see [image-1]\n\n[image-1]: /a.png", PromptMode::FollowUp)]);
+        let ids = vec!["q1".into(), "q2".into()];
+        s.apply(&Event::Queue { steering: vec!["s".into()], follow_up: vec!["f".into()], ids }, 0);
+        let queued = |text: &str, mode, id: &str| Echo { queued: Some(id.into()), ..sent(text, mode) };
+        assert_eq!(s.echo, vec![queued("s", PromptMode::Steer, "q1"), queued("f", PromptMode::FollowUp, "q2")]);
+        s.confirm_prompt("f");
+        assert_eq!(s.echo.len(), 2, "a message with the same text came in, but the host still has this one");
         s.apply(&Event::RunEnd, 0);
         assert!(s.echo.is_empty());
     }
@@ -895,7 +921,7 @@ mod tests {
         let t = Timeline::from_entries([&asks, &job, &answer]);
         let Item::Work(w) = &t.items[0] else { panic!() };
         assert_eq!(w.steps[1], Step::Notice("job cargo check · exit 1 · 12s".into()));
-        assert!(matches!(&w.steps[2], Step::Steer { queued: false, .. }));
+        assert!(matches!(&w.steps[2], Step::Steer { pending: None, .. }));
         let child = |asking, failed| {
             notice(0, Notice::Child { text: "raw".into(), thread_id: "kid".into(), name: "Review".into(), asking, failed })
         };

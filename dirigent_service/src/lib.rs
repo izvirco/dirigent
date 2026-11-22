@@ -47,6 +47,7 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
 pub const DEFAULT_PORT: u16 = 7777;
 const MAX_DEPTH: usize = 3;
 const NOTICE_CHARS: usize = 6000;
+const NOT_QUEUED: &str = "the message is no longer in the queue";
 
 /// The local service's port: `DIRIGENT_PORT`, else 7777, or 7776 in a nightly build. The
 /// desktop uses it both to reach and to embed the local service, so a test instance with its
@@ -197,6 +198,8 @@ impl Service {
             | ClientMessage::Answer { id, .. }
             | ClientMessage::Abort { id, .. }
             | ClientMessage::CancelQueued { id, .. }
+            | ClientMessage::TakeQueued { id, .. }
+            | ClientMessage::SteerQueued { id, .. }
             | ClientMessage::ArchiveThread { id, .. }
             | ClientMessage::RenameThread { id, .. }
             | ClientMessage::RetitleThread { id, .. }
@@ -267,6 +270,9 @@ impl Service {
             ClientMessage::ListThreads { id } => ServerMessage::Threads { reply_to: Some(id), threads: self.threads()? },
             ClientMessage::GetThread { id, thread_id } => {
                 let entries = self.storage.lock().unwrap().get_thread(&thread_id)?.ok_or_else(|| anyhow!("no such thread"))?;
+                if let Some(session) = self.agent.session(&thread_id) {
+                    session.resend_queue();
+                }
                 ServerMessage::Thread { reply_to: id, thread_id, entries }
             }
             ClientMessage::CreateThread { id, thread_id, project_id, workspace, base, parent, name, report, notify, prompt } => {
@@ -516,10 +522,22 @@ impl Service {
                 }
                 ServerMessage::Ok { reply_to: id }
             }
-            ClientMessage::CancelQueued { id, thread_id, text } => {
-                if let Some(session) = self.agent.session(&thread_id) {
-                    session.cancel_queued(&text);
-                }
+            ClientMessage::CancelQueued { id, thread_id, text, queued_id } => {
+                let session = self.agent.session(&thread_id);
+                let dropped = session.is_some_and(|s| match &queued_id {
+                    Some(queued_id) => s.take_queued(queued_id).is_some(),
+                    None => s.cancel_queued(&text),
+                });
+                anyhow::ensure!(dropped, NOT_QUEUED);
+                ServerMessage::Ok { reply_to: id }
+            }
+            ClientMessage::TakeQueued { id, thread_id, queued_id } => {
+                let taken = self.agent.session(&thread_id).and_then(|s| s.take_queued(&queued_id));
+                let (text, images) = taken.ok_or_else(|| anyhow!(NOT_QUEUED))?;
+                ServerMessage::Unqueued { reply_to: id, thread_id, text, images }
+            }
+            ClientMessage::SteerQueued { id, thread_id, queued_id } => {
+                anyhow::ensure!(self.agent.session(&thread_id).is_some_and(|s| s.steer_queued(&queued_id)), NOT_QUEUED);
                 ServerMessage::Ok { reply_to: id }
             }
             ClientMessage::ArchiveThread { id, thread_id, archived } => {

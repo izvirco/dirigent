@@ -64,7 +64,7 @@ pub(crate) enum ServersFor {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Queued {
-    User { text: String, content: Vec<Block> },
+    User { id: String, text: String, images: Vec<ImageAttachment>, content: Vec<Block> },
     Notice(Notice),
 }
 
@@ -287,7 +287,7 @@ impl Session {
         *self.active.lock().unwrap() = std::time::Instant::now();
         let model = prompt.model.clone().or_else(|| self.state.lock().unwrap().model.clone()).ok_or_else(|| anyhow!("no model picked"))?;
         self.llm.model(&model).await?;
-        let (text, content) = self.attach(&prompt.text, &prompt.images).await;
+        let content = self.attach(&prompt.text, &prompt.images).await;
         let mut state = self.state.lock().unwrap();
         ensure!(!self.unloaded.load(Ordering::Relaxed), "the thread was unloaded");
         ensure!(prompt.edit.is_none() || state.run.is_none(), "the thread is running; stop it first");
@@ -303,7 +303,7 @@ impl Session {
         if state.run.is_some() {
             let steer = prompt.mode == Some(PromptMode::Steer);
             let queue = if steer { &mut state.steering } else { &mut state.follow_up };
-            queue.push_back(Queued::User { text, content });
+            queue.push_back(Queued::User { id: crate::short_id(16), text: prompt.text, images: prompt.images, content });
             self.emit_queue(&state);
             if steer {
                 self.wake("a message came in");
@@ -390,26 +390,57 @@ impl Session {
         self.report_jobs();
     }
 
-    /// Drop one queued steer or follow-up, by its text.
-    pub fn cancel_queued(&self, text: &str) {
+    /// Take the user's queued message `id` (`Event::Queue` names them) out of the queue,
+    /// and give it back as they sent it: its text and images. `None` once it left the queue.
+    pub fn take_queued(&self, id: &str) -> Option<(String, Vec<ImageAttachment>)> {
+        self.unqueue(|q_id, _| q_id == id)
+    }
+
+    /// Drop the first of the user's queued messages with `text`: how a client from before
+    /// `Event::Queue`'s ids names one. False once it left the queue.
+    pub fn cancel_queued(&self, text: &str) -> bool {
+        self.unqueue(|_, q_text| q_text == text).is_some()
+    }
+
+    fn unqueue(&self, is: impl Fn(&str, &str) -> bool) -> Option<(String, Vec<ImageAttachment>)> {
         let mut state = self.state.lock().unwrap();
         let state = &mut *state;
-        // MUST KILL: type: cancel_queued matches a queued message by its text plus attach's "[image-" suffix; give Queued::User an id
-        let is = |q: &Queued| matches!(q, Queued::User { text: t, .. } if t == text || t.starts_with(&format!("{text}\n\n[image-")));
-        for queue in [&mut state.steering, &mut state.follow_up] {
-            if let Some(at) = queue.iter().position(is) {
-                queue.remove(at);
-                break;
-            }
-        }
+        let is = |q: &Queued| matches!(q, Queued::User { id, text, .. } if is(id, text));
+        let taken = [&mut state.steering, &mut state.follow_up].into_iter().find_map(|queue| queue.remove(queue.iter().position(is)?));
+        let Some(Queued::User { text, images, .. }) = taken else { return None };
         self.emit_queue(state);
+        Some((text, images))
+    }
+
+    /// Hand the user's queued follow-up `id` to the model as a steer: after its current tool
+    /// calls, not once it would stop. False once it left the queue.
+    pub fn steer_queued(&self, id: &str) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let is = |q: &Queued| matches!(q, Queued::User { id: q_id, .. } if q_id == id);
+        let Some(at) = state.follow_up.iter().position(is) else { return state.steering.iter().any(is) };
+        let queued = state.follow_up.remove(at).expect("position is in the queue");
+        state.steering.push_back(queued);
+        self.emit_queue(&state);
+        self.wake("a message came in");
+        true
+    }
+
+    /// Send what waits in the queue again, for a client that opens the thread: `Event::Queue`
+    /// only comes when the queue changes.
+    pub fn resend_queue(&self) {
+        let state = self.state.lock().unwrap();
+        if state.steering.iter().chain(&state.follow_up).any(|q| matches!(q, Queued::User { .. })) {
+            self.emit_queue(&state);
+        }
     }
 
     pub(crate) fn emit_queue(&self, state: &State) {
-        let texts = |queue: &VecDeque<Queued>| -> Vec<String> {
-            queue.iter().filter_map(|q| if let Queued::User { text, .. } = q { Some(text.clone()) } else { None }).collect()
-        };
-        self.emit(Out::Event(Event::Queue { steering: texts(&state.steering), follow_up: texts(&state.follow_up) }));
+        fn users(queue: &VecDeque<Queued>) -> impl Iterator<Item = (&String, &String)> {
+            queue.iter().filter_map(|q| if let Queued::User { id, text, .. } = q { Some((id, text)) } else { None })
+        }
+        let texts = |queue| users(queue).map(|(_, text)| text.clone()).collect();
+        let ids = users(&state.steering).chain(users(&state.follow_up)).map(|(id, _)| id.clone()).collect();
+        self.emit(Out::Event(Event::Queue { steering: texts(&state.steering), follow_up: texts(&state.follow_up), ids }));
     }
 
     pub(crate) fn unload(self: &Arc<Self>) {
@@ -508,9 +539,9 @@ impl Session {
         }
     }
 
-    async fn attach(&self, text: &str, attachments: &[ImageAttachment]) -> (String, Vec<Block>) {
+    async fn attach(&self, text: &str, attachments: &[ImageAttachment]) -> Vec<Block> {
         if attachments.is_empty() {
-            return (text.to_owned(), vec![Block::text(text)]);
+            return vec![Block::text(text)];
         }
         let mut tokens: Vec<u32> = text.split("[image-").skip(1).filter_map(|rest| rest.split_once(']')?.0.parse().ok()).collect();
         tokens.sort_unstable();
@@ -558,7 +589,7 @@ impl Session {
         let paragraphs = [text.to_owned(), refs.join("\n"), notes.join("\n")];
         let text = paragraphs.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
         blocks.insert(0, Block::text(&text));
-        (text, blocks)
+        blocks
     }
 
     pub(crate) fn image(&self, blob: &str) -> Option<(String, String)> {
