@@ -15,6 +15,13 @@ pub struct OpenAppLink {
     pub url: SharedString,
 }
 
+#[derive(Clone, PartialEq, gpui::Action)]
+#[action(namespace = dirigent, no_json)]
+pub struct LinkMenu {
+    pub url: SharedString,
+    pub at: Point<Pixels>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Doc {
     Thread,
@@ -312,10 +319,25 @@ impl Element for Block {
                         {
                             if url.starts_with("dirigent://") {
                                 window.dispatch_action(Box::new(OpenAppLink { url }), cx);
-                            } else {
+                            } else if crate::link_menu::has_scheme(&url) {
                                 cx.open_url(&url);
+                            } else {
+                                window.dispatch_action(Box::new(LinkMenu { url, at: ev.position }), cx);
                             }
                         }
+                    }
+                }
+            });
+            window.on_mouse_event({
+                let (links, layout, hitbox) = (links.clone(), layout.clone(), hitbox.clone());
+                move |ev: &MouseDownEvent, phase, window, cx| {
+                    if phase.bubble()
+                        && ev.button == MouseButton::Right
+                        && hitbox.is_hovered(window)
+                        && let Some(url) = link_at(&links, &layout, ev.position)
+                    {
+                        window.dispatch_action(Box::new(LinkMenu { url, at: ev.position }), cx);
+                        window.prevent_default();
                     }
                 }
             });
