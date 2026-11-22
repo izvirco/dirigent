@@ -145,7 +145,7 @@ d=$(mktemp -d) && curl -fsSL https://dirigent.sebba.dev/api/v0/download/nightly/
 
 ## Computer use (Cua Driver, sway)
 
-The `computer` tool (Settings › Agent tools, on by default; `dirigent_agent/src/tools/computer.rs`) opens a screen for
+The `computer` tool (Settings › Agent › Tools, on by default; `dirigent_agent/src/tools/computer.rs`) opens a screen for
 an agent to run and operate GUI apps on, when it asks for one: nothing runs before that. Two things do the work.
 
 [Cua Driver](https://github.com/trycua/cua) (MIT) operates the screen, as an MCP server of the thread: one

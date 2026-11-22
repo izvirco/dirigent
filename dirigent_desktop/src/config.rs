@@ -37,6 +37,7 @@ pub struct Config {
     pub background: BackgroundConfig,
     pub title: TitleGen,
     pub tools: ToolsConfig,
+    pub compaction: CompactionConfig,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -63,8 +64,28 @@ impl Default for ToolsConfig {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompactionConfig {
+    pub server: bool,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self { server: true }
+    }
+}
+
+impl Config {
+    pub fn switches(&self) -> Vec<String> {
+        let mut switches = self.tools.enabled();
+        switches.extend(self.compaction.server.then(|| "server_compaction".to_owned()));
+        switches
+    }
+}
+
 impl ToolsConfig {
-    pub fn enabled(&self) -> Vec<String> {
+    fn enabled(&self) -> Vec<String> {
         [
             ("async_bash", self.async_bash),
             ("bash_background", self.async_bash && self.bash_background),
@@ -99,6 +120,7 @@ impl Default for Config {
             background: BackgroundConfig::default(),
             title: TitleGen { model: "claude-haiku-5-5".into(), reasoning: "low".into(), prompt: DEFAULT_TITLE_PROMPT.into() },
             tools: ToolsConfig::default(),
+            compaction: CompactionConfig::default(),
         }
     }
 }
@@ -277,14 +299,14 @@ mod tests {
         assert_eq!(c.fonts.ui, "Lilex");
         assert_eq!(c.fonts.size(), 13.);
         assert_eq!(c.title.reasoning, "low");
-        assert_eq!(c.tools.enabled(), ["async_bash", "bash_background", "ask_user", "dirigent", "computer", "codemode"]);
+        assert_eq!(c.switches(), ["async_bash", "bash_background", "ask_user", "dirigent", "computer", "codemode", "server_compaction"]);
         assert!(c.background.pattern == Pattern::Halftone && c.background.reach == Reach::Full);
         let c: Config = toml::from_str("[background]\npattern = \"spring\"\nreach = \"edge\"\n").unwrap();
         assert!(c.background.pattern == Pattern::Spring && c.background.reach == Reach::Edge);
         let c: Config = toml::from_str("[tools]\nask_user = false\nbash_background = false\ncomputer = false\n").unwrap();
-        assert_eq!(c.tools.enabled(), ["async_bash", "dirigent", "codemode"]);
-        let c: Config = toml::from_str("[tools]\nasync_bash = false\ncodemode = false\n").unwrap();
-        assert_eq!(c.tools.enabled(), ["ask_user", "dirigent", "computer"]);
+        assert_eq!(c.switches(), ["async_bash", "dirigent", "codemode", "server_compaction"]);
+        let c: Config = toml::from_str("[tools]\nasync_bash = false\ncodemode = false\n[compaction]\nserver = false\n").unwrap();
+        assert_eq!(c.switches(), ["ask_user", "dirigent", "computer"]);
         let c: Config = toml::from_str("[fonts]\nsize = 15\n").unwrap();
         assert_eq!(c.fonts.size(), 15.);
         let c: Config = toml::from_str("[fonts]\nsize = 99\n").unwrap();

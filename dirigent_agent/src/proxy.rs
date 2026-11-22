@@ -103,6 +103,9 @@ pub struct Request<'a> {
     /// Names the conversation to the provider's prompt cache: the thread's id. Empty: it has
     /// no name.
     pub cache_key: &'a str,
+    /// Have the provider compact the conversation when its prompt reaches this many tokens,
+    /// before it replies (`Reply::compaction`). Claude's only; the other wire ignores it.
+    pub compact_at: Option<u64>,
 }
 
 /// A piece of a reply as it streams. `index` is the block's place in the reply's content
@@ -112,6 +115,9 @@ pub struct Request<'a> {
 pub enum Chunk {
     /// The provider began to answer.
     Start,
+    /// The provider began to compact the conversation (`Request::compact_at`), and is done.
+    Compacting,
+    Compacted,
     Text {
         index: usize,
         delta: String,
@@ -143,6 +149,17 @@ pub struct Reply {
     pub message: Assistant,
     /// Why it failed, for the caller to act on; the words are in `message.error`.
     pub failure: Option<Failure>,
+    /// The provider compacted the conversation before it replied (`Request::compact_at`):
+    /// the reply answers the summary, which stands for every message of the request. An
+    /// empty summary: it tried, wrote none, and the reply answers the whole conversation.
+    pub compaction: Option<Compaction>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Compaction {
+    pub summary: String,
+    /// What writing the summary took; `Reply::message`'s usage is the reply's alone.
+    pub usage: Usage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -156,6 +173,8 @@ pub enum Failure {
     Overflow,
     /// The proxy is not set up, or turned the key down.
     Unauthorized,
+    /// The model compacts no conversation on the provider's side (`Request::compact_at`).
+    NoServerCompaction,
     Other,
 }
 
@@ -322,10 +341,20 @@ struct Partial {
     usage: Usage,
     cache_write_1h: u64,
     stop: Option<Stop>,
+    compaction: Option<Summary>,
+}
+
+/// The provider's summary, whole, and what writing it took: the counts come at the end of
+/// the stream, after the summary.
+#[derive(Default)]
+struct Summary {
+    text: String,
+    usage: Usage,
+    cache_write_1h: u64,
 }
 
 fn reply(model: &Model, partial: Partial, outcome: Option<Result<(), Error>>) -> Reply {
-    let Partial { mut content, mut usage, cache_write_1h, stop } = partial;
+    let Partial { mut content, mut usage, cache_write_1h, stop, compaction } = partial;
     content.retain(|block| match block {
         Block::ToolCall { input, .. } => *input != STILL_STREAMING,
         Block::Text { text, .. } => !text.is_empty(),
@@ -347,6 +376,10 @@ fn reply(model: &Model, partial: Partial, outcome: Option<Result<(), Error>>) ->
         Some(Err(error)) => (Stop::Error, Some(error.message), Some(error.failure)),
     };
     usage.cost = pricing::cost(&model.price, &usage, cache_write_1h);
+    let compaction = compaction.map(|Summary { text, mut usage, cache_write_1h }| {
+        usage.cost = pricing::cost(&model.price, &usage, cache_write_1h);
+        Compaction { summary: text, usage }
+    });
     let message = Assistant {
         content,
         model: model.id.clone(),
@@ -358,7 +391,7 @@ fn reply(model: &Model, partial: Partial, outcome: Option<Result<(), Error>>) ->
         error,
         duration_ms: 0,
     };
-    Reply { message, failure }
+    Reply { message, failure, compaction }
 }
 
 const NO_IMAGES: &str = "(image omitted: the model does not take images)";
@@ -600,6 +633,7 @@ mod tests {
             effort: None,
             max_output: None,
             cache_key: "",
+            compact_at: None,
         };
         let never = CancellationToken::new();
 
@@ -701,7 +735,16 @@ mod tests {
         let (_tmp, dirs) = dirs();
         let proxy = Proxy::with_stall(dirs.clone(), Duration::from_millis(300));
         let model = model("claude-haiku-5-5", Api::Anthropic);
-        let request = Request { model: &model, system: "", messages: &[], tools: &[], effort: None, max_output: None, cache_key: "" };
+        let request = Request {
+            model: &model,
+            system: "",
+            messages: &[],
+            tools: &[],
+            effort: None,
+            max_output: None,
+            cache_key: "",
+            compact_at: None,
+        };
         for url in [mute, endless] {
             point_at(&dirs, &url, "key");
             let reply = proxy.stream(&request, &mut |_| {}, &CancellationToken::new()).await;
@@ -731,7 +774,16 @@ mod tests {
         let (_tmp, dirs) = dirs();
         let proxy = Proxy::new(dirs.clone());
         let model = model("claude-haiku-5-5", Api::Anthropic);
-        let request = Request { model: &model, system: "", messages: &[], tools: &[], effort: None, max_output: None, cache_key: "" };
+        let request = Request {
+            model: &model,
+            system: "",
+            messages: &[],
+            tools: &[],
+            effort: None,
+            max_output: None,
+            cache_key: "",
+            compact_at: None,
+        };
         fn sendable<T: Send>(future: T) -> T {
             future
         }

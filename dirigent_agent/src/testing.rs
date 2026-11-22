@@ -1,8 +1,8 @@
-use crate::proxy::{Chunk, Failure, Model, Price, Reply, Request};
+use crate::proxy::{Chunk, Compaction, Failure, Model, Price, Reply, Request};
 use crate::tool::{Call, Tool, ToolOutput, ToolSpec};
 use crate::{Host, Llm, Out};
 use async_trait::async_trait;
-use dirigent_protocol::transcript::{Api, Assistant, Block, Body, Entry, Event, Stop, Usage};
+use dirigent_protocol::transcript::{Api, Assistant, Block, Body, Cost, Entry, Event, Stop, Usage};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,6 +131,7 @@ pub fn line(entry: &Entry) -> String {
 
 pub enum Step {
     Say(Vec<Block>),
+    Compact(&'static str, Vec<Block>),
     Fail(Failure, &'static str),
     Hang,
     Panic(&'static str),
@@ -147,16 +148,17 @@ pub fn call(id: &str, name: &str, input: Value) -> Block {
 pub struct Script {
     steps: Mutex<VecDeque<Step>>,
     pub requests: Mutex<Vec<(String, String, Vec<String>)>>,
+    pub compact_at: Mutex<Vec<Option<u64>>>,
     pub context_window: u64,
 }
 
 impl Script {
     pub fn new(steps: Vec<Step>) -> Arc<Self> {
-        Arc::new(Self { steps: Mutex::new(steps.into()), requests: Mutex::default(), context_window: 1_000_000 })
+        Self::with_window(steps, 1_000_000)
     }
 
     pub fn with_window(steps: Vec<Step>, context_window: u64) -> Arc<Self> {
-        Arc::new(Self { steps: Mutex::new(steps.into()), requests: Mutex::default(), context_window })
+        Arc::new(Self { steps: Mutex::new(steps.into()), requests: Mutex::default(), compact_at: Mutex::default(), context_window })
     }
 }
 
@@ -171,7 +173,7 @@ impl Llm for Script {
             id: id.to_owned(),
             name: id.to_owned(),
             owner: "test".into(),
-            api: Api::Anthropic,
+            api: if id == "gpt" { Api::Codex } else { Api::Anthropic },
             context_window: self.context_window,
             max_output: 1000,
             efforts: vec!["low".into(), "high".into()],
@@ -183,7 +185,15 @@ impl Llm for Script {
     async fn stream(&self, request: &Request<'_>, on: &mut (dyn FnMut(Chunk) + Send), cancel: &CancellationToken) -> Reply {
         let tools = request.tools.iter().map(|tool| tool.name.clone()).collect();
         self.requests.lock().unwrap().push((format!("{:?}", request.messages), request.system.to_owned(), tools));
+        self.compact_at.lock().unwrap().push(request.compact_at);
         let step = self.steps.lock().unwrap().pop_front().expect("the model was asked more often than scripted");
+        let compaction = match &step {
+            Step::Compact(summary, _) => {
+                let cost = Cost { input: 0.25, ..Cost::default() };
+                Some(Compaction { summary: (*summary).into(), usage: Usage { input: 1000, output: 50, cost, ..Usage::default() } })
+            }
+            _ => None,
+        };
         let message = |content: Vec<Block>, stop: Stop, error: Option<&str>| Assistant {
             content,
             model: request.model.id.clone(),
@@ -196,7 +206,7 @@ impl Llm for Script {
             duration_ms: 0,
         };
         match step {
-            Step::Say(content) => {
+            Step::Say(content) | Step::Compact(_, content) => {
                 on(Chunk::Start);
                 for (index, block) in content.iter().enumerate() {
                     match block {
@@ -208,13 +218,15 @@ impl Llm for Script {
                     }
                 }
                 let stop = if content.iter().any(|b| matches!(b, Block::ToolCall { .. })) { Stop::ToolUse } else { Stop::End };
-                Reply { message: message(content, stop, None), failure: None }
+                Reply { message: message(content, stop, None), failure: None, compaction }
             }
-            Step::Fail(failure, error) => Reply { message: message(vec![], Stop::Error, Some(error)), failure: Some(failure) },
+            Step::Fail(failure, error) => {
+                Reply { message: message(vec![], Stop::Error, Some(error)), failure: Some(failure), compaction: None }
+            }
             Step::Hang => {
                 on(Chunk::Start);
                 cancel.cancelled().await;
-                Reply { message: message(vec![text("half a")], Stop::Aborted, None), failure: None }
+                Reply { message: message(vec![text("half a")], Stop::Aborted, None), failure: None, compaction: None }
             }
             Step::Panic(said) => panic!("{said}"),
         }

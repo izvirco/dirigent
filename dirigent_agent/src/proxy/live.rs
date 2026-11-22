@@ -27,8 +27,16 @@ fn user(text: &str) -> Message {
 }
 
 async fn ask(proxy: &Proxy, model: &Model, messages: &[Message], tools: &[ToolSpec], effort: Option<&str>) -> (Reply, Vec<Chunk>) {
-    let request =
-        Request { model, system: "You are terse.", messages, tools, effort, max_output: Some(2000), cache_key: "dirigent-live-test" };
+    let request = Request {
+        model,
+        system: "You are terse.",
+        messages,
+        tools,
+        effort,
+        max_output: Some(2000),
+        cache_key: "dirigent-live-test",
+        compact_at: None,
+    };
     let mut chunks = vec![];
     let reply = proxy.stream(&request, &mut |chunk| chunks.push(chunk), &CancellationToken::new()).await;
     assert_eq!(reply.message.error, None, "{:?}", reply.failure);
@@ -118,6 +126,7 @@ async fn reads_its_past_from_the_cache(proxy: &Proxy, model: &Model) {
             effort: Some("low"),
             max_output: Some(300),
             cache_key: &cache_key,
+            compact_at: None,
         };
         let reply = proxy.stream(&request, &mut |_| {}, &CancellationToken::new()).await;
         assert_eq!(reply.message.error, None);
@@ -195,8 +204,16 @@ async fn a_completion_and_an_abort() {
         }
     };
     let messages = [user("Count from 1 to 300, one number per line.")];
-    let request =
-        Request { model: &model, system: "", messages: &messages, tools: &[], effort: Some("low"), max_output: Some(2000), cache_key: "" };
+    let request = Request {
+        model: &model,
+        system: "",
+        messages: &messages,
+        tools: &[],
+        effort: Some("low"),
+        max_output: Some(2000),
+        cache_key: "",
+        compact_at: None,
+    };
     let reply = proxy.stream(&request, &mut on, &stop).await;
     assert_eq!((reply.message.stop, &reply.message.error, reply.failure), (Stop::Aborted, &None, None));
     assert!(!streamed.is_empty() && text_of(&reply.message.content) == streamed && !streamed.contains("300"), "{streamed}");
@@ -210,7 +227,16 @@ async fn failures_are_told_apart() {
     let never = CancellationToken::new();
     let failure = async |proxy: &Proxy, model: &Model, text: &str| {
         let messages = [user(text)];
-        let request = Request { model, system: "", messages: &messages, tools: &[], effort: None, max_output: Some(16), cache_key: "" };
+        let request = Request {
+            model,
+            system: "",
+            messages: &messages,
+            tools: &[],
+            effort: None,
+            max_output: Some(16),
+            cache_key: "",
+            compact_at: None,
+        };
         let reply = proxy.stream(&request, &mut |_| {}, &never).await;
         assert_eq!(reply.message.stop, Stop::Error);
         (reply.failure.unwrap(), reply.message.error.unwrap())

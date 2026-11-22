@@ -22,21 +22,21 @@ pub enum Tab {
     General,
     Proxy,
     Titles,
-    Tools,
+    Agent,
     Mcp,
     Hosts,
     Forge,
 }
 
 impl Tab {
-    const ALL: [Tab; 7] = [Tab::General, Tab::Proxy, Tab::Titles, Tab::Tools, Tab::Mcp, Tab::Hosts, Tab::Forge];
+    const ALL: [Tab; 7] = [Tab::General, Tab::Proxy, Tab::Titles, Tab::Agent, Tab::Mcp, Tab::Hosts, Tab::Forge];
 
     fn label(self) -> &'static str {
         match self {
             Tab::General => "General",
             Tab::Proxy => "Proxy",
             Tab::Titles => "Thread titles",
-            Tab::Tools => "Agent tools",
+            Tab::Agent => "Agent",
             Tab::Mcp => "MCP servers",
             Tab::Hosts => "Hosts",
             Tab::Forge => "Forge providers",
@@ -133,7 +133,7 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
         Tab::General => vec![appearance(this, cx), telemetry(this, cx), performance(this, cx), saved_to(&config::path())],
         Tab::Proxy => crate::proxy::render(this, cx),
         Tab::Titles => vec![titles(this, cx), saved_to(&config::path())],
-        Tab::Tools => vec![tools(this, cx), saved_to(&config::path())],
+        Tab::Agent => vec![tools(this, cx), compaction(this, cx), saved_to(&config::path())],
         Tab::Mcp => crate::mcp::render(this, cx),
         Tab::Hosts => hosts_tab::render(this, cx),
         Tab::Forge => crate::account::render(this, cx),
@@ -176,7 +176,7 @@ pub fn row(label: &'static str, control: impl IntoElement) -> Div {
         .gap_3()
         .min_h(u(28.))
         .py_2()
-        .child(div().w(u(130.)).flex_shrink_0().text_color(rgba(theme::t().fg_1)).child(label))
+        .child(div().min_w(u(130.)).flex_shrink_0().text_color(rgba(theme::t().fg_1)).child(label))
         .child(div().flex_1().min_w_0().flex().flex_row().items_center().justify_end().child(control))
 }
 
@@ -403,7 +403,7 @@ fn tools(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
     let c = &this.config.tools;
     let bash_background = switch("tool-bash-background", c.bash_background, cx, |this, cx| this.toggle_tool("bash_background", cx));
     section(
-        "Agent tools",
+        "Tools",
         theme::stack()
             .child(row("async_bash", switch("tool-async-bash", c.async_bash, cx, |this, cx| this.toggle_tool("async_bash", cx))))
             .when(c.async_bash, |d| d.child(sub_row("Move a bash command still running after 10 s to the background", bash_background)))
@@ -412,6 +412,12 @@ fn tools(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
             .child(row("computer", switch("tool-computer", c.computer, cx, |this, cx| this.toggle_tool("computer", cx))))
             .child(row("codemode", switch("tool-codemode", c.codemode, cx, |this, cx| this.toggle_tool("codemode", cx)))),
     )
+}
+
+fn compaction(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
+    let on = this.config.compaction.server;
+    let switch = switch("server-compaction", on, cx, |this, cx| this.toggle_server_compaction(cx));
+    section("Compaction", row("Anthropic server side compaction", switch))
 }
 
 fn telemetry(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {

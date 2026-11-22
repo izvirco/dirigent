@@ -164,6 +164,11 @@ pub(super) fn classify(status: Option<u16>, text: &str) -> Failure {
     if status == Some(413) || (!rate_limited && says(OVERFLOW)) {
         return Failure::Overflow;
     }
+    // Anthropic: "'claude-opus-4-5-20251101' does not support the 'compact_20260112' context management strategy."
+    // An upstream of another make may turn down the beta or the field instead.
+    if says(&[super::anthropic::COMPACT, super::anthropic::COMPACT_BETA, "context_management"]) {
+        return Failure::NoServerCompaction;
+    }
     if matches!(status, Some(401 | 403)) {
         return Failure::Unauthorized;
     }
@@ -213,6 +218,14 @@ mod tests {
             (unknown.failure, unknown.message.as_str()),
             (Failure::Other, "unknown provider for model x (model_not_found) (HTTP 400)")
         );
+        let old = r#"{"type":"error","error":{"type":"invalid_request_error","message":"'claude-opus-4-5-20251101' does not support the 'compact_20260112' context management strategy."}}"#;
+        assert_eq!(Error::http(400, None, old).failure, Failure::NoServerCompaction);
+        for refusal in [
+            r#"{"error":{"message":"Unexpected value(s) `compact-2026-01-12` for the `anthropic-beta` header."}}"#,
+            r#"{"error":{"message":"context_management: Extra inputs are not permitted"}}"#,
+        ] {
+            assert_eq!(Error::http(400, None, refusal).failure, Failure::NoServerCompaction, "{refusal}");
+        }
 
         let wait = Some(Duration::from_secs(7));
         for status in [408, 429, 500, 502, 503, 504, 529] {

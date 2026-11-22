@@ -291,6 +291,7 @@ mod tests {
             effort: Some("high"),
             max_output: None,
             cache_key: "thread-1",
+            compact_at: None,
         };
         assert_eq!(
             body(&request),
@@ -342,6 +343,7 @@ mod tests {
             effort: Some("high"),
             max_output: Some(100),
             cache_key: "",
+            compact_at: None,
         };
         assert_eq!(
             body(&request),
@@ -399,7 +401,16 @@ mod tests {
         );
         let model = gpt();
         let messages = [Message::Assistant { content: partial.content, api: Api::Codex }];
-        let request = Request { model: &model, system: "", messages: &messages, tools: &[], effort: None, max_output: None, cache_key: "" };
+        let request = Request {
+            model: &model,
+            system: "",
+            messages: &messages,
+            tools: &[],
+            effort: None,
+            max_output: None,
+            cache_key: "",
+            compact_at: None,
+        };
         assert_eq!(body(&request)["input"][0], item);
     }
 

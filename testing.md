@@ -96,7 +96,8 @@ scripts/ui.sh log 400 | grep 'bench scroll'
   `UPDATE threads SET model = 'nope'` in `service.db` with the app stopped. A host without a proxy: Settings › Proxy ›
   Remove (the setup's proxy step and the model picker's `Set up the proxy` show then).
 - **Compaction** every turn: in `<session>/config/agent.toml`, `[compaction]` with `reserve = 5000000` and
-  `keep_recent = 1` (the file is read for every turn, no restart).
+  `keep_recent = 1` (the file is read for every turn, no restart), and Settings › Agent › Anthropic server side
+  compaction off: Claude compacts on its side only past 50k tokens of context.
 - **A failed compaction's line, a locked thread**: in `service.db`, with the app stopped:
 
   ```sql
