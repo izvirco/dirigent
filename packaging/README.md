@@ -257,7 +257,7 @@ the management key not.
 ## Remote hosts
 
 A remote host runs `dirigent_service` (`install.sh --headless` or the Windows installer's task, above; the nix
-package below; a desktop's embedded service works the same) and a
+package or the NixOS module below; a desktop's embedded service works the same) and a
 desktop lists it in its `hosts.toml` (Settings › Hosts, or `<config dir>/hosts.toml` by hand; the file's header
 has the forms). The service's agents reach the hosts in its own `hosts.toml` (the `dirigent` tool). The ways to
 reach one:
@@ -474,7 +474,7 @@ Bucket layout: `releases/<channel>/<version>/<file>` (+ `.minisig`), never overw
 for trying things out without touching real releases (`cargo run -p dirigent_api -- publish …` with the bucket keys
 and a signing key).
 
-On NixOS: import the flake's `nixosModules.dirigent_api` and set `services.dirigent-api` (`enable`, `s3.endpoint`,
+On NixOS: import the flake's `nixosModules.dirigent_api` (`nix/modules/nixos/dirigent_api.nix`) and set `services.dirigent-api` (`enable`, `s3.endpoint`,
 `s3.region`, `s3.bucket`; `bind` defaults to `127.0.0.1:7790`).
 
 **The leaderboard** (the desktop's Usage modal, `dirigent_api/src/leaderboard.rs`) runs in the same api when it
@@ -517,6 +517,48 @@ NixOS `hardware.graphics.enable`; elsewhere nix's vulkan-loader may not find the
 
 One hash follows the lockfile: `cargoDeps` in `nix/dirigent.nix` (Cargo.lock). After changing it, set the hash
 to `lib.fakeHash` and run `nix build .#dirigent_service`, which doesn't build gpui; it prints the right hash.
+
+### A remote host on NixOS (`nixosModules.dirigent_service`)
+
+`nix/modules/nixos/dirigent_service.nix` makes a NixOS machine a remote host as `install.sh --headless` does
+(above): the service of one user, in their systemd user manager (`systemctl --user status dirigent`), which
+lingers so that it starts with the machine. Not a system user of its own: its agents work in that user's projects,
+with their files, keys and tools, and find those on the PATH of the user's login shell, which starts it as the
+install's unit does. The package goes on PATH, for the user's `dirigent_service key …` and `dirigent_service login`.
+
+```nix
+imports = [ inputs.dirigent.nixosModules.dirigent_service ];
+services.dirigent = {
+  enable = true;
+  user = "alice";
+  settings.mcp.github = {
+    url = "https://api.githubcopilot.com/mcp/";
+    headers.Authorization = ''!echo "Bearer $(cat /run/agenix/github-token)"''; # a command's output
+  };
+  proxyFile = config.age.secrets.dirigent-proxy.path; # owned by alice
+};
+```
+
+What an option declares is linked into the user's dirs (`~/.config/dirigent`, `~/.local/share/dirigent`: an
+`XDG_CONFIG_HOME` or `XDG_DATA_HOME` of the user's own is not followed), by user tmpfiles at boot and at each
+switch, and read anew by the running service as it needs it. The link deletes what was there: move a file's
+contents into its option first. An option left unset leaves its file to the app:
+
+| file                                 | option          | linked to                                                             |
+| ------------------------------------ | --------------- | --------------------------------------------------------------------- |
+| `agent.toml`                         | `settings`      | the store: no keys (a command, `!cat …`, or a `${VAR}` instead)       |
+| `AGENTS.md`                          | `instructions`  | the store                                                             |
+| `skills/<name>`                      | `skills.<name>` | a directory, in the store; the user's own skills stay beside it       |
+| `proxy.json` (data dir)              | `proxyFile`     | a secret's file (sops-nix, agenix) the user can read, never the store |
+| `mcp-auth.json`, `forge.json` (data) | none            | sign-ins the service writes: Settings › MCP servers, `login`          |
+
+A declared file can't be changed from Settings: a save or a removal fails, naming the link
+(`write …/agent.toml (a link to /nix/store/…-agent.toml): …`). A link stays when its option goes: delete it.
+`service.toml` and `hosts.toml` stay the user's to edit.
+
+A switch leaves a running service as it is (`restartIfChanged = false`), as a restart would cut off the agents at
+work: `systemctl --user restart dirigent` takes a new package. It never updates itself (above). `nix flake check`
+runs it in a VM (`nix/tests/dirigent_service.nix`): try it there, not on a machine of ours, as with `install.sh`.
 
 Not built yet: an AUR package could repackage the Linux tarball (pacman would then update it, so its installs
 shouldn't self-update).

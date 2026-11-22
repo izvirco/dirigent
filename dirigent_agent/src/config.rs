@@ -113,7 +113,7 @@ impl Proxy {
                 serde_json::from_str(&text).map_err(|e| anyhow!("{}: not read (line {}, column {})", path.display(), e.line(), e.column()))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+            Err(e) => Err(e).with_context(|| format!("read {}", named(&path, &follow_symlinks(&path)))),
         }
     }
 
@@ -133,8 +133,9 @@ impl Proxy {
         if *self != Self::default() {
             return write_whole(&path, &serde_json::to_string_pretty(self)?);
         }
-        match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("remove {}", path.display())),
+        let file = follow_symlinks(&path);
+        match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("remove {}", named(&path, &file))),
             _ => Ok(()),
         }
     }
@@ -191,7 +192,11 @@ fn write_whole(path: &Path, text: &str) -> Result<()> {
         write_private(Path::new(&partial), text)?;
         std::fs::rename(&partial, &file)
     })();
-    written.with_context(|| format!("write {}", path.display()))
+    written.with_context(|| format!("write {}", named(path, &file)))
+}
+
+fn named(path: &Path, file: &Path) -> String {
+    if file == path { path.display().to_string() } else { format!("{} (a link to {})", path.display(), file.display()) }
 }
 
 fn describe_without_quoting(error: &toml::de::Error, text: &str) -> String {
@@ -333,6 +338,41 @@ mod tests {
             assert!(std::fs::read_to_string(tmp.path().join("dotfiles/agent.toml")).unwrap().contains(&reserve.to_string()));
             assert_eq!(Config::load(&dirs).unwrap().compaction.reserve, reserve);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_file_that_cant_change_stays_and_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = Dirs { config: tmp.path().join("config"), data: tmp.path().join("data") };
+        let store = tmp.path().join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("agent.toml"), "").unwrap();
+        std::fs::write(store.join("proxy.json"), r#"{"url": "http://p:1", "api_key": "k"}"#).unwrap();
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o555)).unwrap();
+        for (file, link) in [("agent.toml", dirs.config_file()), ("proxy.json", dirs.proxy_file())] {
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(store.join(file), link).unwrap();
+        }
+        let named = |link: PathBuf, file: &str| format!("{} (a link to {}): ", link.display(), store.join(file).display());
+        let saved = format!("{:#}", Config::update(&dirs, |_| Ok(())).unwrap_err());
+        let set = |to: Proxy| {
+            format!(
+                "{:#}",
+                Proxy::update(&dirs, |proxy| {
+                    *proxy = to;
+                    Ok(())
+                })
+                .unwrap_err()
+            )
+        };
+        let (set, removed) = (set(proxy("http://p:2", "k", "")), set(Proxy::default()));
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(saved.starts_with(&format!("write {}", named(dirs.config_file(), "agent.toml"))), "{saved}");
+        assert!(set.starts_with(&format!("write {}", named(dirs.proxy_file(), "proxy.json"))), "{set}");
+        assert!(removed.starts_with(&format!("remove {}", named(dirs.proxy_file(), "proxy.json"))), "{removed}");
+        assert_eq!(Proxy::load(&dirs).unwrap(), proxy("http://p:1", "k", ""));
     }
 
     fn proxy(url: &str, api_key: &str, management_key: &str) -> Proxy {
