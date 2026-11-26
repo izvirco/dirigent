@@ -1,3 +1,5 @@
+## 0.0.13 (draft)
+
 ## 0.0.12
 
 Faster with many agents at work, compaction on Anthropic's side, and queued messages you can edit.
