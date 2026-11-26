@@ -763,6 +763,14 @@ fn model_chips(this: &Dirigent, below: bool, cx: &mut Context<Dirigent>) -> (Sta
 }
 
 fn send_button(id: &'static str, ready: bool, cx: &mut Context<Dirigent>) -> Stateful<Div> {
+    arrow_button(id, ready).on_click(cx.listener(|this, _, window, cx| {
+        this.composer.update(cx, |_, cx| cx.emit(crate::input::Submitted::CtrlEnter));
+        window.focus(&this.composer.focus_handle(cx), cx);
+    }))
+}
+
+fn arrow_button(id: &'static str, ready: bool) -> Stateful<Div> {
+    let t = theme::t();
     div()
         .id(id)
         .size(u(28.))
@@ -771,13 +779,31 @@ fn send_button(id: &'static str, ready: bool, cx: &mut Context<Dirigent>) -> Sta
         .justify_center()
         .rounded_full()
         .cursor_pointer()
-        .bg(rgba(if ready { theme::t().accent } else { theme::t().hover }))
-        .hover(|d| d.bg(rgba(if ready { theme::t().accent_active } else { theme::t().line })))
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.composer.update(cx, |_, cx| cx.emit(crate::input::Submitted::CtrlEnter));
-            window.focus(&this.composer.focus_handle(cx), cx);
-        }))
-        .child(icon("arrow-up", if ready { 0x9fb6e8ff } else { theme::t().fg_2 }))
+        .bg(rgba(if ready { t.accent } else { t.hover }))
+        .hover(|d| d.bg(rgba(if ready { t.accent_active } else { t.line })))
+        .child(icon("arrow-up", if ready { t.fg } else { t.fg_2 }))
+}
+
+fn stop_button(cx: &mut Context<Dirigent>) -> Stateful<Div> {
+    let t = theme::t();
+    div()
+        .id("stop")
+        .group("stop")
+        .size(u(28.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .cursor_pointer()
+        .hover(|d| d.bg(rgba(t.danger)))
+        .active(|d| d.bg(rgba(t.danger_active)))
+        .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+        .child(icon("square", t.fg_1).size(u(11.)).group_hover("stop", |s| s.text_color(rgba(t.danger_ink))))
+}
+
+fn send_as(this: &mut Dirigent, how: crate::input::Submitted, cx: &mut Context<Dirigent>) {
+    this.composer.update(cx, |_, cx| cx.emit(how));
+    this.focus_composer(cx);
 }
 
 fn offline_note(this: &Dirigent) -> Option<Div> {
@@ -832,21 +858,21 @@ fn composer(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Div
     });
 
     let blocked = this.open().is_some_and(|t| this.not_ready(&t.host, &t.id).is_some()) || this.composer_offline();
-    let action = if running && !blocked {
-        div()
-            .id("stop")
-            .size(u(28.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .cursor_pointer()
-            .bg(rgba(theme::t().danger))
-            .hover(|d| d.bg(rgba(theme::t().danger_active)))
-            .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-            .child(icon("square", theme::t().danger_ink).size(u(11.)))
+    let ready = has_text && this.model.is_some() && !no_target && !blocked;
+    let stoppable = running && !blocked;
+    let send_menu = (this.menu == Some(Menu::Send)).then(|| {
+        use crate::input::{MOD, Submitted};
+        let steer = menu::item("send/steer", "Steer", format!("{MOD} enter"), true, |this, cx| send_as(this, Submitted::CtrlEnter, cx), cx);
+        let queue = menu::item("send/queue", "Queue", "shift enter", false, |this, cx| send_as(this, Submitted::ShiftEnter, cx), cx);
+        menu::popup(Side::AboveRight, vec![steer, queue], cx)
+    });
+    let send = if stoppable && ready {
+        arrow_button("send", true).on_click(cx.listener(|this, _, _, cx| {
+            this.toggle_menu(Menu::Send, cx);
+            this.focus_composer(cx);
+        }))
     } else {
-        send_button("send", has_text && this.model.is_some() && !no_target && !blocked, cx)
+        send_button("send", ready, cx)
     };
 
     div()
@@ -905,7 +931,8 @@ fn composer(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Div
                         .children(usage),
                 )
                 .children(offline_note(this))
-                .child(action.flex_shrink_0()),
+                .children(stoppable.then(|| stop_button(cx).flex_shrink_0()))
+                .child(send.relative().children(send_menu).flex_shrink_0()),
         )
 }
 

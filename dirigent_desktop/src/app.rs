@@ -372,6 +372,7 @@ pub enum Menu {
     Model,
     AllModels,
     Effort,
+    Send,
     Target,
     TargetHost,
     Project { group_key: String },
@@ -1081,6 +1082,9 @@ impl Dirigent {
                 cx.notify();
             }
             Incoming::Message { host, msg } => self.on_server_message(host, *msg, cx),
+        }
+        if self.menu == Some(Menu::Send) && !self.is_running() {
+            self.close_menu(cx);
         }
         self.resume_open_folder(cx);
     }
@@ -3404,6 +3408,9 @@ impl Dirigent {
     }
 
     fn send(&mut self, queued: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu == Some(Menu::Send) {
+            self.close_menu(cx);
+        }
         let text = self.composer.read(cx).text().trim().to_owned();
         if self.fitting > 0 {
             self.toast("Still shrinking the pasted image", cx);

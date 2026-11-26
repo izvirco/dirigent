@@ -13,6 +13,8 @@
 - Settings › Agent tools is now Settings › Agent, with Tools and Compaction sections ([#245])
 - Right click a link to copy it: a URL, a thread's link or ID, a file's absolute path. A thread's card in the sidebar copies its link or ID too ([#249])
 - A queued message can be edited, sent now as a steer, or removed while it waits; edit takes it out of the queue into the composer ([#252])
+- While a thread runs, the send arrow stays where it is and offers Steer or Queue; the stop button sits beside it and turns red under the pointer ([#248])
+- The send arrow shows clearly in the light themes ([#248])
 - Fixed: threads in a project whose `flake.nix` has no dev shell warned "nix develop failed" ([#240])
 
 [#238]: https://forge.sebba.dev/izvir/dirigent/changes/238
@@ -21,6 +23,7 @@
 [#241]: https://forge.sebba.dev/izvir/dirigent/changes/241
 [#243]: https://forge.sebba.dev/izvir/dirigent/changes/243
 [#245]: https://forge.sebba.dev/izvir/dirigent/changes/245
+[#248]: https://forge.sebba.dev/izvir/dirigent/changes/248
 [#249]: https://forge.sebba.dev/izvir/dirigent/changes/249
 [#252]: https://forge.sebba.dev/izvir/dirigent/changes/252
 
