@@ -107,7 +107,7 @@ fn authorize(
 }
 
 fn hash(key: &str) -> String {
-    format!("{:x}", Sha256::digest(key.as_bytes()))
+    Sha256::digest(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn now() -> i64 {
@@ -182,6 +182,8 @@ mod tests {
         let key = new_key().unwrap();
         assert!(key.starts_with("dk_") && key.len() >= 3 + 43, "{key}");
         assert_ne!(key, new_key().unwrap());
+        // What the keys stored before read as.
+        assert_eq!(hash("dk_test"), "c7227eeed0fef371f9acff96fbd4943211a10a4f41642d172f133acc9963c96b");
         s.add_key("laptop", &hash(&key), 1).unwrap();
         assert!(s.add_key("laptop", &hash("dk_other"), 2).is_err());
         assert!(s.add_key(" ", &hash("dk_blank"), 2).is_err());

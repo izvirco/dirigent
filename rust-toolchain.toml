@@ -1,7 +1,7 @@
 [toolchain]
-# No nightly-2026-11-13 or later: there rustc ICEs on pathfinder_simd 0.5.6 (gpui's
-# fonts), which on a nightly aarch64 compiler declares `llvm.*` intrinsics as `extern "C"`.
-# Only the macOS release job shows it. Going past needs a fixed pathfinder_simd or stable.
+# From nightly-2026-11-13 on, rustc ICEs on pathfinder_simd 0.5.6 (gpui's fonts), which on
+# aarch64 declares `llvm.*` intrinsics as `extern "C"`. Only the macOS release job shows it.
+# Cargo.lock has 0.5.7 now, which declares none: a later nightly needs that job to pass first.
 channel = "nightly-2026-10-28"
 profile = "minimal"
 components = ["clippy", "rust-analyzer", "rust-src", "rustfmt"]

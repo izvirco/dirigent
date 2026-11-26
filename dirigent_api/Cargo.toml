@@ -16,7 +16,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq.workspace = true
 semver.workspace = true
 rusqlite.workspace = true
-rusty-s3 = { version = "0.11", default-features = false, features = ["rustcrypto"] }
+rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto"] }
 minisign = "0.10"
 
 [dev-dependencies]
