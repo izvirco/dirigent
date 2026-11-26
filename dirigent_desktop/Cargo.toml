@@ -12,11 +12,11 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 rusqlite.workspace = true
-gpui = { git = "https://github.com/longbridge/gpui-fast", rev = "4a8631a2668721bae4fe9e04851715ce2bb6867d", features = [
+gpui = { git = "https://github.com/longbridge/gpui-fast", rev = "1100a214532bdeac0282acd1c5c6d2062d8ab1a7", features = [
   "profiler",
 ] }
 # font-kit: macOS's text system (without it gpui_macos draws no text); the others, Linux's.
-gpui_platform = { git = "https://github.com/longbridge/gpui-fast", rev = "4a8631a2668721bae4fe9e04851715ce2bb6867d", features = [
+gpui_platform = { git = "https://github.com/longbridge/gpui-fast", rev = "1100a214532bdeac0282acd1c5c6d2062d8ab1a7", features = [
   "font-kit",
   "wayland",
   "x11",
