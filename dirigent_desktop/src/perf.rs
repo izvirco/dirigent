@@ -400,7 +400,7 @@ fn graph_top(worst: Duration) -> Duration {
 
 pub fn overlay(this: &Dirigent) -> AnyElement {
     let perf = this.perf.0.borrow();
-    let Some(r) = perf.recording.as_ref().filter(|_| this.config.performance_overlay) else { return Empty.into_any_element() };
+    let Some(r) = perf.recording.as_ref().filter(|_| this.performance_overlay) else { return Empty.into_any_element() };
     let t = theme::t();
     let mut colors = usage::palette();
     colors[PRESENT] = t.fg_2;

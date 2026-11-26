@@ -483,6 +483,7 @@ pub struct Dirigent {
     pub field: ambient::Field,
     last_input: Rc<Cell<Instant>>,
     pub perf: perf::State,
+    pub performance_overlay: bool,
     islands: Islands,
     watch: config::Watch,
     config_edit: u64,
@@ -665,6 +666,7 @@ impl Dirigent {
             field: ambient::Field::default(),
             last_input: Rc::new(Cell::new(Instant::now())),
             perf: perf::State::default(),
+            performance_overlay: false,
             islands: Islands::new(cx),
             watch: config::Watch::new(),
             config_edit: 0,
@@ -2291,12 +2293,9 @@ impl Dirigent {
         self.edit_config(|c| c.compaction.server = !c.compaction.server, cx);
     }
 
-    pub fn toggle_performance_overlay(&mut self, cx: &mut Context<Self>) {
-        self.edit_config(|c| c.performance_overlay = !c.performance_overlay, cx);
-    }
-
     fn toggle_performance(&mut self, _: &TogglePerformance, _: &mut Window, cx: &mut Context<Self>) {
-        self.toggle_performance_overlay(cx);
+        self.performance_overlay = !self.performance_overlay;
+        cx.notify();
     }
 
     pub fn set_background(&mut self, pattern: Pattern, cx: &mut Context<Self>) {
@@ -2344,7 +2343,7 @@ impl Dirigent {
     }
 
     fn take_drawn_frames(&self, cx: &mut Context<Self>) {
-        if self.perf.take_drawn_frames(self.config.performance_overlay, cx) == perf::Overlay::Stale {
+        if self.perf.take_drawn_frames(self.performance_overlay, cx) == perf::Overlay::Stale {
             // After this frame: it is being drawn, and takes no notification.
             let perf = self.islands.id(Part::Perf);
             cx.defer(move |cx| cx.notify(perf));
@@ -4369,7 +4368,7 @@ fn drive_bench(app: gpui::WeakEntity<Dirigent>, window: &mut Window) {
                 Pane::Thread(t) if !t.timeline.items.is_empty() => Some(t.list.viewport_bounds()),
                 _ => None,
             };
-            (this.perf.clone(), this.config.performance_overlay, this.islands.id(Part::Perf), viewport)
+            (this.perf.clone(), this.performance_overlay, this.islands.id(Part::Perf), viewport)
         };
         if perf.take_drawn_frames(overlay, cx) == perf::Overlay::Stale {
             cx.notify(perf_part);
@@ -4572,7 +4571,7 @@ impl Render for Dirigent {
             .children(crate::screen::preview(self, window.viewport_size(), cx))
             .children(link_menu::render(self, cx))
             .children(toasts::corner(self, cx))
-            .children(self.config.performance_overlay.then(|| div().absolute().inset_0().child(self.island(Part::Perf))))
+            .children(self.performance_overlay.then(|| div().absolute().inset_0().child(self.island(Part::Perf))))
             .when(titlebar::CUSTOM, |d| d.child(titlebar::controls(window)))
     }
 }

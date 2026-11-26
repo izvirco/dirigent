@@ -30,7 +30,6 @@ const OLD_DEFAULT_TITLE_PROMPTS: &[&str] = &[
 #[serde(default)]
 pub struct Config {
     pub theme: String,
-    pub performance_overlay: bool,
     pub fonts: FontConfig,
     pub background: BackgroundConfig,
     pub title: TitleGen,
@@ -112,7 +111,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             theme: crate::theme::DEFAULT.to_owned(),
-            performance_overlay: false,
             fonts: FontConfig::default(),
             background: BackgroundConfig::default(),
             title: TitleGen { model: "claude-haiku-5-5".into(), reasoning: "low".into(), prompt: DEFAULT_TITLE_PROMPT.into() },
