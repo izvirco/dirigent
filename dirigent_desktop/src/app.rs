@@ -568,7 +568,7 @@ impl Dirigent {
         // every context; the root takes the focus back.
         cx.on_focus_lost(window, |this, _, cx| this.focus_root(cx)).detach();
 
-        let composer = cx.new(|cx| TextInput::new(cx, "Makoto - Golden Girl feat. MC Conrad (Lenzman VIP)", false));
+        let composer = cx.new(|cx| TextInput::new(cx, "Break - Another Life", false));
         let path_input = cx.new(|cx| TextInput::new(cx, "~/path/to/project", true));
         cx.subscribe_in(&composer, window, |this, _, s: &Submitted, window, cx| this.send(*s == Submitted::ShiftEnter, window, cx))
             .detach();
