@@ -30,8 +30,6 @@ const OLD_DEFAULT_TITLE_PROMPTS: &[&str] = &[
 #[serde(default)]
 pub struct Config {
     pub theme: String,
-    // MUST KILL: rearchitect: telemetry drives nothing; wire it or drop the field
-    pub telemetry: bool,
     pub performance_overlay: bool,
     pub fonts: FontConfig,
     pub background: BackgroundConfig,
@@ -114,7 +112,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             theme: crate::theme::DEFAULT.to_owned(),
-            telemetry: false,
             performance_overlay: false,
             fonts: FontConfig::default(),
             background: BackgroundConfig::default(),

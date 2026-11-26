@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use dirigent_protocol::release::{self, Release};
+use dirigent_protocol::release::{self, Count, Install, Release};
 use semver::Version;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 pub(crate) const REPLY_FLUSH_GRACE_BEFORE_RESTART: Duration = Duration::from_millis(500);
 
@@ -20,6 +20,7 @@ pub struct Transfer {
 pub struct Updater {
     endpoint: String,
     dir: PathBuf,
+    counted_day_file: PathBuf,
     agent: ureq::Agent,
 }
 
@@ -27,24 +28,25 @@ impl Updater {
     /// The desktop's. `None` in a build that never updates itself: the release workflow
     /// baked no channel in (a dev or nix build) and `DIRIGENT_UPDATE_URL` names none (tests).
     pub fn desktop() -> Option<Self> {
-        Self::new("updates", "")
+        Self::new("updates", Install::Desktop)
     }
 
     fn service() -> Option<Self> {
-        Self::new("updates-service", "; service")
+        Self::new("updates-service", Install::Service)
     }
 
-    fn new(dir: &str, who: &str) -> Option<Self> {
+    fn new(dir: &str, install: Install) -> Option<Self> {
         let url = std::env::var("DIRIGENT_UPDATE_URL").ok().or_else(|| option_env!("DIRIGENT_BUILD_UPDATE_URL").map(str::to_owned));
         let endpoint = url.filter(|u| !u.is_empty())?.trim_end_matches('/').to_owned();
         let agent = ureq::Agent::new_with_config(
             ureq::Agent::config_builder()
-                .user_agent(format!("Dirigent/{} ({}{who})", release::VERSION, release::platform()))
+                .user_agent(install.user_agent())
                 .timeout_connect(Some(Duration::from_secs(20)))
                 .timeout_per_read(Some(Duration::from_secs(30)))
                 .build(),
         );
-        Some(Self { endpoint, dir: crate::data_dir().join(dir), agent })
+        let data = crate::data_dir();
+        Some(Self { endpoint, dir: data.join(dir), counted_day_file: data.join(format!("{dir}.counted")), agent })
     }
 
     pub fn endpoint(&self) -> &str {
@@ -52,19 +54,41 @@ impl Updater {
     }
 
     /// The channel's release, if it is newer than this build. When it isn't, nothing
-    /// downloaded before is kept.
+    /// downloaded before is kept. The day's first check asks the api to count this install.
     pub fn newer(&self) -> Result<Option<Release>> {
-        let url = format!("{}/{}", self.endpoint, release::platform());
+        let today = release::today();
+        let last = std::fs::read_to_string(&self.counted_day_file).ok().and_then(|day| day.trim().parse().ok());
+        // Saved before asking: an install that can't save the day would ask on every check.
+        let count = Count::since(last, today).filter(|_| self.save_counted_day(Some(today)));
+        let mut url = format!("{}/{}", self.endpoint, release::platform());
+        if let Some(count) = count {
+            url = format!("{url}?count={}", count.as_str());
+        }
         let release: Release = match self.agent.get(&url).call() {
             Ok(mut res) => serde_json::from_str(&res.body_mut().read_to_string()?).with_context(|| format!("{url}: not a release"))?,
             Err(ureq::Error::StatusCode(404)) => return Ok(None),
-            Err(e) => return Err(e).with_context(|| format!("GET {url}")),
+            Err(e) => {
+                if count.is_some() {
+                    self.save_counted_day(last);
+                }
+                return Err(e).with_context(|| format!("GET {url}"));
+            }
         };
         if Version::parse(&release.version)? <= Version::parse(release::VERSION)? {
             remove_all_but(&self.dir, None);
             return Ok(None);
         }
         Ok(Some(release))
+    }
+
+    /// Whether it could. `None` forgets the day.
+    fn save_counted_day(&self, day: Option<i64>) -> bool {
+        let file = &self.counted_day_file;
+        let saved = match day {
+            Some(day) => std::fs::write(file, day.to_string()),
+            None => std::fs::remove_file(file),
+        };
+        saved.inspect_err(|e| warn!("save {}: {e}", file.display())).is_ok()
     }
 
     /// Where `download` puts the release's installer.
@@ -280,6 +304,70 @@ trusted comment: dirigent 1.2.3 test-platform
         assert!(check(&bad, "1.2.3", "test-platform", &keys).is_err());
         let release_keys: Vec<String> = release::KEYS.iter().map(|k| k.to_string()).collect();
         assert!(check(&good, "1.2.3", "test-platform", &release_keys).is_err());
+    }
+
+    /// An update api that gives `answers` (a status, a body) in turn, and sends on the request
+    /// line of each check.
+    fn api(answers: &[(&'static str, &'static str)]) -> (String, std::sync::mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let answers = answers.to_vec();
+        std::thread::spawn(move || {
+            for ((status, body), stream) in answers.into_iter().zip(listener.incoming()) {
+                let stream = stream.unwrap();
+                let mut lines = std::io::BufRead::lines(std::io::BufReader::new(&stream));
+                let request = lines.next().unwrap().unwrap();
+                for line in lines.by_ref() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                let response = format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                (&stream).write_all(response.as_bytes()).unwrap();
+                tx.send(request).unwrap();
+            }
+        });
+        (url, rx)
+    }
+
+    const NO_RELEASE: (&str, &str) = ("404 Not Found", "");
+
+    fn updater(endpoint: String, counted_day_file: PathBuf) -> Updater {
+        let dir = counted_day_file.with_file_name("updates");
+        Updater { endpoint, dir, counted_day_file, agent: ureq::Agent::new_with_defaults() }
+    }
+
+    #[test]
+    fn asks_to_be_counted_once_a_day() {
+        let old = ("200 OK", r#"{"version": "0.0.0", "url": "https://example.invalid/dirigent.tar.gz"}"#);
+        let (endpoint, request_lines) = api(&[("502 Bad Gateway", ""), old, NO_RELEASE, NO_RELEASE, NO_RELEASE]);
+        let data = tempfile::tempdir().unwrap();
+        let counted = data.path().join("updates.counted");
+        let updater = updater(endpoint, counted.clone());
+        let check = || {
+            let answered = updater.newer().is_ok_and(|newer| newer.is_none());
+            (answered, request_lines.recv().unwrap())
+        };
+        let platform = release::platform();
+        let line = |query: &str| format!("GET /{platform}{query} HTTP/1.1");
+        assert_eq!(check(), (false, line("?count=week")));
+        assert_eq!(check(), (true, line("?count=week")));
+        assert_eq!(check(), (true, line("")));
+        std::fs::write(&counted, (release::today() - 30).to_string()).unwrap();
+        assert_eq!(check(), (true, line("?count=week")));
+        assert_eq!(check(), (true, line("")));
+    }
+
+    #[test]
+    fn asks_for_no_count_when_it_cant_save_the_day() {
+        let (endpoint, request_lines) = api(&[NO_RELEASE, NO_RELEASE]);
+        let data = tempfile::tempdir().unwrap();
+        let updater = updater(endpoint, data.path().join("gone").join("updates.counted"));
+        for _ in 0..2 {
+            assert!(updater.newer().unwrap().is_none());
+            assert_eq!(request_lines.recv().unwrap(), format!("GET /{} HTTP/1.1", release::platform()));
+        }
     }
 
     #[test]
