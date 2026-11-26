@@ -135,14 +135,20 @@ fn timeline_of(entries: &[Entry]) -> Timeline {
 struct LogMemory {
     tops: HashMap<usize, ListOffset>,
     expanded: HashSet<(usize, usize)>,
+    new_output: bool,
+}
+
+fn transcript_list() -> ListState {
+    let list = ListState::new(0, ListAlignment::Top, px(300.));
+    list.set_follow_mode(FollowMode::Tail);
+    list
 }
 
 impl OpenThread {
-    fn new(host: &str, id: &str, entries: Vec<Entry>) -> Self {
+    fn new(host: &str, id: &str, entries: Vec<Entry>, list: ListState) -> Self {
         let timeline = timeline_of(&entries);
-        let list = ListState::new(timeline.items.len() + 1, ListAlignment::Top, px(300.));
-        list.set_follow_mode(FollowMode::Tail);
-        Self {
+        let grew_while_scrolled_up = !list.is_following_tail() && list.item_count() < timeline.items.len() + 1;
+        let mut t = Self {
             host: host.to_owned(),
             id: id.to_owned(),
             entries,
@@ -157,7 +163,7 @@ impl OpenThread {
             ruler: Default::default(),
             stats_hover: false,
             center_on: None,
-            new_output: false,
+            new_output: grew_while_scrolled_up,
             asks: vec![],
             ask_h: px(0.),
             panel: Panel::Auto,
@@ -167,7 +173,9 @@ impl OpenThread {
             jump_entry: None,
             screen: None,
             visuals: Default::default(),
-        }
+        };
+        t.reset_keeping_scroll();
+        t
     }
 
     fn reset_keeping_scroll(&mut self) {
@@ -440,6 +448,7 @@ pub struct Dirigent {
     pub log_on: bool,
     pub panel_hidden: Option<PanelPart>,
     logs: HashMap<String, LogMemory>,
+    scrolls: HashMap<String, ListState>,
     resizing: Option<Resize>,
     pub composer: Entity<TextInput>,
     pub path_input: Entity<TextInput>,
@@ -621,6 +630,7 @@ impl Dirigent {
             log_on: false,
             panel_hidden,
             logs: HashMap::new(),
+            scrolls: HashMap::new(),
             resizing: None,
             composer,
             path_input,
@@ -1543,8 +1553,12 @@ impl Dirigent {
             self.model = m;
             self.effort = e;
         }
-        let mut thread = OpenThread::new(host, id, entries);
-        thread.expanded = self.logs.get(id).map(|m| m.expanded.clone()).unwrap_or_default();
+        let list = self.scrolls.entry(id.to_owned()).or_insert_with(transcript_list).clone();
+        let mut thread = OpenThread::new(host, id, entries, list);
+        if let Some(m) = self.logs.get(id) {
+            thread.expanded = m.expanded.clone();
+            thread.new_output |= m.new_output;
+        }
         thread.pins = self.summary(host, id).map(|s| s.pinned_entries.iter().cloned().collect()).unwrap_or_default();
         self.set_pane(Pane::Thread(Box::new(thread)), cx);
         if self.log_on {
@@ -4107,6 +4121,7 @@ impl Dirigent {
         let Pane::Thread(t) = &self.pane else { return };
         let m = self.logs.entry(t.id.clone()).or_default();
         m.expanded = t.expanded.iter().filter(|(ix, _)| *ix != thread::TAIL).copied().collect();
+        m.new_output = t.new_output;
         match t.log.filter(|&key| key != thread::TAIL) {
             Some(key) if t.log_list.is_following_tail() => {
                 m.tops.remove(&key);
@@ -4576,7 +4591,7 @@ mod tests {
 
     #[test]
     fn edits_branch_the_timeline() {
-        let mut t = OpenThread::new("h", "t", vec![]);
+        let mut t = OpenThread::new("h", "t", vec![], transcript_list());
         let texts = |t: &OpenThread| {
             t.timeline
                 .items
@@ -4626,7 +4641,7 @@ mod tests {
             user(2, "u2", Some("r1"), "and?"),
             reply(3, "r2", Some("u2"), "that's all"),
         ];
-        let mut t = OpenThread::new("h", "t", entries[..2].to_vec());
+        let mut t = OpenThread::new("h", "t", entries[..2].to_vec(), transcript_list());
         let top = |t: &OpenThread| {
             let top = t.list.logical_scroll_top();
             (top.item_ix, top.offset_in_item)
@@ -4643,5 +4658,32 @@ mod tests {
         t.timeline = timeline_of(&entries[..1]);
         t.reset_keeping_scroll();
         assert_eq!(top(&t), (2, px(0.)));
+    }
+
+    #[test]
+    fn a_thread_opens_again_where_it_was_left() {
+        let entries = vec![
+            user(0, "u1", None, "hi"),
+            reply(1, "r1", Some("u1"), "hello"),
+            user(2, "u2", Some("r1"), "and?"),
+            reply(3, "r2", Some("u2"), "that's all"),
+        ];
+        let top = |t: &OpenThread| {
+            let top = t.list.logical_scroll_top();
+            (top.item_ix, top.offset_in_item)
+        };
+
+        let left = OpenThread::new("h", "t", entries[..2].to_vec(), transcript_list());
+        left.list.scroll_to(ListOffset { item_ix: 1, offset_in_item: px(12.) });
+        let t = OpenThread::new("h", "t", entries.clone(), left.list.clone());
+        assert_eq!(t.list.item_count(), 5);
+        assert!(!t.list.is_following_tail());
+        assert_eq!(top(&t), (1, px(12.)));
+        assert!(t.new_output);
+
+        let left = OpenThread::new("h", "t", entries[..2].to_vec(), transcript_list());
+        let t = OpenThread::new("h", "t", entries, left.list.clone());
+        assert!(t.list.is_following_tail());
+        assert!(!t.new_output);
     }
 }
