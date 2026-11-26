@@ -71,6 +71,16 @@ fn breakpoint(block: &mut Value) {
     block["cache_control"] = json!({"type": "ephemeral"});
 }
 
+/// The dialects the API takes in a tool's `$schema`, over http or https, with a `#` or
+/// without (tried from outside): it turns a request down whole for any other, draft-04's,
+/// a hyper-schema or a server's own.
+const DIALECTS: [&str; 4] = [
+    "json-schema.org/draft-06/schema",
+    "json-schema.org/draft-07/schema",
+    "json-schema.org/draft/2019-09/schema",
+    "json-schema.org/draft/2020-12/schema",
+];
+
 fn tool(spec: &crate::tool::ToolSpec) -> Value {
     // Only these of a schema's top level: the API turns down a request whose tool has
     // `anyOf` and its like there, which MCP servers' tools do have.
@@ -79,10 +89,19 @@ fn tool(spec: &crate::tool::ToolSpec) -> Value {
         "properties": spec.input.get("properties").cloned().unwrap_or_else(|| json!({})),
         "required": spec.input.get("required").cloned().unwrap_or_else(|| json!([])),
     });
-    for definitions in ["$defs", "definitions"] {
-        if let Some(value) = spec.input.get(definitions) {
-            schema[definitions] = value.clone();
+    for key in ["additionalProperties", "$defs", "definitions"] {
+        if let Some(value) = spec.input.get(key) {
+            schema[key] = value.clone();
         }
+    }
+    // The dialect says how to read what is nested: without it the API reads a draft-07
+    // tuple (`items` as a list) as 2020-12, and turns the request down.
+    let dialect = spec.input.get("$schema").and_then(Value::as_str).filter(|url| {
+        let id = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or_default();
+        DIALECTS.contains(&id.trim_end_matches('#'))
+    });
+    if let Some(dialect) = dialect {
+        schema["$schema"] = dialect.into();
     }
     json!({"name": spec.name, "description": spec.description, "input_schema": schema})
 }
@@ -440,6 +459,31 @@ mod tests {
             })
         );
         assert_eq!(headers(&request).len(), 1);
+    }
+
+    #[test]
+    fn a_tool_keeps_the_dialect_the_api_takes_and_what_it_says_of_other_arguments() {
+        let pair = json!({"type": "array", "items": [{"type": "string"}, {"type": "number"}]});
+        let sent = |dialect: &str| {
+            let input = json!({"$schema": dialect, "type": "object", "properties": {"pair": pair}, "additionalProperties": false});
+            tool(&crate::tool::ToolSpec::new("t", "Pairs.", input))["input_schema"].clone()
+        };
+        let draft_07 = "http://json-schema.org/draft-07/schema#";
+        assert_eq!(
+            sent(draft_07),
+            json!({"$schema": draft_07, "type": "object", "properties": {"pair": pair}, "required": [], "additionalProperties": false})
+        );
+        for kept in ["https://json-schema.org/draft-07/schema", "https://json-schema.org/draft/2020-12/schema"] {
+            assert_eq!(sent(kept)["$schema"], kept);
+        }
+        for refused in [
+            "http://json-schema.org/draft-04/schema#",
+            "http://json-schema.org/schema#",
+            "http://json-schema.org/draft-07/hyper-schema#",
+            "https://example.com/json-schema.org/draft-07/schema",
+        ] {
+            assert!(sent(refused).get("$schema").is_none(), "{refused}");
+        }
     }
 
     #[test]

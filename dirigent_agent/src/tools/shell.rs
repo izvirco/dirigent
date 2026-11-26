@@ -47,13 +47,38 @@ fn find_shell() -> Result<Shell> {
         .filter_map(std::env::var_os)
         .map(|dir| PathBuf::from(dir).join("Git").join("bin").join("bash.exe"))
         .find(|p| p.exists());
-    let Some(bash) = installed.or_else(|| on_path("bash.exe")) else {
+    // Before any `bash.exe` on PATH: System32's, the WSL launcher, most often comes first.
+    let bash = installed.or_else(|| on_path("git.exe").and_then(|git| git_bash(&git))).or_else(|| on_path("bash.exe"));
+    let Some(bash) = bash else {
         bail!("No bash shell found. Install Git for Windows (https://git-scm.com/download/win), or add your bash (Cygwin, MSYS2) to PATH.");
     };
     // `System32\bash.exe` is the WSL launcher.
     let wsl =
         bash.parent().and_then(Path::file_name).is_some_and(|d| d.eq_ignore_ascii_case("System32") || d.eq_ignore_ascii_case("Sysnative"));
     Ok(if wsl { Shell { program: bash, args: vec!["-s"], stdin: true } } else { arg(bash) })
+}
+
+/// Git for Windows names its shell in `GIT_SHELL_PATH` from 2.46 on.
+fn git_bash(git: &Path) -> Option<PathBuf> {
+    let mut cmd = std::process::Command::new(git);
+    cmd.args(["var", "GIT_SHELL_PATH"]).stdin(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+    let output = cmd.output().ok().filter(|output| output.status.success())?;
+    let bash = bash_beside(String::from_utf8_lossy(&output.stdout).trim())?;
+    bash.exists().then_some(bash)
+}
+
+/// `<root>\bin\bash.exe` of Git's `<root>\usr\bin\sh.exe`: that launcher sets up the PATH
+/// that has `ls` and its like, which the shell itself goes without.
+fn bash_beside(git_shell: &str) -> Option<PathBuf> {
+    const SHELL: &str = "\\usr\\bin\\sh.exe";
+    let git_shell = git_shell.replace('/', "\\");
+    let root = git_shell.len().checked_sub(SHELL.len()).and_then(|at| {
+        let (root, shell) = (git_shell.get(..at)?, git_shell.get(at..)?);
+        shell.eq_ignore_ascii_case(SHELL).then_some(root)
+    })?;
+    Some(PathBuf::from(format!("{root}\\bin\\bash.exe")))
 }
 
 #[derive(Debug)]
@@ -358,6 +383,18 @@ mod tests {
         assert_eq!(tail(&log), lines[lines.len() - TAIL_LINES..].join("\n"));
         std::fs::write(&log, "x".repeat(3 * TAIL_BYTES as usize) + "y\n").unwrap();
         assert_eq!(tail(&log), format!("…{}y", "x".repeat(TAIL_CHARS - 1)));
+    }
+
+    #[test]
+    fn gits_shell_leads_to_the_bash_beside_it() {
+        let bash = |root: &str| Some(PathBuf::from(format!("{root}\\bin\\bash.exe")));
+        assert_eq!(
+            bash_beside("C:/Users/me/AppData/Local/Programs/Git/usr/bin/sh.exe"),
+            bash("C:\\Users\\me\\AppData\\Local\\Programs\\Git")
+        );
+        assert_eq!(bash_beside("D:\\scoop\\apps\\git\\current\\USR\\BIN\\SH.EXE"), bash("D:\\scoop\\apps\\git\\current"));
+        assert_eq!(bash_beside("C:\\tools\\msys64\\usr\\bin\\bash.exe"), None);
+        assert_eq!(bash_beside("sh.exe"), None);
     }
 
     #[cfg(unix)]

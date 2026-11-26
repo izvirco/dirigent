@@ -304,7 +304,7 @@ impl Client {
         let method = message.get("method").and_then(Value::as_str).map(str::to_owned);
         match (id, method.as_deref()) {
             (Some(id), None) => {
-                let Some(pending) = id.as_u64().and_then(|id| self.pending.lock().unwrap().remove(&id)) else { return };
+                let Some(pending) = request_id(&id).and_then(|id| self.pending.lock().unwrap().remove(&id)) else { return };
                 let answer = match message.get("error") {
                     Some(error) => {
                         let text = error.get("message").and_then(Value::as_str).unwrap_or("The server reported an error");
@@ -325,7 +325,7 @@ impl Client {
             }
             (None, Some("notifications/tools/list_changed")) => (self.on_tools_changed)(),
             (None, Some("notifications/progress")) => {
-                let token = message.pointer("/params/progressToken").and_then(Value::as_u64);
+                let token = message.pointer("/params/progressToken").and_then(request_id);
                 if let Some(pending) = token.and_then(|id| self.pending.lock().unwrap().get(&id).map(|p| p.progress.clone())) {
                     pending.notify_one();
                 }
@@ -345,6 +345,12 @@ impl Client {
         self.mark_closed();
         self.transport.close().await;
     }
+}
+
+/// The id of a request of ours as a message about it has it: ours are numbers, which some
+/// servers give back as strings ("1").
+pub(crate) fn request_id(id: &Value) -> Option<u64> {
+    id.as_u64().or_else(|| id.as_str()?.parse().ok())
 }
 
 struct Forget<'a>(&'a Client, u64);

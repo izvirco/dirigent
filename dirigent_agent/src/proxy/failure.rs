@@ -109,6 +109,7 @@ const OVERFLOW: &[&str] = &[
     "context_window_exceeded",    // Anthropic's stop reason; "model_context_window_exceeded"
     "exceeds the context window", // OpenAI: "Your input exceeds the context window of this model"
     "context_length_exceeded",    // OpenAI's code
+    "context_too_large",          // CLIProxyAPI's code for Codex's overflows
     "context length exceeded",
     "maximum context length", // OpenAI-compatible: "exceeds the model's maximum context length"
     "context window exceeded",
@@ -134,6 +135,7 @@ const TRANSIENT: &[&str] = &[
     "rate limit",
     "rate_limit",
     "too many requests",
+    "increased too quickly", // Codex's `slow_down`: "Request rate increased too quickly"
     "server_error",
     "server error",
     "api_error",
@@ -265,6 +267,10 @@ mod tests {
         assert_eq!(Error::in_stream(&failed), Error { failure: TRANSIENT, message: "The server had an error (server_error)".into() });
         let closed = json!({"type":"error","message":"read tcp 10.0.0.1:443: use of closed network connection"});
         assert_eq!(Error::in_stream(&closed).failure, TRANSIENT);
+        let slow = json!({"type":"error","error":{"code":"slow_down","message":"Request rate increased too quickly. Please slow down."}});
+        assert_eq!(Error::in_stream(&slow).failure, TRANSIENT);
+        let full = json!({"type":"error","error":{"type":"invalid_request_error","code":"context_too_large","message":"Too big."}});
+        assert_eq!(Error::in_stream(&full).failure, Failure::Overflow);
         let refused =
             json!({"type":"error","error":{"type":"invalid_request_error","message":"tools.0.name: String should match pattern"}});
         assert_eq!(

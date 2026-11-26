@@ -158,11 +158,11 @@ fn finish(job: &Job, ended: Ended, script: bool, keep_log: bool) -> Result<ToolO
     if let Some(by) = cut.by {
         let (first, last) = (cut.total_lines - cut.lines + 1, cut.total_lines);
         let log = job.log.display();
-        text.push_str(&match (cut.partial, by) {
+        text.push_str(&match (cut.first_line_cut, by) {
             (true, _) => format!(
-                "\n\n[Showing last {} of line {last} (line is {}). Full output: {log}]",
-                truncate::size(cut.text.len()),
-                truncate::size(output.last_line_bytes)
+                "\n\n[Showing last {} of line {first} (line is {}). Full output: {log}]",
+                truncate::size(cut.text.split('\n').next().unwrap_or_default().len()),
+                truncate::size(output.last_nonblank_line_bytes)
             ),
             (_, truncate::By::Lines) => format!("\n\n[Showing lines {first}-{last} of {last}. Full output: {log}]"),
             (_, truncate::By::Bytes) => {
@@ -205,14 +205,14 @@ fn finish(job: &Job, ended: Ended, script: bool, keep_log: bool) -> Result<ToolO
 struct Output {
     tail: truncate::Truncated,
     bytes: u64,
-    last_line_bytes: usize,
+    last_nonblank_line_bytes: usize,
 }
 
 impl Output {
     fn read(log: &Path) -> std::io::Result<Self> {
         let mut file = std::fs::File::open(log)?;
         let bytes = file.metadata()?.len();
-        let (mut newlines, mut last_line_bytes, mut ends_with_newline) = (0usize, 0usize, true);
+        let (mut newlines, mut line_bytes, mut blank, mut last_nonblank_line_bytes) = (0usize, 0usize, true, 0usize);
         let mut chunk = vec![0u8; 64 * 1024];
         loop {
             let n = file.read(&mut chunk)?;
@@ -220,31 +220,32 @@ impl Output {
                 break;
             }
             for piece in chunk[..n].split_inclusive(|b| *b == b'\n') {
-                ends_with_newline = piece.ends_with(b"\n");
-                if ends_with_newline {
+                let (line, ended) = match piece.split_last() {
+                    Some((b'\n', line)) => (line, true),
+                    _ => (piece, false),
+                };
+                line_bytes += line.len();
+                blank &= truncate::blank(line);
+                if ended {
                     newlines += 1;
-                    last_line_bytes = 0;
-                } else {
-                    last_line_bytes += piece.len();
+                    if !blank {
+                        last_nonblank_line_bytes = line_bytes;
+                    }
+                    (line_bytes, blank) = (0, true);
                 }
             }
         }
-        let total_lines = newlines + usize::from(!ends_with_newline);
+        if !blank {
+            last_nonblank_line_bytes = line_bytes;
+        }
+        let total_lines = newlines + usize::from(line_bytes > 0);
         let window = (2 * truncate::MAX_BYTES as u64).min(bytes);
         file.seek(std::io::SeekFrom::Start(bytes - window))?;
         let mut end = vec![];
         file.read_to_end(&mut end)?;
-        let mut text = String::from_utf8_lossy(&end).into_owned();
-        if window < bytes
-            && let Some(newline) = text.find('\n')
-        {
-            text.drain(..=newline);
-        }
-        let mut tail = truncate::tail(&text);
-        let by = if total_lines > truncate::MAX_LINES { Some(truncate::By::Lines) } else { None };
-        tail.by = tail.by.or(by).or((bytes > truncate::MAX_BYTES as u64).then_some(truncate::By::Bytes));
+        let mut tail = truncate::tail(&String::from_utf8_lossy(&end));
         tail.total_lines = total_lines;
-        Ok(Self { tail, bytes, last_line_bytes })
+        Ok(Self { tail, bytes, last_nonblank_line_bytes })
     }
 
     fn for_script(&self, log: &Path) -> Result<(String, bool)> {
@@ -509,6 +510,23 @@ mod tests {
         let (shown, note) = long.split_once("\n\n[").unwrap();
         assert!(shown.starts_with("1001\n") && shown.ends_with("\n3000"));
         assert!(note.starts_with("Showing lines 1001-3000 of 3000. Full output: ") && logs() == 1, "{note}");
+    }
+
+    #[tokio::test]
+    async fn output_that_ends_in_a_line_too_long_to_show_gives_that_lines_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, session) = session(dir.path(), Script::new(vec![]));
+        for (command, kept, size) in [
+            ("echo a; head -c 150000 /dev/zero | tr '\\0' x; echo", "50.0KB", "146.5KB"),
+            ("echo a; head -c 60000 /dev/zero | tr '\\0' x; printf '\\n\\n'", "50.0KB", "58.6KB"),
+            ("echo a; head -c 60000 /dev/zero | tr '\\0' x; echo; yes '' | head -n 1000", "49.0KB", "58.6KB"),
+        ] {
+            let out = bash(&session, json!({ "command": command }), CancellationToken::new()).await.unwrap().as_text();
+            let (shown, note) = out.split_once("\n\n[").unwrap();
+            assert!(shown.trim_end().len() > 50_000 && shown.trim_end().chars().all(|c| c == 'x'), "{command}: {note}");
+            let said = format!("Showing last {kept} of line 2 (line is {size}). Full output: ");
+            assert!(note.starts_with(&said), "{command}: {note}");
+        }
     }
 
     #[tokio::test]
