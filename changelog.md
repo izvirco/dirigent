@@ -18,6 +18,8 @@
 - Once a day, the update check asks to count your install. It sends no ID, and the server keeps only totals per day, week, version and platform ([#253])
 - Settings › General has no Telemetry switch: it did nothing ([#253])
 - A pinned thread keeps its place in the sidebar, under the pinned projects, while it works, waits or is snoozed ([#246])
+- Windows and Linux installs ship Cua Driver 0.62.1, which fixes typing on Windows that could stall for 2 seconds in a window the driver brought forward ([#254])
+- An action the driver can't confirm answers "Sent, effect not verified" where it said ✅: on a private screen that is every click, and they land as before ([#254])
 - Fixed: threads in a project whose `flake.nix` has no dev shell warned "nix develop failed" ([#240])
 
 [#238]: https://forge.sebba.dev/izvir/dirigent/changes/238
@@ -31,6 +33,7 @@
 [#249]: https://forge.sebba.dev/izvir/dirigent/changes/249
 [#252]: https://forge.sebba.dev/izvir/dirigent/changes/252
 [#253]: https://forge.sebba.dev/izvir/dirigent/changes/253
+[#254]: https://forge.sebba.dev/izvir/dirigent/changes/254
 
 ## 0.0.11
 
