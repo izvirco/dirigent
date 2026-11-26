@@ -1181,7 +1181,7 @@ fn future_steps(pool: &Pool, now: i64, layout: &Layout, y_of: &dyn Fn(f64) -> Pi
     pts
 }
 
-fn dashed_steps(pts: &[Point<Pixels>]) -> Option<gpui::Path<Pixels>> {
+fn dashed_steps(pts: &[Point<Pixels>]) -> Option<gpui::Path> {
     let mut p = PathBuilder::stroke(u(LINE_W)).dash_array(&[u(4.), u(3.)]);
     p.move_to(*pts.first()?);
     for pt in &pts[1..] {
@@ -1190,7 +1190,7 @@ fn dashed_steps(pts: &[Point<Pixels>]) -> Option<gpui::Path<Pixels>> {
     p.build().ok()
 }
 
-fn steps_area(pts: &[Point<Pixels>], base: Pixels) -> Option<gpui::Path<Pixels>> {
+fn steps_area(pts: &[Point<Pixels>], base: Pixels) -> Option<gpui::Path> {
     let (first, last) = (pts.first()?, pts.last()?);
     let mut p = PathBuilder::fill();
     p.move_to(point(first.x, base));
@@ -1305,7 +1305,7 @@ fn monotone_cubic(pts: &[Point<Pixels>]) -> Vec<(Point<Pixels>, Point<Pixels>, P
         .collect()
 }
 
-fn line_path(pts: &[Point<Pixels>]) -> Option<gpui::Path<Pixels>> {
+fn line_path(pts: &[Point<Pixels>]) -> Option<gpui::Path> {
     let segs = monotone_cubic(pts);
     if segs.is_empty() {
         return None;
@@ -1318,7 +1318,7 @@ fn line_path(pts: &[Point<Pixels>]) -> Option<gpui::Path<Pixels>> {
     p.build().ok()
 }
 
-fn area_path(pts: &[Point<Pixels>], base: Pixels) -> Option<gpui::Path<Pixels>> {
+fn area_path(pts: &[Point<Pixels>], base: Pixels) -> Option<gpui::Path> {
     let segs = monotone_cubic(pts);
     if segs.is_empty() {
         return None;
