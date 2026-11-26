@@ -171,6 +171,20 @@ async fn a_session_has_the_tools_of_its_commands() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn a_server_that_gives_ids_back_as_strings_is_understood() {
+    let tmp = tempfile::tempdir().unwrap();
+    let quoting = STDIO_SERVER.replace(r#""id":%s,"#, r#""id":"%s","#);
+    assert_ne!(quoting, STDIO_SERVER);
+    let dirs = dirs(&tmp, [("quotes", Server { exposure: Exposure::Direct, timeout: Some(2), ..sh(&quoting) })]);
+    let servers = Servers::start(&dirs, tmp.path(), |warning| panic!("{warning}"));
+    servers.ready(false, SOON).await;
+    let said = tool(&servers, "mcp__quotes__echo").call(json!({"text": "hi"}), &call()).await.unwrap().as_text();
+    assert_eq!(said, "echo");
+    servers.close().await;
+}
+
+#[cfg(unix)]
 #[derive(Default)]
 struct Seen(Mutex<Vec<String>>);
 

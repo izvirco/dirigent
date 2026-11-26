@@ -21,6 +21,10 @@
 - Windows and Linux installs ship Cua Driver 0.62.1, which fixes typing on Windows that could stall for 2 seconds in a window the driver brought forward ([#254])
 - An action the driver can't confirm answers "Sent, effect not verified" where it said ✅: on a private screen that is every click, and they land as before ([#254])
 - Fixed: threads in a project whose `flake.nix` has no dev shell warned "nix develop failed" ([#240])
+- Fixed: a command whose output ended in a very long line showed the model none of it; it now shows that line's end ([#256])
+- Fixed: an MCP tool with a Draft 7 schema (`items` as a list) made every request of a Claude thread fail ([#256])
+- Fixed: an MCP server that sends request ids back as strings timed out on every call ([#256])
+- Fixed: on Windows, commands ran in WSL, or found no shell, when Git was installed outside Program Files ([#256])
 
 [#238]: https://forge.sebba.dev/izvir/dirigent/changes/238
 [#239]: https://forge.sebba.dev/izvir/dirigent/changes/239
@@ -34,6 +38,7 @@
 [#252]: https://forge.sebba.dev/izvir/dirigent/changes/252
 [#253]: https://forge.sebba.dev/izvir/dirigent/changes/253
 [#254]: https://forge.sebba.dev/izvir/dirigent/changes/254
+[#256]: https://forge.sebba.dev/izvir/dirigent/changes/256
 
 ## 0.0.11
 

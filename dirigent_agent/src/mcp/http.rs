@@ -1,4 +1,4 @@
-use super::client::{Error, MAX_MESSAGE_BYTES, Transport};
+use super::client::{Error, MAX_MESSAGE_BYTES, Transport, request_id};
 use super::oauth::Auth;
 use async_trait::async_trait;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE};
@@ -223,6 +223,7 @@ impl Shared {
 
     async fn consume(&self, mut response: Response, cursor: &mut Cursor, answers: Option<&Value>) -> Result<bool, Error> {
         let mut events = Events::default();
+        let answers = answers.and_then(request_id);
         let mut answered = false;
         loop {
             let chunk = tokio::select! {
@@ -235,7 +236,7 @@ impl Shared {
             };
             for message in messages.iter().filter_map(|data| serde_json::from_str::<Value>(data).ok()) {
                 cursor.received = true;
-                answered |= answers.is_some_and(|id| message.get("id") == Some(id) && message.get("method").is_none());
+                answered |= answers.is_some() && message.get("id").and_then(request_id) == answers && message.get("method").is_none();
                 let _ = self.incoming.send(message);
             }
             if chunk.is_none() {
@@ -383,7 +384,10 @@ impl Events {
         let value = value.strip_prefix(' ').unwrap_or(value);
         match field {
             "data" => match &mut self.data {
-                Some(data) => *data = format!("{data}\n{value}"),
+                Some(data) => {
+                    data.push('\n');
+                    data.push_str(value);
+                }
                 None => self.data = Some(value.to_owned()),
             },
             "event" => self.kind = Some(value.to_owned()),
