@@ -466,8 +466,33 @@ dirigent_api keygen FILE     a new signing key: the secret one to FILE, the publ
 `publish` also takes `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` and `DIRIGENT_SIGNING_KEY` (the minisign secret
 key file's text). `DIRIGENT_LOG` sets the log filter (default `info`).
 
-It logs every update check with the client's version (`Dirigent/<version> (<platform>)`), which is the only
-usage signal there is.
+It logs update checks with the client's version (`Dirigent/<version> (<platform>)`) only at `debug`.
+
+**Counting installs.** With a db (`DIRIGENT_API_DB`, below) the api counts installs, and keeps nothing else of an
+update check: no address, no id, no time finer than the day. An install's first check of a UTC day asks to be
+counted, `?count=day`, or `?count=week` when it is also its first of the week, Monday to Sunday, UTC
+(`release::Count`; the install keeps the day in `<data dir>/updates.counted`, a service in
+`updates-service.counted`). A count adds one to a row of the `installs` table (`dirigent_api/src/installs.rs`)
+for its `period` (`day` or `week`), the period's first day (`start`, `2026-11-23`), `kind` (`desktop`, or
+`service` for a remote host's), `channel`, `platform` and `version`. The api counts only checks of a channel and
+platform with a release, from our user agent, of a version no newer than that release; anyone can still forge a
+count. An install saves the day before it asks, and asks for no count when it can't save it. Desktops estimate
+users, desktops and services together estimate devices: someone with Dirigent on two machines is two users,
+stable and nightly on one machine are two installs, a row in each channel, and a desktop and a headless service
+on one machine are two devices. The install's clock says when a day or week starts, the api's which one it
+counts in: an install whose clock runs ahead can count twice in one period and not in the next. Dev and nix
+builds never check, and an install older than 0.0.12 checks without asking to be counted. The TLS proxy in front of the api must not log
+addresses for `/api/v0/updates/`: with them, its logs identify the installs that the db can't.
+
+```sql
+-- users and devices per week, on stable
+SELECT start, SUM(n) FILTER (WHERE kind = 'desktop') AS users, SUM(n) AS devices
+FROM installs WHERE period = 'week' AND channel = 'stable' GROUP BY start ORDER BY start;
+-- this week's users per version
+SELECT channel, version, SUM(n) AS users FROM installs
+WHERE period = 'week' AND start = date('now', '-6 days', 'weekday 1') AND kind = 'desktop'
+GROUP BY channel, version ORDER BY users DESC;
+```
 
 Bucket layout: `releases/<channel>/<version>/<file>` (+ `.minisig`), never overwritten;
 `channels/<channel>/<platform>.json`, the channel's current release. `S3_PREFIX=test/` puts all of it under `test/`,
@@ -478,9 +503,9 @@ On NixOS: import the flake's `nixosModules.dirigent_api` (`nix/modules/nixos/dir
 `s3.region`, `s3.bucket`; `bind` defaults to `127.0.0.1:7790`).
 
 **The leaderboard** (the desktop's Usage modal, `dirigent_api/src/leaderboard.rs`) runs in the same api when it
-has a db: a writable `DIRIGENT_API_DB`, the one piece of state the server has, worth a backup. On NixOS it's on,
-the db in `/var/lib/dirigent-api/`. Without a db it's off and the desktops show it can't be reached. It holds no
-secret: desktops sign in to the forge themselves (Dirigent's public app, `dirigent_auth::CLIENT_ID`) and send a
+has a db: a writable `DIRIGENT_API_DB`, the one piece of state the server has, worth a backup, which holds the
+install counts too. On NixOS it's on, the db in `/var/lib/dirigent-api/`. Without a db it's off and the desktops
+show it can't be reached. It holds no secret: desktops sign in to the forge themselves (Dirigent's public app, `dirigent_auth::CLIENT_ID`) and send a
 forge JWT for the api's url (`DIRIGENT_API_URL`, default `https://dirigent.sebba.dev`: the url desktops use, no
 trailing slash), which the api checks against `FORGE_URL`'s keys (default `https://forge.sebba.dev`) and
 Dirigent's app (`DIRIGENT_FORGE_CLIENT_ID` overrides the compiled id). Its `sub`, the forge user id, is the

@@ -15,6 +15,8 @@
 - A queued message can be edited, sent now as a steer, or removed while it waits; edit takes it out of the queue into the composer ([#252])
 - While a thread runs, the send arrow stays where it is and offers Steer or Queue; the stop button sits beside it and turns red under the pointer ([#248])
 - The send arrow shows clearly in the light themes ([#248])
+- Once a day, the update check asks to count your install. It sends no ID, and the server keeps only totals per day, week, version and platform ([#253])
+- Settings › General has no Telemetry switch: it did nothing ([#253])
 - Fixed: threads in a project whose `flake.nix` has no dev shell warned "nix develop failed" ([#240])
 
 [#238]: https://forge.sebba.dev/izvir/dirigent/changes/238
@@ -26,6 +28,7 @@
 [#248]: https://forge.sebba.dev/izvir/dirigent/changes/248
 [#249]: https://forge.sebba.dev/izvir/dirigent/changes/249
 [#252]: https://forge.sebba.dev/izvir/dirigent/changes/252
+[#253]: https://forge.sebba.dev/izvir/dirigent/changes/253
 
 ## 0.0.11
 

@@ -17,6 +17,12 @@ impl Bucket {
         Ok(Self { bucket, prefix: std::env::var("S3_PREFIX").unwrap_or_default() })
     }
 
+    #[cfg(test)]
+    pub(crate) fn unreachable() -> Self {
+        let endpoint = "http://s3.invalid".parse().unwrap();
+        Self { bucket: rusty_s3::Bucket::new(endpoint, UrlStyle::Path, "x", "x").unwrap(), prefix: String::new() }
+    }
+
     pub fn credentials() -> Result<Credentials> {
         Ok(Credentials::new(env("S3_ACCESS_KEY_ID")?, env("S3_SECRET_ACCESS_KEY")?))
     }

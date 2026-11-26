@@ -2272,10 +2272,6 @@ impl Dirigent {
         self.set_text_size(theme::DESIGN_SIZE, cx);
     }
 
-    pub fn toggle_telemetry(&mut self, cx: &mut Context<Self>) {
-        self.edit_config(|c| c.telemetry = !c.telemetry, cx);
-    }
-
     pub fn toggle_server_compaction(&mut self, cx: &mut Context<Self>) {
         self.edit_config(|c| c.compaction.server = !c.compaction.server, cx);
     }

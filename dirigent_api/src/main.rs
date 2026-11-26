@@ -1,4 +1,5 @@
 mod bucket;
+mod installs;
 mod leaderboard;
 mod publish;
 mod serve;
@@ -30,7 +31,8 @@ async fn run() -> Result<()> {
         Some("serve") => {
             let bind = std::env::var("DIRIGENT_API_BIND").unwrap_or_else(|_| "127.0.0.1:7790".into());
             let board = leaderboard::Leaderboard::from_env()?;
-            serve::run(bucket, bind.parse().with_context(|| format!("DIRIGENT_API_BIND {bind}"))?, board).await
+            let installs = installs::Installs::from_env()?;
+            serve::run(bucket, bind.parse().with_context(|| format!("DIRIGENT_API_BIND {bind}"))?, board, installs).await
         }
         Some("publish") => {
             let args = publish::Args::parse(args)?;
