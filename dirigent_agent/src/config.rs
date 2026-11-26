@@ -200,10 +200,11 @@ fn named(path: &Path, file: &Path) -> String {
 }
 
 fn describe_without_quoting(error: &toml::de::Error, text: &str) -> String {
-    // "invalid type: string \"…\", expected a map": what was expected names no value.
+    // "invalid type: string \"…\", expected a map": what was expected names no value. A message
+    // that quotes no value stays whole: "string values must be quoted, expected literal string".
     let message = match error.message().rsplit_once(", expected ") {
-        Some((_, expected)) => format!("expected {expected}"),
-        None => error.message().replace('\n', ", "),
+        Some((quoted, expected)) if quoted.contains(['"', '`']) => format!("expected {expected}"),
+        _ => error.message().replace('\n', ", "),
     };
     let Some(before) = error.span().and_then(|span| text.get(..span.start)) else { return message };
     let (line, column) = (before.matches('\n').count() + 1, before.chars().rev().take_while(|c| *c != '\n').count() + 1);
@@ -276,8 +277,11 @@ mod tests {
             assert!(!said.contains("SECRET"), "{said}");
             said.strip_prefix(&format!("{}: ", dirs.config_file().display())).expect("the file's path first").to_owned()
         };
-        assert_eq!(said("[proxy]\nurl = \"http://x\"\nkey = sk-SECRET\n"), "line 3, column 7: invalid string, expected `\"`, `'`");
-        assert_eq!(said("[proxy]\nkey = \"sk-SECRET\n"), "line 2, column 17: invalid basic string");
+        assert_eq!(
+            said("[proxy]\nurl = \"http://x\"\nkey = sk-SECRET\n"),
+            "line 3, column 7: string values must be quoted, expected literal string"
+        );
+        assert_eq!(said("[proxy]\nkey = \"sk-SECRET\n"), "line 2, column 17: invalid basic string, expected `\"`");
         assert_eq!(said("[mcp.x]\ncommand = \"srv\"\nenv = \"TOKEN=sk-SECRET\"\n"), "line 3, column 7: expected a map");
         assert_eq!(said("[mcp.x]\nexposure = \"sk-SECRET, expected nothing\"\n"), "line 2, column 12: expected `codemode` or `direct`");
     }

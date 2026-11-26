@@ -15,14 +15,14 @@ tokio.workspace = true
 rusqlite.workspace = true
 axum = { version = "0.8", features = ["ws"] }
 async-trait = "0.1"
-tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 tokio-util = "0.7"
 futures-util = "0.3"
 uuid = { version = "1", features = ["v4", "v7"] }
-sha2 = "0.10"
-base64 = "0.22"
+sha2 = "0.11"
+base64 = "0.23"
 chrono = "0.4"
-toml = "0.8"
+toml = "1"
 form_urlencoded = "1"
 getrandom = "0.4"
 tracing-appender = "0.2"

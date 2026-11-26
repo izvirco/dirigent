@@ -24,7 +24,7 @@ serde = { version = "1", features = ["derive"] }
 # (gpui turns it on for the desktop anyway; the service on a remote host is built without gpui.)
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 anyhow = "1"
 tracing = "0.1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }

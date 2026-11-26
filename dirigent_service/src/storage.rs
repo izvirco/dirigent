@@ -636,7 +636,7 @@ impl Storage {
     }
 
     pub fn put_blob(&self, mime: &str, bytes: &[u8]) -> Result<String> {
-        let id = format!("{:x}", Sha256::digest(bytes));
+        let id: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
         self.conn.execute("INSERT OR IGNORE INTO blobs (id, mime, bytes) VALUES (?1, ?2, ?3)", params![id, mime, bytes])?;
         Ok(id)
     }
