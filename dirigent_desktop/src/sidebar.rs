@@ -30,6 +30,7 @@ const CARD_PAD_Y: f32 = 6.;
 const CARD_LINE_GAP: f32 = 2.;
 const SMALL_LINE: f32 = 18.;
 const TITLE_LINE: f32 = 21.;
+const PINNED_PAD_B: f32 = 8.;
 
 fn card_height(vcs: &str) -> f32 {
     let two_lines = SMALL_LINE + CARD_LINE_GAP + TITLE_LINE + 2. * CARD_PAD_Y;
@@ -125,8 +126,8 @@ pub fn peek(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
 pub fn content(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
     let _span = crate::perf::span("sidebar");
     let (groups, _) = this.groups();
-    let inbox = this.inbox_threads();
-    let working = this.busy_threads();
+    let inbox = this.inbox_cards();
+    let working = this.workpool_cards();
 
     let version = release::VERSION;
     let short = if release::nightly() { "nightly" } else { version };
@@ -190,9 +191,17 @@ pub fn content(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
         ))
     });
 
+    let pinned_threads = this.pinned_threads();
+    let pinned_threads = (!pinned_threads.is_empty()).then(|| {
+        let natural = pinned_threads.len() as f32 * (ROW + GAP) - GAP + PINNED_PAD_B;
+        let rows = pinned_threads.into_iter().map(|(host, t)| pinned_thread_row(host, t, this, cx));
+        share("pinned-threads", natural).flex().flex_col().gap(u(GAP)).pb(u(PINNED_PAD_B)).children(rows)
+    });
+
     let (n_inbox, n_working) = (inbox.len(), working.len());
     let show_inbox = !this.inbox_all().is_empty();
-    let n_snoozed = this.inbox_all().len() - n_inbox;
+    let show_workpool = !this.busy_threads().is_empty();
+    let n_snoozed = this.inbox_all().iter().filter(|(_, t)| t.snoozed && !t.pinned).count();
     let inbox_header = header(Section::Inbox, n_inbox, n_snoozed, this, cx);
     let working_header = header(Section::Workpool, n_working, 0, this, cx);
     let both = !this.collapsed.contains(&Section::Inbox) && !this.collapsed.contains(&Section::Workpool) && n_inbox > 0 && n_working > 0;
@@ -228,11 +237,12 @@ pub fn content(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
         .flex_col()
         .child(title_row.flex_shrink_0())
         .children(pinned)
+        .children(pinned_threads)
         .when(show_inbox, |d| d.child(inbox_header))
         .child(inbox_cards)
         .when(both, |d| d.child(seam(this)))
         .child(working_cards)
-        .when(n_working > 0, |d| d.child(working_header))
+        .when(show_workpool, |d| d.child(working_header))
         .child(bottom.flex_shrink_0())
 }
 
@@ -421,10 +431,6 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
     let renaming = this.renaming == Some(Renaming::Thread { host: h.clone(), id: id.clone() });
     let hovered = this.menu.is_none() && !renaming && this.hovered_card.as_ref().is_some_and(|(hh, i)| hh == host && *i == t.id);
     let unread = this.unread(host, t);
-    let pinned = t.pinned;
-    let title = t.name.clone().unwrap_or_else(|| "Untitled".into());
-    let titling = this.titling(host, &t.id);
-    let title_id = SharedString::from(format!("title/{h}/{id}"));
     let place = this.project_name(host, t);
     let waiting = this.status(host, t) == Status::Waiting;
     let marks = || {
@@ -476,36 +482,6 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
                 )
             })
     });
-    let context_menu = match &this.menu {
-        Some(Menu::ThreadActions { host: mh, id: mid, at }) if mh == host && *mid == t.id => {
-            let (h1, id1, h2, id2) = (h.clone(), id.clone(), h.clone(), id.clone());
-            let mut items = if this.retitling(host, &t.id) {
-                vec![menu::header("Regenerating the title…")]
-            } else {
-                vec![
-                    menu::item("rename", "Rename thread", "", false, move |this, cx| this.start_thread_rename(&h1, &id1, cx), cx),
-                    menu::item("retitle", "Regenerate title", "", false, move |this, cx| this.retitle(&h2, &id2, cx), cx),
-                ]
-            };
-            items.push(menu::separator());
-            items.extend(link_menu::items(&link_menu::Target::Thread(t.id.clone()), cx));
-            Some(menu::popup(Side::At(*at), items, cx))
-        }
-        _ => None,
-    };
-    let title_line = if renaming {
-        div()
-            .mx(u(-4.) - px(1.))
-            .my(px(-1.))
-            .px(u(4.))
-            .rounded_sm()
-            .border_1()
-            .border_color(rgba(theme::t().accent_line))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(this.rename_input.clone())
-    } else {
-        div().child(theme::title_text(title_id, title, titling))
-    };
     let (h1, id1, h2, id2) = (h.clone(), id.clone(), h.clone(), id.clone());
     div()
         .id(SharedString::from(format!("card/{h}/{id}")))
@@ -564,15 +540,49 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
                 .min_w_0()
                 .text_color(rgba(this.title_color(host, t)))
                 .when(unread || t.asking(), |d| d.font_weight(FontWeight::MEDIUM))
-                .children(pinned.then(theme::pin_mark))
-                .child(title_line.flex_1().min_w_0())
+                .child(title_line(host, t, this).flex_1().min_w_0())
                 .when(vcs.is_empty(), |d| d.children(marks().map(|m| m.ml_0p5()))),
         )
         .when(!vcs.is_empty(), |d| {
             d.child(div().flex().flex_row().items_center().gap_1p5().child(small(vcs.clone(), theme::t().fg_2).flex_1()).children(marks()))
         })
         .children(hovered.then(|| menu::popup(Side::Right, specs(host, t, vcs, elapsed, this), cx)))
-        .children(context_menu)
+        .children(thread_menu(host, t, this, cx))
+}
+
+fn thread_menu(host: &str, t: &ThreadSummary, this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
+    let Some(Menu::ThreadActions { host: mh, id: mid, at }) = &this.menu else { return None };
+    if mh != host || *mid != t.id {
+        return None;
+    }
+    let mut items = if this.retitling(host, &t.id) {
+        vec![menu::header("Regenerating the title…")]
+    } else {
+        let (h1, id1, h2, id2) = (host.to_owned(), t.id.clone(), host.to_owned(), t.id.clone());
+        vec![
+            menu::item("rename", "Rename thread", "", false, move |this, cx| this.start_thread_rename(&h1, &id1, cx), cx),
+            menu::item("retitle", "Regenerate title", "", false, move |this, cx| this.retitle(&h2, &id2, cx), cx),
+        ]
+    };
+    items.push(menu::separator());
+    items.extend(link_menu::items(&link_menu::Target::Thread(t.id.clone()), cx));
+    Some(menu::popup(Side::At(*at), items, cx))
+}
+
+fn title_line(host: &str, t: &ThreadSummary, this: &Dirigent) -> Div {
+    if this.renaming == Some(Renaming::Thread { host: host.to_owned(), id: t.id.clone() }) {
+        return div()
+            .mx(u(-4.) - px(1.))
+            .my(px(-1.))
+            .px(u(4.))
+            .rounded_sm()
+            .border_1()
+            .border_color(rgba(theme::t().accent_line))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(this.rename_input.clone());
+    }
+    let title = t.name.clone().unwrap_or_else(|| "Untitled".into());
+    div().child(theme::title_text(SharedString::from(format!("title/{host}/{}", t.id)), title, this.titling(host, &t.id)))
 }
 
 fn vcs_label(host: &str, t: &ThreadSummary, this: &Dirigent) -> String {
@@ -632,6 +642,33 @@ fn trailing(id: SharedString) -> Stateful<Div> {
         .rounded_sm()
         .cursor_pointer()
         .hover(|d| d.bg(rgba(theme::t().line)))
+}
+
+fn pinned_thread_row(host: &str, t: &ThreadSummary, this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
+    let (h, id, h2, id2) = (host.to_owned(), t.id.clone(), host.to_owned(), t.id.clone());
+    let selected = this.open().is_some_and(|o| o.host == host && o.id == t.id);
+    let unread = this.unread(host, t);
+    let color = if selected || unread || t.asking() { this.title_color(host, t) } else { theme::t().fg_1 };
+    div()
+        .px(u(LIST_PAD))
+        .child(
+            row(SharedString::from(format!("pt/{h}/{id}")), selected, cx, move |this, cx| this.select_thread(&h, &id, cx))
+                .pr_2()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.show_thread_menu(&h2, &id2, ev.position, cx)),
+                )
+                .child(div().flex_shrink_0().w(u(Status::GLYPH_W)).flex().justify_center().child(this.status(host, t).glyph()))
+                .child(
+                    title_line(host, t, this)
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(rgba(color))
+                        .when(unread || t.asking(), |d| d.font_weight(FontWeight::MEDIUM)),
+                )
+                .children(thread_menu(host, t, this, cx)),
+        )
+        .into_any()
 }
 
 fn project_row(g: &Group, dragged: bool, this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
