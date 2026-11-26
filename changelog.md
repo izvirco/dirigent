@@ -1,45 +1,48 @@
-## 0.0.12 (draft)
+## 0.0.12
 
-- A performance overlay graphs each frame's time and lists what it went to: `Ctrl+Shift+P` shows and hides it ([#238], [#258])
-- Opening a thread doesn't wait for jj to check every workspace on its host: 3 to 9 seconds with 60 sub-agents ([#239])
-- A host answers while it asks jj or git for a checkout's status, and the app asks for it far less often ([#239])
-- While agents work the window draws about 20 frames a second, not the display's rate ([#239])
-- A host sends its thread list at most 10 times a second for what agents write, not with every entry ([#239])
-- Streamed text arrives as it is written, not in batches 40 ms apart ([#239])
-- A scroll, a selection and streamed text draw their part of the window, not all of it: a frame of scrolling a thread with 60 sub-agents takes 8 ms, not 27 ([#241])
-- The background's pattern holds still while you use the mouse or the keys, and moves on at rest ([#241])
-- A hover in the sidebar draws the sidebar, not the thread beside it ([#243])
-- Claude models compact their context on Anthropic's side as they answer, with no summary request of their own; Settings › Agent › Compaction turns it off ([#245])
-- Settings › Agent tools is now Settings › Agent, with Tools and Compaction sections ([#245])
-- Right click a link to copy it: a URL, a thread's link or ID, a file's absolute path. A thread's card in the sidebar copies its link or ID too ([#249])
-- A queued message can be edited, sent now as a steer, or removed while it waits; edit takes it out of the queue into the composer ([#252])
-- While a thread runs, the send arrow stays where it is and offers Steer or Queue; the stop button sits beside it and turns red under the pointer ([#248])
-- The send arrow shows clearly in the light themes ([#248])
-- Once a day, the update check asks to count your install. It sends no ID, and the server keeps only totals per day, week, version and platform ([#253])
-- Settings › General has no Telemetry switch: it did nothing ([#253])
-- A pinned thread keeps its place in the sidebar, under the pinned projects, while it works, waits or is snoozed ([#246])
-- Windows and Linux installs ship Cua Driver 0.62.1, which fixes typing on Windows that could stall for 2 seconds in a window the driver brought forward ([#254])
-- An action the driver can't confirm answers "Sent, effect not verified" where it said ✅: on a private screen that is every click, and they land as before ([#254])
-- Fixed: threads in a project whose `flake.nix` has no dev shell warned "nix develop failed" ([#240])
-- Fixed: a command whose output ended in a very long line showed the model none of it; it now shows that line's end ([#256])
-- Fixed: an MCP tool with a Draft 7 schema (`items` as a list) made every request of a Claude thread fail ([#256])
-- Fixed: an MCP server that sends request ids back as strings timed out on every call ([#256])
-- Fixed: on Windows, commands ran in WSL, or found no shell, when Git was installed outside Program Files ([#256])
+Faster with many agents at work, compaction on Anthropic's side, and queued messages you can edit.
+
+- Opening a thread no longer waits for jj, which took 3 to 9 seconds with 60 sub-agents ([#239])
+- Scrolling a thread with 60 sub-agents takes 8 ms a frame, not 27 ([#241])
+- While agents work, the window draws about 20 frames a second, not at the display's rate ([#239])
+- Streamed text arrives as it is written, not in 40 ms batches ([#239])
+- `Ctrl+Shift+P` shows a performance overlay: each frame's time and what it went to ([#238], [#258])
+- Claude models compact their context on Anthropic's side; Settings › Agent › Compaction turns it off ([#245])
+- Settings › Agent tools is now Settings › Agent ([#245])
+- Edit a queued message, send it now as a steer, or remove it ([#252])
+- While a thread runs, the send arrow offers Steer or Queue, with the stop button beside it ([#248])
+- Right click a link to copy it, or a thread's card to copy its link or ID ([#249])
+- A thread opens again where you left it ([#247])
+- A pinned thread stays under the pinned projects while it works, waits or is snoozed ([#246])
+- Usage › Proxy draws a line per provider, not per account, with the resets to come ([#244])
+- Nix: an overlay, the desktop's menu entry, and a NixOS module that runs a remote host ([#250], [#251])
+- Cua Driver 0.62.1: typing on Windows no longer stalls for 2 seconds ([#254])
+- Update checks count installs, with no ID; the Telemetry switch, which did nothing, is gone ([#253])
+- Fixed: with the sidebar hidden, the archive prompt and the update menu closed under the pointer ([#259])
+- Fixed: projects whose `flake.nix` has no dev shell warned "nix develop failed" ([#240])
+- Fixed: the model saw none of a command's output that ended in a very long line ([#256])
+- Fixed: an MCP tool with a Draft 7 tuple schema (`items` as a list) made every request of a Claude thread fail ([#256])
+- Fixed: MCP servers that send request IDs back as strings timed out ([#256])
+- Fixed: on Windows, commands ran in WSL or found no shell when Git was outside Program Files ([#256])
 
 [#238]: https://forge.sebba.dev/izvir/dirigent/changes/238
 [#239]: https://forge.sebba.dev/izvir/dirigent/changes/239
 [#240]: https://forge.sebba.dev/izvir/dirigent/changes/240
 [#241]: https://forge.sebba.dev/izvir/dirigent/changes/241
-[#243]: https://forge.sebba.dev/izvir/dirigent/changes/243
+[#244]: https://forge.sebba.dev/izvir/dirigent/changes/244
 [#245]: https://forge.sebba.dev/izvir/dirigent/changes/245
 [#246]: https://forge.sebba.dev/izvir/dirigent/changes/246
+[#247]: https://forge.sebba.dev/izvir/dirigent/changes/247
 [#248]: https://forge.sebba.dev/izvir/dirigent/changes/248
 [#249]: https://forge.sebba.dev/izvir/dirigent/changes/249
+[#250]: https://forge.sebba.dev/izvir/dirigent/changes/250
+[#251]: https://forge.sebba.dev/izvir/dirigent/changes/251
 [#252]: https://forge.sebba.dev/izvir/dirigent/changes/252
 [#253]: https://forge.sebba.dev/izvir/dirigent/changes/253
 [#254]: https://forge.sebba.dev/izvir/dirigent/changes/254
 [#256]: https://forge.sebba.dev/izvir/dirigent/changes/256
 [#258]: https://forge.sebba.dev/izvir/dirigent/changes/258
+[#259]: https://forge.sebba.dev/izvir/dirigent/changes/259
 
 ## 0.0.11
 
