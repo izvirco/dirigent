@@ -92,9 +92,12 @@ pub fn docked(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
 }
 
 pub fn peek(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
-    let held =
-        matches!(this.menu, Some(Menu::ThreadActions { .. } | Menu::Toasts)) || matches!(this.renaming, Some(Renaming::Thread { .. }));
-    let open = this.sidebar_peek || held;
+    let sidebar_menu = matches!(
+        this.menu,
+        Some(Menu::ThreadActions { .. } | Menu::Toasts | Menu::Update | Menu::ConfirmArchive { at: ArchiveAt::Sidebar, .. })
+    );
+    let renaming = matches!(this.renaming, Some(Renaming::Thread { .. }));
+    let open = this.sidebar_peek || sidebar_menu || renaming;
     div()
         .id("sidebar-peek")
         .absolute()

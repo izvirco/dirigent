@@ -929,7 +929,7 @@ impl Dirigent {
     }
 
     fn drop_gone_card(&mut self, cx: &mut Context<Self>) {
-        if let Some(Menu::ThreadActions { host, id, .. }) = &self.menu
+        if let Some(Menu::ThreadActions { host, id, .. } | Menu::ConfirmArchive { host, id, at: ArchiveAt::Sidebar }) = &self.menu
             && !self.on_sidebar(host, id)
         {
             self.menu = None;
