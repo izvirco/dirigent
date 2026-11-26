@@ -6,7 +6,7 @@ use gpui::{
     AnyElement, Div, ElementId, FontStyle, FontWeight, HighlightStyle, SharedString, StrikethroughStyle, StyledText, UnderlineStyle, div,
     prelude::*, px, rgba,
 };
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd, TextMergeStream};
+use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream};
 use std::collections::BTreeMap;
 use std::iter::Peekable;
 use std::ops::Range;
@@ -340,9 +340,11 @@ impl<'t> Inline<'t> {
             Event::End(TagEnd::Emphasis) => self.italic -= 1,
             Event::Start(Tag::Strikethrough) => self.strike += 1,
             Event::End(TagEnd::Strikethrough) => self.strike -= 1,
-            Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
+            Event::Start(Tag::Link { link_type, dest_url, .. } | Tag::Image { link_type, dest_url, .. }) => {
                 self.link += 1;
-                self.open_links.push((self.text.len(), has_scheme(&dest_url).then(|| dest_url.to_string().into())));
+                // An email autolink's target is the bare address, which would pass for a path.
+                let points = !dest_url.is_empty() && !dest_url.starts_with('#') && link_type != LinkType::Email;
+                self.open_links.push((self.text.len(), points.then(|| dest_url.to_string().into())));
             }
             Event::End(TagEnd::Link | TagEnd::Image) => {
                 self.link -= 1;
@@ -416,12 +418,6 @@ impl<'t> Inline<'t> {
         keys.styled(StyledText::new(text.clone()).with_highlights(self.highlights).with_font_family_overrides(self.code_ranges), text)
             .links(self.links)
     }
-}
-
-fn has_scheme(url: &str) -> bool {
-    url.split_once(':').is_some_and(|(s, _)| {
-        s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
-    })
 }
 
 const BARE_SCHEMES: [&str; 3] = ["http", "https", "dirigent"];
@@ -614,7 +610,11 @@ mod tests {
     fn links_in_text() {
         let issue = "https://forge.sebba.dev/izvir/dirigent/issues/11";
         assert_eq!(links(&format!("I created issue #11: {issue}.")), [(issue.to_owned(), issue.to_owned())]);
-        assert_eq!(links("[docs](https://x.dev/a) and [main](src/main.rs)"), [("docs".into(), "https://x.dev/a".into())]);
+        assert_eq!(
+            links("[docs](https://x.dev/a) and [main](src/main.rs)"),
+            [("docs".into(), "https://x.dev/a".into()), ("main".into(), "src/main.rs".into())]
+        );
+        assert!(links("[top](#intro), <seb@sebba.dev> and [none]()").is_empty());
         assert_eq!(links("<https://x.dev>"), [("https://x.dev".into(), "https://x.dev".into())]);
         assert_eq!(links("see https://x.dev/a_b[1]"), [("https://x.dev/a_b[1]".into(), "https://x.dev/a_b[1]".into())]);
         let thread = "dirigent://thread/01a168ea-f693-737d-b2a3-60cefe482df3";

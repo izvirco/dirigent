@@ -16,6 +16,7 @@ mod input;
 mod instance;
 mod island;
 mod leaderboard;
+mod link_menu;
 mod lists;
 mod login;
 mod markdown;

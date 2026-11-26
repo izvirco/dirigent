@@ -11,6 +11,7 @@
 - A hover in the sidebar draws the sidebar, not the thread beside it ([#243])
 - Claude models compact their context on Anthropic's side as they answer, with no summary request of their own; Settings › Agent › Compaction turns it off ([#245])
 - Settings › Agent tools is now Settings › Agent, with Tools and Compaction sections ([#245])
+- Right click a link to copy it: a URL, a thread's link or ID, a file's absolute path. A thread's card in the sidebar copies its link or ID too ([#249])
 - Fixed: threads in a project whose `flake.nix` has no dev shell warned "nix develop failed" ([#240])
 
 [#238]: https://forge.sebba.dev/izvir/dirigent/changes/238
@@ -19,6 +20,7 @@
 [#241]: https://forge.sebba.dev/izvir/dirigent/changes/241
 [#243]: https://forge.sebba.dev/izvir/dirigent/changes/243
 [#245]: https://forge.sebba.dev/izvir/dirigent/changes/245
+[#249]: https://forge.sebba.dev/izvir/dirigent/changes/249
 
 ## 0.0.11
 

@@ -1,5 +1,6 @@
 use crate::app::{ArchiveAt, AskForm, Blob, Dirigent, Menu, OpenThread, Pane, PanelPart, Resize, Target};
 use crate::icons::icon;
+use crate::link_menu;
 use crate::lists::{Via, breadcrumb, header};
 use crate::markdown;
 use crate::menu::{self, Side};
@@ -17,7 +18,8 @@ use dirigent_protocol::{PromptMode, Setup, ThreadSummary};
 use dirigent_service::vcs::default_base;
 use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, Bounds, ClipboardItem, Context, Div, ElementId, Focusable, FontWeight, MouseButton,
-    ObjectFit, Pixels, SharedString, Stateful, Window, anchored, canvas, deferred, div, img, list, point, prelude::*, px, relative, rgba,
+    MouseDownEvent, ObjectFit, Pixels, SharedString, Stateful, Window, anchored, canvas, deferred, div, img, list, point, prelude::*, px,
+    relative, rgba,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1404,6 +1406,7 @@ fn render_timeline_item(
 }
 
 fn child_line(id: String, host: &str, thread_id: &str, text: &str, cx: &mut Context<Dirigent>) -> AnyElement {
+    let target = link_menu::Target::Thread(thread_id.to_owned());
     let (host, thread_id) = (host.to_owned(), thread_id.to_owned());
     div()
         .id(ElementId::Name(id.into()))
@@ -1418,6 +1421,13 @@ fn child_line(id: String, host: &str, thread_id: &str, text: &str, cx: &mut Cont
         .cursor_pointer()
         .hover(|d| d.text_color(rgba(theme::t().fg)))
         .on_click(cx.listener(move |this, _, _, cx| this.select_thread(&host, &thread_id, cx)))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                window.prevent_default();
+                this.show_link_menu(target.clone(), ev.position, cx);
+            }),
+        )
         .child(icon("corner-down-right", theme::t().fg_2).size(u(12.)))
         .child(text.to_owned())
         .into_any()

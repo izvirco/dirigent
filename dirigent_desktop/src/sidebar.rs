@@ -3,6 +3,7 @@ use crate::app::{ArchiveAt, Dirigent, DragProject, Menu, PANE_MIN, Pane, Renamin
 use crate::hosts;
 use crate::icons::icon;
 use crate::island::Part;
+use crate::link_menu;
 use crate::menu::{self, Side};
 use crate::projects::{self, Group};
 use crate::proxy;
@@ -478,7 +479,7 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
     let context_menu = match &this.menu {
         Some(Menu::ThreadActions { host: mh, id: mid, at }) if mh == host && *mid == t.id => {
             let (h1, id1, h2, id2) = (h.clone(), id.clone(), h.clone(), id.clone());
-            let items = if this.retitling(host, &t.id) {
+            let mut items = if this.retitling(host, &t.id) {
                 vec![menu::header("Regenerating the title…")]
             } else {
                 vec![
@@ -486,6 +487,8 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
                     menu::item("retitle", "Regenerate title", "", false, move |this, cx| this.retitle(&h2, &id2, cx), cx),
                 ]
             };
+            items.push(menu::separator());
+            items.extend(link_menu::items(&link_menu::Target::Thread(t.id.clone()), cx));
             Some(menu::popup(Side::At(*at), items, cx))
         }
         _ => None,

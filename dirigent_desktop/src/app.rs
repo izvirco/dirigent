@@ -14,7 +14,7 @@ use crate::select::{Doc, OpenAppLink, Selection};
 use crate::theme::{self, Status, text, u};
 use crate::view::{self, Item, Streaming, Timeline};
 use crate::{account, leaderboard, lists, menu, onboarding, ruler, sidebar, thread, titlebar, usage};
-use crate::{changelog, config, hosts, images, instance, perf, settings, toasts, update, visual};
+use crate::{changelog, config, hosts, images, instance, link_menu, perf, settings, toasts, update, visual};
 use base64::Engine;
 use dirigent_protocol::transcript::{Body, Entry, Event, Notice, text_of};
 use dirigent_protocol::{
@@ -387,6 +387,7 @@ pub enum Menu {
     Update,
     Toasts,
     ThreadActions { host: String, id: String, at: Point<Pixels> },
+    LinkActions { target: link_menu::Target, at: Point<Pixels> },
 }
 
 #[derive(Clone)]
@@ -4491,6 +4492,7 @@ impl Render for Dirigent {
             .on_action(cx.listener(Self::toggle_performance))
             .on_action(cx.listener(Self::copy_selection))
             .on_action(cx.listener(Self::open_app_link))
+            .on_action(cx.listener(Self::on_link_menu))
             .on_action(cx.listener(Self::onboarding_continue))
             .child(reset_press_flags(cx))
             .child(track_mouse(cx))
@@ -4519,6 +4521,7 @@ impl Render for Dirigent {
             }))
             .children(self.preview.clone().map(|image| thread::preview(image, cx)))
             .children(crate::screen::preview(self, window.viewport_size(), cx))
+            .children(link_menu::render(self, cx))
             .children(toasts::corner(self, cx))
             .children(self.config.performance_overlay.then(|| div().absolute().inset_0().child(self.island(Part::Perf))))
             .when(titlebar::CUSTOM, |d| d.child(titlebar::controls(window)))
