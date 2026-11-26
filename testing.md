@@ -53,7 +53,7 @@ launch only. What it copied: the screen's `clipboard_read({include_text: true})`
 
 ## Frame times
 
-The performance overlay (ctrl+shift+p, or Settings) shows each frame's time on the main thread by part. To compare
+The performance overlay (ctrl+shift+p) shows each frame's time on the main thread by part. To compare
 two builds, run both through the same scroll: `DIRIGENT_BENCH=scroll` in the app's environment. The app waits
 until a thread is open and has its entries, then scrolls it up and down for 600 frames, 60 px a frame, with a
 wheel event over the thread before each, and logs one line (`bench scroll: …`, in `app.log`): the frames over
@@ -183,10 +183,10 @@ scripts/ui.sh log 400 | grep 'bench scroll'
 
 - Measure a release build (`UI_RELEASE=1 scripts/ui.sh start $S`): a debug one is several times slower, and not
   evenly. The screen has no GPU, so `present` (and some of `paint`) is far above what a desktop sees; the rest compares.
-- The overlay (ctrl+shift+P, or `performance_overlay = true` in `<session>/config/config.toml`) has each frame's
-  time on the main thread, by part. With `DIRIGENT_LOG=dirigent_desktop::perf=debug` its table is in
-  `scripts/ui.sh log` twice a second while frames are drawn: how many were, `avg/worst` ms over the last 120, the parts,
-  then the spans (`>` for one inside another).
+- The overlay (ctrl+shift+P) has each frame's time on the main thread, by part. It is off at every launch: press the
+  keys after each `scripts/ui.sh start`. While it is on, with `DIRIGENT_LOG=dirigent_desktop::perf=debug`, its table
+  is in `scripts/ui.sh log` twice a second while frames are drawn: how many were, `avg/worst` ms over the last 120,
+  the parts, then the spans (`>` for one inside another).
 - A part of the app that isn't in the table: `let _span = perf::span("name");` around it (`perf.rs`).
 - The spans are the app's own timers and don't add up to the parts. `pane`, `sidebar`, `side panel` and `modal`
   run in `render`. `thread item` and `log step`, with what is inside them, run in `layout`: gpui builds a list's
