@@ -281,11 +281,16 @@ pub enum Event {
     ToolEnd {
         id: String,
     },
-    /// The user's messages waiting for the model, by text: steers go in after its current
-    /// tool calls, follow-ups once it would stop. Sent whenever either changes.
+    /// The user's messages waiting for the model, by the text they typed: steers go in after
+    /// its current tool calls, follow-ups once it would stop. Sent whenever either changes.
+    /// `ids` names them, the steers' then the follow-ups', for a client to act on one
+    /// (`ClientMessage::CancelQueued`, `TakeQueued`, `SteerQueued`); empty from a host
+    /// before ids.
     Queue {
         steering: Vec<String>,
         follow_up: Vec<String>,
+        #[serde(default)]
+        ids: Vec<String>,
     },
     CompactionStart,
     CompactionEnd,

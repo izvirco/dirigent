@@ -12,7 +12,7 @@ use crate::projects::{self, HostState, Links};
 use crate::proxy;
 use crate::select::{Doc, OpenAppLink, Selection};
 use crate::theme::{self, Status, text, u};
-use crate::view::{self, Item, Streaming, Timeline};
+use crate::view::{self, Echo, Item, Streaming, Timeline};
 use crate::{account, leaderboard, lists, menu, onboarding, ruler, sidebar, thread, titlebar, usage};
 use crate::{changelog, config, hosts, images, instance, link_menu, perf, settings, toasts, update, visual};
 use base64::Engine;
@@ -309,6 +309,13 @@ struct PendingDraft {
     text: String,
     images: Vec<Attachment>,
     thread: ThreadSummary,
+}
+
+#[derive(Clone, Copy)]
+pub enum QueuedAction {
+    Edit,
+    Steer,
+    Remove,
 }
 
 struct SentPrompt {
@@ -1096,6 +1103,16 @@ impl Dirigent {
                     || self.take_login_reply(&host, reply_to, Ok(()), cx)
                     || self.take_mcp_reply(&host, reply_to, Ok(()), cx)
                     || self.on_host_update_reply(&host, reply_to, Ok(()), cx);
+            }
+            ServerMessage::Unqueued { thread_id, text, images, .. } => {
+                let images = images.iter().enumerate().filter_map(|(i, a)| {
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(&a.data).ok()?;
+                    Some(Attachment { n: a.n.unwrap_or(i as u32 + 1), blob: blob_from(&a.mime_type, bytes)? })
+                });
+                self.give_back((&host, &thread_id), (text, images.collect()), cx);
+                if composer_key(&self.pane) == Some((&host, &thread_id)) {
+                    self.focus_composer(cx);
+                }
             }
             ServerMessage::McpServers { reply_to, servers, path } => self.on_mcp_servers(&host, reply_to, servers, path, cx),
             ServerMessage::McpStatus { reply_to, status } => self.on_mcp_status(&host, reply_to, status),
@@ -3311,7 +3328,7 @@ impl Dirigent {
             && t.host == p.host
             && t.id == p.thread_id
         {
-            if let Some(i) = t.streaming.echo.iter().position(|(text, mode)| *text == p.text && *mode == p.mode) {
+            if let Some(i) = t.streaming.echo.iter().position(|e| e.text == p.text && e.mode == p.mode) {
                 t.streaming.echo.remove(i);
             }
             let tail = t.timeline.items.len();
@@ -3550,7 +3567,7 @@ impl Dirigent {
         if t.host != host || t.id != thread_id {
             return;
         }
-        t.streaming.echo.push((text, mode));
+        t.streaming.echo.push(Echo::sent(text, mode));
         let tail = t.timeline.items.len();
         t.list.remeasure_items(tail..tail + 1);
         if t.log.is_some() {
@@ -3982,7 +3999,7 @@ impl Dirigent {
         let Pane::Thread(t) = &mut self.pane else { return };
         let Some(r) = t.rewound.take() else { return };
         t.timeline = timeline_of(&t.entries);
-        t.streaming.echo.retain(|(text, mode)| !(*mode == PromptMode::Prompt && *text == r.text));
+        t.streaming.echo.retain(|e| !(e.mode == PromptMode::Prompt && e.text == r.text));
         t.reset_keeping_scroll();
         t.editing = Some(Editing { entry_id: r.entry_id, stash, images: stash_images });
         self.attachments = r.images;
@@ -4022,17 +4039,31 @@ impl Dirigent {
         }
     }
 
-    pub fn cancel_queued(&mut self, text: String, cx: &mut Context<Self>) {
+    pub fn act_on_queued(&mut self, echo: &Echo, action: QueuedAction, cx: &mut Context<Self>) {
         let id = self.next_id();
-        if let Pane::Thread(t) = &mut self.pane {
-            if let Some(i) = t.streaming.echo.iter().position(|(e, _)| *e == text) {
+        let Pane::Thread(t) = &mut self.pane else { return };
+        let Some(i) = t.streaming.echo.iter().position(|e| e == echo) else { return };
+        let (thread_id, text, queued_id) = (t.id.clone(), echo.text.clone(), echo.queued.clone());
+        let request = match (action, queued_id) {
+            (QueuedAction::Remove, queued_id) => {
                 t.streaming.echo.remove(i);
+                ClientMessage::CancelQueued { id, thread_id, text, queued_id }
             }
-            let tail = t.timeline.items.len();
-            t.list.remeasure_items(tail..tail + 1);
-            self.net.send(&t.host, ClientMessage::CancelQueued { id, thread_id: t.id.clone(), text });
-            cx.notify();
-        }
+            (QueuedAction::Edit, Some(queued_id)) => {
+                t.streaming.echo.remove(i);
+                ClientMessage::TakeQueued { id, thread_id, queued_id }
+            }
+            (QueuedAction::Steer, Some(queued_id)) => {
+                t.streaming.echo[i].mode = PromptMode::Steer;
+                ClientMessage::SteerQueued { id, thread_id, queued_id }
+            }
+            (QueuedAction::Edit | QueuedAction::Steer, None) => return,
+        };
+        let tail = t.timeline.items.len();
+        t.list.remeasure_items(tail..tail + 1);
+        let host = t.host.clone();
+        self.net.send(&host, request);
+        self.redraw_thread(cx);
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {

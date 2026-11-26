@@ -203,11 +203,29 @@ pub enum ClientMessage {
         id: u64,
         thread_id: String,
     },
-    /// Drop one steer / follow-up (by text) that is queued but not yet handed to the model.
+    /// Drop one of the user's messages that is queued but not yet handed to the model:
+    /// `queued_id` (an id of `Event::Queue`), or from a client before ids, the first with
+    /// `text`. An `Error` once it has left the queue.
     CancelQueued {
         id: u64,
         thread_id: String,
         text: String,
+        #[serde(default)]
+        queued_id: Option<String>,
+    },
+    /// Take one of the user's queued messages back out of the queue for them to edit: the
+    /// reply (`Unqueued`) has it as it was sent. An `Error` once it has left the queue.
+    TakeQueued {
+        id: u64,
+        thread_id: String,
+        queued_id: String,
+    },
+    /// Hand one of the user's queued follow-ups to the model as a steer: after its current
+    /// tool calls, not once it would stop. An `Error` once it has left the queue.
+    SteerQueued {
+        id: u64,
+        thread_id: String,
+        queued_id: String,
     },
     /// Hide a finished thread from the inbox (or bring it back). It stays replayable.
     ArchiveThread {
@@ -450,6 +468,13 @@ pub enum ServerMessage {
     },
     Ok {
         reply_to: u64,
+    },
+    /// Reply to `TakeQueued`: the message, out of the queue, as its user sent it.
+    Unqueued {
+        reply_to: u64,
+        thread_id: String,
+        text: String,
+        images: Vec<ImageAttachment>,
     },
     Error {
         reply_to: Option<u64>,
@@ -1143,7 +1168,9 @@ mod tests {
         });
         roundtrip(ClientMessage::ForkThread { id: 27, thread_id: "t".into(), entry_id: "e".into(), fork_id: Some("f".into()) });
         roundtrip(ClientMessage::Abort { id: 5, thread_id: "t".into() });
-        roundtrip(ClientMessage::CancelQueued { id: 9, thread_id: "t".into(), text: "x".into() });
+        roundtrip(ClientMessage::CancelQueued { id: 9, thread_id: "t".into(), text: "x".into(), queued_id: Some("q".into()) });
+        roundtrip(ClientMessage::TakeQueued { id: 39, thread_id: "t".into(), queued_id: "q".into() });
+        roundtrip(ClientMessage::SteerQueued { id: 40, thread_id: "t".into(), queued_id: "q".into() });
         roundtrip(ClientMessage::ArchiveThread { id: 7, thread_id: "t".into(), archived: true });
         roundtrip(ClientMessage::DeleteThread { id: 8, thread_id: "t".into() });
         roundtrip(ClientMessage::ListModels { id: 6 });
@@ -1206,6 +1233,10 @@ mod tests {
         );
         let s: ClientMessage = serde_json::from_value(json!({"type":"search_threads","id":1,"query":"x"})).unwrap();
         assert_eq!(s, ClientMessage::SearchThreads { id: 1, query: "x".into(), limit: 20 });
+        let c: ClientMessage = serde_json::from_value(json!({"type":"cancel_queued","id":1,"thread_id":"t","text":"x"})).unwrap();
+        assert_eq!(c, ClientMessage::CancelQueued { id: 1, thread_id: "t".into(), text: "x".into(), queued_id: None });
+        let q: Event = serde_json::from_value(json!({"type":"queue","steering":["s"],"follow_up":[]})).unwrap();
+        assert_eq!(q, Event::Queue { steering: vec!["s".into()], follow_up: vec![], ids: vec![] });
         assert!(!t.snoozed);
         assert_eq!(t.parent_id, None);
         assert_eq!(t.prompted_at, None);
@@ -1315,6 +1346,12 @@ mod tests {
             duration_ms: 9,
         });
         roundtrip(ServerMessage::Ok { reply_to: 3 });
+        roundtrip(ServerMessage::Unqueued {
+            reply_to: 4,
+            thread_id: "t".into(),
+            text: "see [image-1]".into(),
+            images: vec![ImageAttachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1) }],
+        });
         roundtrip(ServerMessage::Update { reply_to: 9, version: Some("0.0.11".into()) });
         roundtrip(ServerMessage::Error { reply_to: Some(4), message: "boom".into() });
         roundtrip(ServerMessage::Entry { thread_id: "t".into(), entry: e });

@@ -366,7 +366,7 @@ mod tests {
     use crate::session::Prompt;
     use crate::testing::{Does, Script, Step, call, line, prompt, session, session_with, text};
     use dirigent_protocol::transcript::Notice;
-    use dirigent_protocol::{Notify, PromptMode};
+    use dirigent_protocol::{ImageAttachment, Notify, PromptMode};
     use serde_json::json;
 
     fn bash(id: &str, command: &str) -> Block {
@@ -441,12 +441,73 @@ mod tests {
             .unwrap()
             .iter()
             .filter_map(|o| match o {
-                Out::Event(Event::Queue { steering, follow_up }) => Some(format!("queue: {} {}", steering.len(), follow_up.len())),
+                Out::Event(Event::Queue { steering, follow_up, .. }) => Some(format!("queue: {} {}", steering.len(), follow_up.len())),
                 Out::Entry(entry) if matches!(entry.body, Body::User { .. }) => Some(line(entry)),
                 _ => None,
             })
             .collect();
         assert_eq!(order, ["user: go", "queue: 0 1", "queue: 1 1", "queue: 0 1", "user: this way", "queue: 0 0", "user: and then?"]);
+    }
+
+    #[tokio::test]
+    async fn the_user_takes_back_drops_or_steers_what_waits_until_it_leaves_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = Script::new(vec![Step::Say(vec![bash("c1", "sleep 1")]), Step::Say(vec![text("steered")])]);
+        let (host, session) = session(dir.path(), script);
+        session.prompt(prompt("go")).await.unwrap();
+        host.until(|outs| outs.iter().any(|o| matches!(o, Out::Event(Event::ToolStart { .. })))).await;
+        let image = ImageAttachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1) };
+        let edit = Prompt { mode: Some(PromptMode::FollowUp), images: vec![image.clone()], ..prompt("see [image-1]") };
+        session.prompt(edit).await.unwrap();
+        for (mode, text) in [
+            (PromptMode::FollowUp, "drop"),
+            (PromptMode::FollowUp, "steer"),
+            (PromptMode::FollowUp, "twin"),
+            (PromptMode::Steer, "by text"),
+            (PromptMode::Steer, "twin"),
+        ] {
+            session.prompt(Prompt { mode: Some(mode), ..prompt(text) }).await.unwrap();
+        }
+        let queue = |outs: &[Out]| {
+            outs.iter().rev().find_map(|o| match o {
+                Out::Event(Event::Queue { steering, follow_up, ids }) => Some((steering.clone(), follow_up.clone(), ids.clone())),
+                _ => None,
+            })
+        };
+        host.until(|outs| queue(outs).is_some_and(|(steering, _, _)| steering.len() == 2)).await;
+        let (steering, follow_up, ids) = queue(&host.outs.lock().unwrap()).unwrap();
+        assert_eq!(
+            (steering, follow_up),
+            (vec!["by text".to_owned(), "twin".into()], vec!["see [image-1]".into(), "drop".into(), "steer".into(), "twin".into()])
+        );
+        let [_, twin_steer, image_follow_up, drop, steer, twin_follow_up] = ids.try_into().unwrap();
+
+        assert_eq!(session.take_queued(&image_follow_up), Some(("see [image-1]".into(), vec![image])));
+        assert_eq!(session.take_queued(&image_follow_up), None);
+        assert!(session.take_queued(&drop).is_some());
+        assert!(session.cancel_queued("by text"));
+        assert_eq!(session.take_queued(&twin_follow_up), Some(("twin".into(), vec![])));
+        assert!(session.steer_queued(&steer));
+        assert!(!session.steer_queued(&drop));
+        let steered = (vec!["twin".to_owned(), "steer".into()], vec![], vec![twin_steer.clone(), steer.clone()]);
+        host.until(|outs| queue(outs).is_some_and(|q| q == steered)).await;
+        let sent = |outs: &[Out]| outs.iter().filter(|o| matches!(o, Out::Event(Event::Queue { .. }))).count();
+        let before = sent(&host.outs.lock().unwrap());
+        session.resend_queue();
+        host.until(|outs| sent(outs) == before + 1 && queue(outs).is_some_and(|q| q == steered)).await;
+        host.settled(1).await;
+        assert!(!session.steer_queued(&steer) && session.take_queued(&twin_steer).is_none());
+        assert_eq!(
+            host.transcript(),
+            [
+                "user: go",
+                r#"assistant: bash({"command":"sleep 1"})"#,
+                "result: (no output)",
+                "user: twin",
+                "user: steer",
+                "assistant: steered"
+            ]
+        );
     }
 
     #[tokio::test]

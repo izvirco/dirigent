@@ -69,7 +69,9 @@ Host (service)                          dirigent_agent
   (`Assistant::api`), and only when signed.
 - Steers go in after the current tool calls, all that are queued at once; follow-ups once
   the model would stop. Notices (a job ended, a sub-agent ended, the user's answers) ride
-  the same queues and start a run when the model is idle.
+  the same queues and start a run when the model is idle. Until the model has one, the
+  user can take back, drop or steer a queued message of theirs, by the id `Event::Queue`
+  gives it.
 - Abort cancels a `CancellationToken`: the request ends with what it had (`Stop::Aborted`),
   tools end what they started.
 - A failed request is retried when the proxy says it is worth it (`Failure::Transient`);

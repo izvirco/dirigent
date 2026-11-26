@@ -1,4 +1,4 @@
-use crate::app::{ArchiveAt, AskForm, Blob, Dirigent, Menu, OpenThread, Pane, PanelPart, Resize, Target};
+use crate::app::{ArchiveAt, AskForm, Blob, Dirigent, Menu, OpenThread, Pane, PanelPart, QueuedAction, Resize, Target};
 use crate::icons::icon;
 use crate::link_menu;
 use crate::lists::{Via, breadcrumb, header};
@@ -9,7 +9,7 @@ use crate::ruler;
 use crate::select::{Doc, Keys};
 use crate::theme::{self, Fonts, Status, dollars, kilo, text, u};
 use crate::titlebar;
-use crate::view::{Item, Stats, Step, ToolCall, Work, split_image_refs};
+use crate::view::{Echo, Item, Pending, Stats, Step, ToolCall, Work, split_image_refs};
 use crate::visual::{Picture, Visuals};
 use crate::working;
 use dirigent_protocol::transcript::{Body, Stop};
@@ -1318,9 +1318,9 @@ pub fn render_item(this: &mut Dirigent, ix: usize, cx: &mut Context<Dirigent>) -
             });
         }
     } else {
-        let echo = |mode| t.streaming.echo.iter().filter(move |(_, m)| *m == mode).map(|(text, _)| text.as_str()).collect::<Vec<_>>();
-        for text in echo(PromptMode::Prompt) {
-            col = col.child(user_bubble(text, &[], blobs, TAIL, t, bubble, false, &fonts, keys, cx));
+        let echo = |mode| t.streaming.echo.iter().filter(move |e| e.mode == mode);
+        for e in echo(PromptMode::Prompt) {
+            col = col.child(user_bubble(&e.text, &[], blobs, TAIL, t, bubble, false, &fonts, keys, cx));
         }
         if let Some((key, work)) = live_work(this) {
             col = col.child(work_block(&work, key, true, busy, t, bubble, blobs, now, &fonts, keys, cx));
@@ -1328,13 +1328,14 @@ pub fn render_item(this: &mut Dirigent, ix: usize, cx: &mut Context<Dirigent>) -
                 col = col.child(reply_block(text, TAIL, t, blobs, &fonts, keys, cx));
             }
             for (six, step) in work.steps.iter().enumerate() {
-                if let Step::Steer { text, images, queued: true } = step {
-                    col = col.child(steer_bubble(text, images, (key, six), true, t, bubble, blobs, &fonts, keys, cx));
+                if let Step::Steer { text, images, pending: Some(pending) } = step {
+                    col = col.child(steer_bubble(text, images, (key, six), Some(pending), bubble, blobs, &fonts, keys, cx));
                 }
             }
         }
-        for text in echo(PromptMode::FollowUp) {
-            col = col.child(user_bubble(text, &[], blobs, TAIL, t, bubble, false, &fonts, keys, cx));
+        for e in echo(PromptMode::FollowUp) {
+            let body = markdown::render(split_image_refs(&e.text).0, &fonts.mono, keys, None, None, None, &[]);
+            col = col.child(labelled_bubble("follow-up", true, Some(e), bubble, &fonts, cx).child(body));
         }
         col = col.pb_6();
     }
@@ -1658,8 +1659,8 @@ fn work_block(
         .iter()
         .enumerate()
         .filter_map(|(six, s)| match s {
-            Step::Steer { text, images, queued: false } => {
-                Some(steer_bubble(text, images, (key, six), false, t, bubble, blobs, fonts, keys, cx))
+            Step::Steer { text, images, pending: None } => {
+                Some(steer_bubble(text, images, (key, six), None, bubble, blobs, fonts, keys, cx))
             }
             _ => None,
         })
@@ -1681,8 +1682,7 @@ fn steer_bubble(
     text: &str,
     images: &[String],
     key: (usize, usize),
-    pending: bool,
-    t: &OpenThread,
+    pending: Option<&Pending>,
     bubble: u32,
     blobs: &HashMap<String, Blob>,
     fonts: &Fonts,
@@ -1690,22 +1690,20 @@ fn steer_bubble(
     cx: &mut Context<Dirigent>,
 ) -> Div {
     let (body, refs) = split_image_refs(text);
-    let cancelable = pending && t.streaming.queued_steers().any(|s| s == text);
-    let cancel = cancelable.then(|| {
-        let text = text.to_owned();
-        div()
-            .id(ElementId::Name(format!("steer-cancel/{}", gpui::hash(&text)).into()))
-            .cursor_pointer()
-            .text_color(rgba(theme::t().fg_2))
-            .hover(|d| d.text_color(rgba(theme::t().error)))
-            .opacity(0.)
-            .group_hover("msg", |d| d.opacity(1.))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.cancel_queued(text.clone(), cx);
-            }))
-            .child("cancel")
-    });
+    let queued = if let Some(Pending::Queued(e)) = pending { Some(e) } else { None };
+    labelled_bubble("steer", pending.is_some(), queued, bubble, fonts, cx)
+        .child(markdown::render(body, &fonts.mono, keys, None, None, None, &image_links(body, &refs, images)))
+        .children(thumbs(images, blobs, |i| ElementId::NamedInteger("steer-img".into(), step_id_n(key) << 8 | i as u64), cx))
+}
+
+fn labelled_bubble(
+    kind: &'static str,
+    pending: bool,
+    queued: Option<&Echo>,
+    bubble: u32,
+    fonts: &Fonts,
+    cx: &mut Context<Dirigent>,
+) -> Div {
     let label = div()
         .flex()
         .flex_row()
@@ -1714,13 +1712,11 @@ fn steer_bubble(
         .mb_1()
         .text_size(text::xs())
         .line_height(u(14.))
-        .child(div().text_color(rgba(theme::t().accent_ink)).child("steer"))
+        .child(div().text_color(rgba(theme::t().accent_ink)).child(kind))
+        .when(pending, |d| d.child(div().text_color(rgba(theme::t().fg_2)).child("pending")))
         .child(div().flex_1())
-        .children(cancel)
-        .when(pending, |d| d.child(div().text_color(rgba(theme::t().fg_2)).child("pending")));
+        .children(queued.map(|e| queued_actions(e, cx)));
     div()
-        .group("msg")
-        .relative()
         .mx(u(-BUBBLE_PAD))
         .my_2()
         .px(u(BUBBLE_PAD))
@@ -1732,13 +1728,33 @@ fn steer_bubble(
         .text_size(text::lg())
         .line_height(u(22.))
         .child(label)
-        .child(markdown::render(body, &fonts.mono, keys, None, None, None, &image_links(body, &refs, images)))
-        .children(thumbs(images, blobs, |i| ElementId::NamedInteger("steer-img".into(), step_id_n(key) << 8 | i as u64), cx))
 }
 
-fn steer_row(key: (usize, usize), text: &str, queued: bool, t: &OpenThread, keys: &mut Keys, cx: &mut Context<Dirigent>) -> Div {
-    let cancel = (queued && t.streaming.queued_steers().any(|s| s == text)).then(|| {
-        let text = text.to_owned();
+fn queued_actions(e: &Echo, cx: &mut Context<Dirigent>) -> Div {
+    let key = e.queued.clone().unwrap_or_else(|| gpui::hash(&e.text).to_string());
+    let action = |name: &'static str, action: QueuedAction, hover: u32| {
+        let e = e.clone();
+        div()
+            .id(ElementId::Name(format!("queued/{key}/{name}").into()))
+            .cursor_pointer()
+            .text_color(rgba(theme::t().fg_1))
+            .hover(move |d| d.text_color(rgba(hover)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.act_on_queued(&e, action, cx);
+            }))
+            .child(name)
+    };
+    let t = theme::t();
+    let edit = e.queued.is_some().then(|| action("edit", QueuedAction::Edit, t.fg));
+    let steer = (e.queued.is_some() && e.mode == PromptMode::FollowUp).then(|| action("steer now", QueuedAction::Steer, t.fg));
+    let remove = action("remove", QueuedAction::Remove, t.error);
+    div().flex().flex_row().gap_3().children(edit).children(steer).child(remove)
+}
+
+fn steer_row(key: (usize, usize), text: &str, pending: Option<&Pending>, keys: &mut Keys, cx: &mut Context<Dirigent>) -> Div {
+    let remove = if let Some(Pending::Queued(e)) = pending { Some(e.clone()) } else { None };
+    let remove = remove.map(|e| {
         div()
             .id(ElementId::NamedInteger(SharedString::from("steer-cancel"), step_id_n(key)))
             .flex_shrink_0()
@@ -1749,9 +1765,9 @@ fn steer_row(key: (usize, usize), text: &str, queued: bool, t: &OpenThread, keys
             .group_hover("steer", |d| d.opacity(1.))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.cancel_queued(text.clone(), cx);
+                this.act_on_queued(&e, QueuedAction::Remove, cx);
             }))
-            .child("cancel")
+            .child("remove")
     });
     div()
         .group("steer")
@@ -1763,8 +1779,8 @@ fn steer_row(key: (usize, usize), text: &str, queued: bool, t: &OpenThread, keys
         .line_height(u(19.))
         .child(div().flex_shrink_0().text_color(rgba(theme::t().accent_ink)).child("steer"))
         .child(div().flex_1().min_w_0().text_color(rgba(theme::t().fg_1)).child(keys.plain(split_image_refs(text).0.to_owned())))
-        .children(cancel)
-        .when(queued, |d| d.child(div().flex_shrink_0().text_color(rgba(theme::t().fg_2)).child("queued")))
+        .children(remove)
+        .when(pending.is_some(), |d| d.child(div().flex_shrink_0().text_color(rgba(theme::t().fg_2)).child("queued")))
 }
 
 fn work_line(w: &Work, key: usize, live: bool, busy: Option<String>, t: &OpenThread, now: i64, cx: &mut Context<Dirigent>) -> AnyElement {
@@ -1863,7 +1879,7 @@ pub fn render_step(this: &mut Dirigent, work: &Work, live: bool, six: usize, cx:
             div().py_0p5().text_color(rgba(theme::t().fg)).child(body).into_any()
         }
         Step::Tool(call) => render_tool(call, (key, six), t, blobs, this.clock, keys, cx),
-        Step::Steer { text, queued, .. } => steer_row((key, six), text, *queued, t, keys, cx).into_any(),
+        Step::Steer { text, pending, .. } => steer_row((key, six), text, pending.as_ref(), keys, cx).into_any(),
         Step::Child { thread_id, text } => child_line(format!("log-child/{key}/{six}"), &t.host, thread_id, text, cx),
         Step::CacheMiss(text) => div()
             .h(u(ROW_H))
