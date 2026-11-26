@@ -916,7 +916,11 @@ mod tests {
         assert_eq!(driver, wanted, "the driver's tools: were some renamed?");
         assert_eq!(session.mcp.namespace("mcp__private_screen").unwrap().instructions, Some(private_guide(&screen_dir)));
 
-        assert!(transcript[4].starts_with("result: ✅ Sent screen-absolute click at (160,120)"), "{}", transcript[4]);
+        assert!(
+            transcript[4].starts_with("result: Sent, effect not verified: Sent screen-absolute click at (160,120)"),
+            "{}",
+            transcript[4]
+        );
         assert_eq!(transcript[6], "result: Typed text into the focused desktop application.");
         assert!(transcript[8].starts_with("result: (image) ✅ Desktop screenshot 640x480"), "{}", transcript[8]);
         let steps: Vec<Screen> =

@@ -57,10 +57,10 @@ let
 
   cuaDriver = stdenvNoCC.mkDerivation rec {
     pname = "cua-driver";
-    version = "0.51.3";
+    version = "0.62.1";
     src = fetchurl {
       url = "https://github.com/trycua/cua/releases/download/cua-driver-rs-v${version}/cua-driver-rs-${version}-linux-x86_64-binary.tar.gz";
-      hash = "sha256-BERm9l2zl2+h7zAqNCfqEtXU7dlpJjeI0vwW15O5Xd4=";
+      hash = "sha256-KQD5hg9i6dlZlCQ/aGlfsI2TCADR5wRcpdmMFgI2McA=";
     };
     # The archive has no directory of its own.
     sourceRoot = ".";

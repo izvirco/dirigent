@@ -155,7 +155,8 @@ sha256 and fetches its license; the version and hashes are pinned there, and `ni
 same version for the nix packages and the dev shell: bump both together. The driver moves
 fast and drops things on dated notices, so an update is a release to try, not a number to raise: `testing.md` has
 how. A private screen offers a named few of its tools and a guide of ours in the place of its own (`PRIVATE_TOOLS`,
-`private_guide` in `computer.rs`), both written against the pinned version: read them against a new one. The agent
+`private_guide` in `computer.rs`), and the thread's panel shows the screen from the driver's recording and screenshots
+(`Recorder`, `Recording`). All three are written against the pinned version: read them against a new one. The agent
 looks for the driver next to its own executable, then on PATH (macOS, a dev checkout: the dev shell has it); a
 machine without one that starts (`cua-driver --version`) has no computer use, and the agent that asks is told
 why. On macOS that is the user's own install
