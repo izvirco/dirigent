@@ -52,7 +52,7 @@ let
   cargoDeps = rustPlatform.fetchCargoVendor {
     name = "dirigent";
     inherit src;
-    hash = "sha256-VXseURPLHECxlSEDo2MVcK4LlbTHFgpkEey/so+lw9U=";
+    hash = "sha256-FvIcv1ZlsstJyY7eKLxy6JBAhk4atlSgWFVaQXhQ5Kc=";
   };
 
   cuaDriver = stdenvNoCC.mkDerivation rec {
