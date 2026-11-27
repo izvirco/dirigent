@@ -87,7 +87,12 @@ Host (service)                          dirigent_agent
   there. A job's end is a notice.
 - An MCP server's tools are tools like the others. Those of a server set to reach the model
   through codemode are left out of what the model is told while the thread has codemode
-  (`ToolSpec::deferred`), and a script calls them.
+  (`ToolSpec::deferred`), and a script calls them. A session connects to a server when it
+  needs its tools: before a request that declares them, or when a script names the server
+  (`describeNamespace`, a call of one of its tools). A failure goes to what needed the
+  tools, never to the user: a script's call rejects with the reason, and a request goes
+  without them, its system prompt saying why. Settings › MCP servers is where the user sees
+  a server's state.
 
 ## Storage (the service's)
 

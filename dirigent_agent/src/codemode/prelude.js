@@ -170,38 +170,79 @@ export default function prelude(host, toolsJson, storeJson, outOfMemory) {
     }
   }
 
+  const ask = (send) =>
+    new Promise((resolve, reject) => {
+      const id = nextId++;
+      pending.set(id, { resolve, reject });
+      send(id);
+    });
+
   const tools = Object.create(null);
-  const allTools = [];
+  const connected = new Map();
+  const has = (key) => key in tools || connected.has(key);
   const entries = new Map();
-  for (const { name, jsName, description } of parse(toolsJson)) {
-    const call = (args) =>
-      new Promise((resolve, reject) => {
+  const toolNames = [];
+
+  function add(list, set) {
+    const added = [];
+    for (const { name, jsName, description } of list) {
+      const call = (args) => {
         let json;
         try {
           json = args === undefined ? undefined : toJson(args);
         } catch (error) {
-          reject(error);
-          return;
+          return Promise.reject(error);
         }
-        const id = nextId++;
-        pending.set(id, { resolve, reject });
-        host.call(id, name, json);
-      });
-    const callName = !(jsName in tools) ? jsName : name;
-    if (callName in tools) continue;
-    const entry = Object.freeze({ name: callName, description });
-    allTools.push(entry);
-    for (const key of [callName, name]) {
-      if (key in tools) continue;
-      tools[key] = call;
-      entries.set(key, entry);
+        return ask((id) => host.call(id, name, json));
+      };
+      const callName = !has(jsName) ? jsName : name;
+      if (has(callName)) continue;
+      const entry = Object.freeze({ name: callName, description });
+      added.push(entry);
+      toolNames.push(callName);
+      for (const key of [callName, name]) {
+        if (has(key)) continue;
+        set(key, call);
+        entries.set(key, entry);
+      }
     }
+    return added;
   }
+
+  const allTools = add(parse(toolsJson), (key, call) => (tools[key] = call));
   Object.freeze(tools);
   Object.freeze(allTools);
 
+  async function connect(name) {
+    const added = await ask((id) => host.connect(id, wellFormed(name)));
+    add(added, (key, call) => connected.set(key, call));
+  }
+
   const comparable = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
-  const toolNames = allTools.map((tool) => tool.name);
+  function missing(property) {
+    const wanted = comparable(property);
+    const exact = toolNames.filter((name) => comparable(name) === wanted);
+    const close =
+      exact.length > 0
+        ? exact
+        : toolNames.filter(
+            (name) =>
+              wanted && (comparable(name).includes(wanted) || wanted.includes(comparable(name))),
+          );
+    let message = "tools." + property + " does not exist.";
+    if (close.length > 0)
+      message +=
+        " Did you mean " +
+        close
+          .slice(0, 5)
+          .map((name) => "tools." + name)
+          .join(", ") +
+        "?";
+    else if (toolNames.length <= 20) message += " Available: " + toolNames.join(", ") + ".";
+    message += " ALL_TOOLS lists every tool; searchTools(query) finds tools by topic.";
+    return new TypeError(message);
+  }
+
   const toolsProxy = new Proxy(tools, {
     get(object, property, receiver) {
       if (
@@ -213,27 +254,15 @@ export default function prelude(host, toolsJson, storeJson, outOfMemory) {
       ) {
         return Reflect.get(object, property, receiver);
       }
-      const wanted = comparable(property);
-      const exact = toolNames.filter((name) => comparable(name) === wanted);
-      const close =
-        exact.length > 0
-          ? exact
-          : toolNames.filter(
-              (name) =>
-                wanted && (comparable(name).includes(wanted) || wanted.includes(comparable(name))),
-            );
-      let message = "tools." + property + " does not exist.";
-      if (close.length > 0)
-        message +=
-          " Did you mean " +
-          close
-            .slice(0, 5)
-            .map((name) => "tools." + name)
-            .join(", ") +
-          "?";
-      else if (toolNames.length <= 20) message += " Available: " + toolNames.join(", ") + ".";
-      message += " ALL_TOOLS lists every tool; searchTools(query) finds tools by topic.";
-      throw new TypeError(message);
+      if (connected.has(property)) return connected.get(property);
+      if (property.startsWith("mcp__")) {
+        return async (args) => {
+          await connect(property);
+          if (!connected.has(property)) throw missing(property);
+          return connected.get(property)(args);
+        };
+      }
+      throw missing(property);
     },
   });
 
@@ -246,6 +275,8 @@ export default function prelude(host, toolsJson, storeJson, outOfMemory) {
     const namespace = options?.namespace ?? undefined;
     if (namespace !== undefined && typeof namespace !== "string")
       throw new TypeError("searchTools() namespace must be a string");
+    if (namespace !== undefined && host.namespace(wellFormed(namespace)) === undefined)
+      await connect(namespace);
     const names = parse(
       host.search(
         wellFormed(query),
@@ -258,13 +289,18 @@ export default function prelude(host, toolsJson, storeJson, outOfMemory) {
 
   async function describeTool(name) {
     if (typeof name !== "string") throw new TypeError("describeTool() expects a tool name");
+    if (!entries.has(name) && name.startsWith("mcp__")) await connect(name);
     return entries.get(name)?.description;
   }
 
   async function describeNamespace(name) {
     if (typeof name !== "string")
       throw new TypeError("describeNamespace() expects a namespace name");
-    const json = host.namespace(wellFormed(name));
+    let json = host.namespace(wellFormed(name));
+    if (json === undefined) {
+      await connect(name);
+      json = host.namespace(wellFormed(name));
+    }
     return json === undefined ? undefined : parse(json);
   }
 

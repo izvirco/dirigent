@@ -57,11 +57,6 @@ pub struct Prompt {
     pub edit: Option<String>,
 }
 
-pub(crate) enum ServersFor {
-    Request,
-    Script,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Queued {
     User { id: String, text: String, images: Vec<ImageAttachment>, content: Vec<Block> },
@@ -155,11 +150,7 @@ impl Session {
             run: None,
         };
         let nix = !cfg!(windows) && cwd.join("flake.nix").exists();
-        let warn = {
-            let (out, id) = (env.out.clone(), thread.id.clone());
-            move |message| drop(out.send((id.clone(), Out::Event(Event::Warning { message }))))
-        };
-        let mcp = Servers::start(dirs, &cwd, warn);
+        let mcp = Servers::start(dirs, &cwd);
         let session = Arc::new_cyclic(|this: &Weak<Session>| {
             let mut tools: Vec<Arc<dyn Tool>> = vec![
                 Arc::new(Read::new(env.clone())),
@@ -249,13 +240,16 @@ impl Session {
         }
     }
 
-    pub(crate) async fn servers_ready(&self, servers_for: ServersFor) {
-        let direct_only = matches!(servers_for, ServersFor::Request) && self.is_on(CODEMODE);
-        self.mcp.ready(direct_only, SERVERS_WAIT).await;
+    pub(crate) async fn servers_ready(&self) {
+        self.mcp.ready(self.is_on(CODEMODE), SERVERS_WAIT).await;
     }
 
     pub(crate) fn scripted_servers(&self) -> &[(String, Option<String>)] {
         if self.is_on(CODEMODE) { self.mcp.scripted() } else { &[] }
+    }
+
+    pub(crate) fn unconnected_servers(&self) -> Vec<String> {
+        self.mcp.unconnected(self.is_on(CODEMODE))
     }
 
     pub(crate) fn declared(&self) -> Vec<ToolSpec> {
@@ -659,6 +653,13 @@ impl ScriptHost for Scripts {
 
     fn namespace(&self, name: &str) -> Option<Namespace> {
         self.0.upgrade()?.mcp.namespace(name)
+    }
+
+    async fn connect(&self, name: &str) -> Result<Option<(Namespace, Vec<ToolSpec>)>, String> {
+        let session = self.0.upgrade().ok_or("the thread was unloaded")?;
+        let Some(group) = session.mcp.connect(name, SERVERS_WAIT).await? else { return Ok(None) };
+        let tools = session.mcp.tools().iter().map(|tool| tool.spec()).filter(|spec| spec.namespace.as_ref() == Some(&group)).collect();
+        Ok(session.mcp.namespace(&group).map(|namespace| (namespace, tools)))
     }
 
     fn stored(&self) -> BTreeMap<String, serde_json::Value> {

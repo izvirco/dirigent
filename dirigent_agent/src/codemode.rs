@@ -31,6 +31,11 @@ pub trait ScriptHost: Send + Sync {
 
     fn namespace(&self, name: &str) -> Option<Namespace>;
 
+    /// Connect the MCP server a script names, by its own name, its tools' group or one of
+    /// its tools' names: its group and its tools. `None`: no server goes by that name.
+    /// `Err` says why it can't be used.
+    async fn connect(&self, name: &str) -> Result<Option<(Namespace, Vec<ToolSpec>)>, String>;
+
     /// The values earlier scripts kept with `store()`, as of this branch of the thread.
     fn stored(&self) -> BTreeMap<String, Value>;
 
@@ -135,6 +140,7 @@ impl Codemode {
         tokio::pin!(deadline);
         let nested = Call { id: call.id.clone(), cancel: call.cancel.child_token(), script: true };
         let mut running: JoinSet<SettledCall> = JoinSet::new();
+        let mut connecting = JoinSet::new();
         let mut calls: Vec<(String, &str)> = vec![];
         let mut items = vec![];
         let end = loop {
@@ -159,6 +165,10 @@ impl Codemode {
                             SettledCall { id, index, failed: output.is_error, result: script_value(&name, output) }
                         });
                     }
+                    Some(Event::Connect { id, name }) => {
+                        let host = self.host.clone();
+                        connecting.spawn(async move { (id, host.connect(&name).await) });
+                    }
                     Some(Event::Done(Ok(writes))) => break parse_writes(&writes).map(|(stored, refused)| {
                         items.extend(refused.into_iter().map(Item::Console));
                         stored
@@ -173,6 +183,10 @@ impl Codemode {
                         vm.settle(id, result);
                     }
                     Err(error) => break Err(format!("Script sandbox failed: a tool call broke off: {error}")),
+                },
+                Some(connected) = connecting.join_next() => match connected {
+                    Ok((id, connected)) => vm.connected(id, connected),
+                    Err(error) => break Err(format!("Script sandbox failed: connecting to an MCP server broke off: {error}")),
                 },
             }
         };

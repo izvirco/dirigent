@@ -41,12 +41,6 @@ fn tool(servers: &Servers, name: &str) -> Arc<dyn Tool> {
     servers.tools().into_iter().find(|tool| tool.spec().name == name).unwrap_or_else(|| panic!("no tool {name} among {:?}", names(servers)))
 }
 
-fn warnings() -> (Arc<Mutex<Vec<String>>>, impl Fn(String) + Send + Sync + 'static) {
-    let warned = Arc::new(Mutex::new(vec![]));
-    let collect = warned.clone();
-    (warned, move |warning| collect.lock().unwrap().push(warning))
-}
-
 const SOON: Duration = Duration::from_secs(20);
 
 #[cfg(unix)]
@@ -103,7 +97,7 @@ async fn a_session_has_the_tools_of_its_commands() {
         env: [("GREETING".to_owned(), "hello".to_owned())].into(),
         cwd: Some("sub".into()),
         description: Some(" Files. ".into()),
-        ..sh(STDIO_SERVER)
+        ..sh(&format!("touch started\n{STDIO_SERVER}"))
     };
     let entries = [
         ("files", files),
@@ -114,12 +108,17 @@ async fn a_session_has_the_tools_of_its_commands() {
         ("neither", Server::default()),
     ];
     let dirs = dirs(&tmp, entries);
-    let (warned, warn) = warnings();
-    let servers = Servers::start(&dirs, tmp.path(), warn);
-    assert!(servers.tools().is_empty(), "nothing waits for the servers");
-    servers.ready(false, SOON).await;
+    let servers = Servers::start(&dirs, tmp.path());
+    servers.ready(true, SOON).await;
+    assert_eq!(names(&servers), ["mcp__direct__echo", "mcp__direct__where_am_i"], "a request connects the servers it declares");
+    assert!(!tmp.path().join("sub/started").exists());
 
+    assert_eq!(servers.connect("files", SOON).await, Ok(Some("mcp__files".into())));
+    assert!(tmp.path().join("sub/started").exists());
     assert_eq!(names(&servers), ["mcp__direct__echo", "mcp__direct__where_am_i", "mcp__files__echo", "mcp__files__where_am_i"]);
+    for name in ["mcp__files", "mcp__files__echo", "mcp__direct__where_am_i"] {
+        assert!(servers.connect(name, SOON).await.unwrap().is_some_and(|group| name.starts_with(&group)), "{name}");
+    }
     let spec = tool(&servers, "mcp__files__echo").spec();
     assert_eq!((spec.description.as_str(), spec.namespace.as_deref(), spec.deferred), ("Say it back.\nTwice.", Some("mcp__files"), true));
     assert_eq!(spec.input, json!({"type": "object", "properties": {"text": {"type": "string"}}}));
@@ -137,20 +136,19 @@ async fn a_session_has_the_tools_of_its_commands() {
     assert!(scripted.contains(&"mcp__files") && scripted.contains(&"mcp__broken"), "{scripted:?}");
     assert!(!scripted.iter().any(|name| ["mcp__direct", "mcp__off", "mcp__neither"].contains(name)), "{scripted:?}");
 
-    let mut warned = warned.lock().unwrap().clone();
-    warned.sort();
-    assert_eq!(
-        warned[0],
-        "An MCP server is skipped: server \"neither\" needs either \"command\" (stdio) or \"url\" (streamable HTTP) (Settings › MCP servers)"
-    );
-    assert_eq!(warned[1], "MCP server \"broken\" failed to connect: The connection to the server closed\nno license");
+    let broken = "MCP server \"broken\" failed to connect: The connection to the server closed\nno license".to_owned();
+    assert_eq!(servers.connect("mcp__broken__echo", SOON).await, Err(broken.clone()));
+    let missing = servers.connect("missing", SOON).await.unwrap_err();
     assert!(
-        warned[2].starts_with("MCP server \"missing\" failed to connect: Couldn't run `no-such-mcp-server`: ")
-            && warned[2].ends_with("on the host's PATH?)"),
-        "{}",
-        warned[2]
+        missing.starts_with("MCP server \"missing\" failed to connect: Couldn't run `no-such-mcp-server`: ")
+            && missing.ends_with("on the host's PATH?)"),
+        "{missing}"
     );
-    assert_eq!(warned.len(), 3);
+    for unknown in ["off", "neither", "nope", "mcp__files_x"] {
+        assert_eq!(servers.connect(unknown, SOON).await, Ok(None), "{unknown}");
+    }
+    assert!(servers.unconnected(true).is_empty());
+    assert_eq!(servers.unconnected(false), [broken, missing]);
 
     let said = tool(&servers, "mcp__files__where_am_i").call(json!({}), &call()).await.unwrap().as_text();
     let (said, pid) = said.split_once(", pid ").unwrap();
@@ -172,12 +170,34 @@ async fn a_session_has_the_tools_of_its_commands() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_server_is_one_attempt_at_a_time_that_outlives_who_waited_for_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let starts = tmp.path().join("starts");
+    let fails_once_then_is_slow =
+        format!("echo >> {}\n[ -e tried ] || {{ touch tried; sleep 0.3; exit 3; }}\nsleep 1\n{STDIO_SERVER}", starts.display());
+    let servers = Servers::start(&dirs(&tmp, [("flaky", sh(&fails_once_then_is_slow))]), tmp.path());
+    let started = || std::fs::read_to_string(&starts).unwrap_or_default().lines().count();
+
+    let failed = futures_util::future::join_all((0..3).map(|_| servers.connect("flaky", SOON))).await;
+    let closed = Err("MCP server \"flaky\" failed to connect: The connection to the server closed".to_owned());
+    assert_eq!(failed, [closed.clone(), closed.clone(), closed], "{} starts", started());
+    assert_eq!(started(), 1);
+
+    let gave_up = servers.connect("flaky", Duration::from_millis(100)).await;
+    assert_eq!(gave_up, Err("MCP server \"flaky\" is still connecting after 100ms: ask again in a while".to_owned()));
+    assert_eq!(servers.connect("flaky", SOON).await, Ok(Some("mcp__flaky".to_owned())));
+    assert_eq!(started(), 2);
+    servers.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn a_server_that_gives_ids_back_as_strings_is_understood() {
     let tmp = tempfile::tempdir().unwrap();
     let quoting = STDIO_SERVER.replace(r#""id":%s,"#, r#""id":"%s","#);
     assert_ne!(quoting, STDIO_SERVER);
     let dirs = dirs(&tmp, [("quotes", Server { exposure: Exposure::Direct, timeout: Some(2), ..sh(&quoting) })]);
-    let servers = Servers::start(&dirs, tmp.path(), |warning| panic!("{warning}"));
+    let servers = Servers::start(&dirs, tmp.path());
     servers.ready(false, SOON).await;
     let said = tool(&servers, "mcp__quotes__echo").call(json!({"text": "hi"}), &call()).await.unwrap().as_text();
     assert_eq!(said, "echo");
@@ -210,7 +230,7 @@ impl Watch for Seen {
 async fn a_server_is_added_to_a_running_session_and_watched() {
     let tmp = tempfile::tempdir().unwrap();
     let dirs = dirs(&tmp, [("mine", sh(STDIO_SERVER))]);
-    let servers = Servers::start(&dirs, tmp.path(), |warning| panic!("{warning}"));
+    let servers = Servers::start(&dirs, tmp.path());
     let seen = Arc::new(Seen::default());
     let only = Some(vec!["where-am-i".into()]);
     let with = Added { only, instructions: Some("The guide.".into()), watch: Some(seen.clone()), ..Added::default() };
@@ -242,7 +262,7 @@ async fn a_server_is_added_to_a_running_session_and_watched() {
 #[tokio::test]
 async fn what_a_command_started_goes_with_it_unless_it_is_to_stay() {
     let tmp = tempfile::tempdir().unwrap();
-    let servers = Servers::start(&dirs(&tmp, []), tmp.path(), |warning| panic!("{warning}"));
+    let servers = Servers::start(&dirs(&tmp, []), tmp.path());
     servers.add("goes", starts_another(), Added::default()).await.unwrap();
     servers.add("stays", starts_another(), Added { leave_started: true, ..Added::default() }).await.unwrap();
     let started = async |server: &str| {
@@ -453,7 +473,7 @@ async fn an_http_server_answers_with_json_or_a_stream() {
     let fake = Fake::serve(false).await;
     let tmp = tempfile::tempdir().unwrap();
     let dirs = dirs(&tmp, [("web", Server { exposure: Exposure::Direct, timeout: Some(1), ..fake.server() })]);
-    let servers = Servers::start(&dirs, tmp.path(), |warning| panic!("{warning}"));
+    let servers = Servers::start(&dirs, tmp.path());
     servers.ready(true, SOON).await;
 
     assert_eq!(names(&servers), ["mcp__web__echo", "mcp__web__slow", "mcp__web__fail"]);
@@ -540,11 +560,11 @@ async fn an_http_server_is_signed_in_to_with_oauth() {
     let never = CancellationToken::new();
 
     assert_eq!((state().await, signed_in()), (McpState::NeedsAuth, false));
-    let (warned, warn) = warnings();
-    let servers = Servers::start(&dirs, tmp.path(), warn);
+    let servers = Servers::start(&dirs, tmp.path());
     servers.ready(false, SOON).await;
-    assert_eq!(*warned.lock().unwrap(), ["MCP server \"docs\" needs a sign-in: Settings › MCP servers has it."]);
     assert!(servers.tools().is_empty());
+    let needs_sign_in = Err("MCP server \"docs\" needs a sign-in: Settings › MCP servers has it.".to_owned());
+    assert_eq!(servers.connect("docs", SOON).await, needs_sign_in);
 
     let cancel = CancellationToken::new();
     let (gave_up, _) = tokio::join!(sign_in(&dirs, "docs", &Browser::Leaves, &cancel), async {
@@ -676,7 +696,7 @@ async fn settings_list_save_and_remove_the_files_servers() {
 async fn cua_driver_lists_its_tools() {
     let tmp = tempfile::tempdir().unwrap();
     let dirs = dirs(&tmp, []);
-    let servers = Servers::start(&dirs, tmp.path(), |warning| panic!("{warning}"));
+    let servers = Servers::start(&dirs, tmp.path());
     let env = [
         ("CUA_TELEMETRY_ENABLED", "0"),
         ("CUA_DRIVER_RS_UPDATE_CHECK", "0"),
@@ -703,10 +723,12 @@ async fn public_http_servers_answer() {
     let url = |url: &str| Server { url: Some(url.into()), ..Server::default() };
     let dirs = dirs(&tmp, [("deepwiki", url("https://mcp.deepwiki.com/mcp")), ("sentry", url("https://mcp.sentry.dev/mcp"))]);
     assert_eq!(check(&dirs, "sentry").await.unwrap().state, McpState::NeedsAuth);
-    let (warned, warn) = warnings();
-    let servers = Servers::start(&dirs, tmp.path(), warn);
+    let servers = Servers::start(&dirs, tmp.path());
     servers.ready(false, SOON).await;
-    assert_eq!(*warned.lock().unwrap(), ["MCP server \"sentry\" needs a sign-in: Settings › MCP servers has it."]);
+    assert_eq!(
+        servers.connect("sentry", SOON).await,
+        Err("MCP server \"sentry\" needs a sign-in: Settings › MCP servers has it.".to_owned())
+    );
     println!("deepwiki: {:?}", names(&servers));
     let structure = tool(&servers, "mcp__deepwiki__read_wiki_structure")
         .call(json!({"repoName": "modelcontextprotocol/rust-sdk"}), &call())
