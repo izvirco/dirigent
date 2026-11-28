@@ -9,13 +9,14 @@ use crate::tool::{Call, Content, Tool, ToolOutput, ToolSpec};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use futures_util::future::{self, BoxFuture, FutureExt, Shared};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const CONNECT_RETRIES: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
@@ -95,27 +96,31 @@ struct Inner {
     dirs: Dirs,
     cwd: PathBuf,
     scripted: Vec<(String, Option<String>)>,
-    warn: Box<dyn Fn(String) + Send + Sync>,
     servers: Mutex<BTreeMap<String, Entry>>,
     closed: AtomicBool,
 }
 
 struct Entry {
     connection: Arc<Connection>,
-    settled: watch::Receiver<bool>,
+    attempt: Option<Attempt>,
 }
 
+impl Entry {
+    fn declared(&self, direct_only: bool) -> bool {
+        !direct_only || self.connection.server.exposure == Exposure::Direct
+    }
+}
+
+type Attempt = Shared<BoxFuture<'static, Result<(), String>>>;
+
 impl Servers {
-    /// Start connecting to every enabled server of `agent.toml`, in the background (on
-    /// the tokio runtime this is called in): none holds the session up. `cwd` is the
-    /// thread's directory. `warn` gets a text for the user about each entry that can't be
-    /// used and each server that didn't connect (a sign-in it needs included), once.
-    pub fn start(dirs: &Dirs, cwd: &Path, warn: impl Fn(String) + Send + Sync + 'static) -> Self {
-        let warn: Box<dyn Fn(String) + Send + Sync> = Box::new(warn);
-        let configured = Config::load(dirs).map(|config| config.mcp).unwrap_or_else(|e| {
-            warn(format!("No MCP servers: {e:#}"));
-            BTreeMap::new()
-        });
+    /// The enabled servers of `agent.toml`, none of them connected yet: a server connects
+    /// when the session needs its tools, before a request that declares them (`ready`) or
+    /// when a script names it (`connect`). `cwd` is the thread's directory. An entry that
+    /// can't be used is left out: Settings › MCP servers says why, and an `agent.toml` that
+    /// doesn't read fails the run itself.
+    pub fn start(dirs: &Dirs, cwd: &Path) -> Self {
+        let configured = Config::load(dirs).map(|config| config.mcp).unwrap_or_default();
         let checked = config::checked(&configured);
         let description = |server: &Server| server.description.as_deref().map(str::trim).filter(|d| !d.is_empty()).map(str::to_owned);
         let scripted = checked
@@ -123,38 +128,17 @@ impl Servers {
             .filter(|(_, server, reach)| reach.is_ok() && server.enabled && server.exposure == Exposure::Codemode)
             .map(|(name, server, _)| (namespace(name), description(server)))
             .collect();
+        let servers = checked
+            .into_iter()
+            .filter(|(_, server, _)| server.enabled)
+            .filter_map(|(name, server, reach)| {
+                let connection = Connection::new(dirs, name, server.clone(), reach.ok()?, cwd, Added::default());
+                Some((name.to_owned(), Entry { connection, attempt: None }))
+            })
+            .collect();
         let inner =
-            Inner { dirs: dirs.clone(), cwd: cwd.to_owned(), scripted, warn, servers: Mutex::default(), closed: AtomicBool::new(false) };
-        let servers = Self { inner: Arc::new(inner) };
-        for (name, server, reach) in checked {
-            match reach {
-                Ok(reach) if server.enabled => servers.connect(name, server.clone(), reach),
-                Ok(_) => {}
-                Err(why) => (servers.inner.warn)(format!("An MCP server is skipped: {why} (Settings › MCP servers)")),
-            }
-        }
-        servers
-    }
-
-    fn connect(&self, name: &str, server: Server, reach: Reach) {
-        let connection = Connection::new(&self.inner.dirs, name, server, reach, &self.inner.cwd, Added::default());
-        let settled = self.connect_in_background(connection.clone());
-        self.inner.servers.lock().unwrap().insert(name.to_owned(), Entry { connection, settled });
-    }
-
-    fn connect_in_background(&self, connection: Arc<Connection>) -> watch::Receiver<bool> {
-        let (done, settled) = watch::channel(false);
-        let inner = Arc::downgrade(&self.inner);
-        tokio::spawn(async move {
-            if let Err(e) = connection.client().await
-                && let Some(inner) =
-                    inner.upgrade().filter(|_| !connection.warned.swap(true, Ordering::Relaxed) && !connection.shutdown.is_cancelled())
-            {
-                (inner.warn)(e.to_string());
-            }
-            let _ = done.send(true);
-        });
-        settled
+            Inner { dirs: dirs.clone(), cwd: cwd.to_owned(), scripted, servers: Mutex::new(servers), closed: AtomicBool::new(false) };
+        Self { inner: Arc::new(inner) }
     }
 
     /// The servers of `agent.toml` whose tools are scripts' alone in a thread with codemode
@@ -165,27 +149,51 @@ impl Servers {
         &self.inner.scripted
     }
 
-    /// Before a request, or a script: wait, at most `limit`, for the servers that are
-    /// still connecting. `direct_only`: only for those whose tools the model is always
-    /// told of (`Exposure::Direct`), which is all a request of a thread with codemode
-    /// needs; a script, and a thread without codemode, reach all. A server that waited for
-    /// a sign-in connects once there is one.
+    /// Before a request: connect the servers whose tools it declares, and wait for them at
+    /// most `limit` (a connection that takes longer goes on, for the next request).
+    /// `direct_only`: those the model is always told of (`Exposure::Direct`), all that a
+    /// thread with codemode declares; a thread without codemode declares every server. A
+    /// server is tried once a session, and again once there is a sign-in it waited for.
     pub async fn ready(&self, direct_only: bool, limit: Duration) {
         let mut waiting = vec![];
-        for entry in self.inner.servers.lock().unwrap().values_mut() {
-            if entry.connection.signed_in_since() {
-                entry.settled = self.connect_in_background(entry.connection.clone());
+        for entry in self.inner.servers.lock().unwrap().values_mut().filter(|entry| entry.declared(direct_only)) {
+            if entry.attempt.is_none() || entry.connection.signed_in_since() {
+                entry.attempt = Some(spawn_attempt(entry.connection.clone()));
             }
-            if !direct_only || entry.connection.server.exposure == Exposure::Direct {
-                waiting.push(entry.settled.clone());
-            }
+            waiting.extend(entry.attempt.clone());
         }
-        let all = async {
-            for mut settled in waiting {
-                let _ = settled.wait_for(|settled| *settled).await;
-            }
+        let _ = tokio::time::timeout(limit, future::join_all(waiting)).await;
+    }
+
+    /// Why each server a request declares (`direct_only` as `ready` takes it) didn't
+    /// connect: what the model is told of the tools it doesn't have.
+    pub fn unconnected(&self, direct_only: bool) -> Vec<String> {
+        let servers = self.inner.servers.lock().unwrap();
+        let declared = servers.values().filter(|entry| entry.declared(direct_only));
+        declared.filter_map(|entry| entry.attempt.as_ref()?.peek()?.clone().err()).collect()
+    }
+
+    /// Connect the server a script names, by its own name (`dev-tools`), its tools' group
+    /// (`mcp__dev_tools`) or one of its tools' names (`mcp__dev_tools__run`): its tools'
+    /// group, once its tools are there. `None`: no server goes by that name. `Err` says why
+    /// it can't be used, for the script: it didn't connect, or not within `limit` (it goes
+    /// on, and the next call waits for the same attempt). One that failed is tried again.
+    pub async fn connect(&self, name: &str, limit: Duration) -> Result<Option<String>, String> {
+        let (asked, as_server) = (name.replace('-', "_"), namespace(name));
+        let names = |group: &String| *group == asked || *group == as_server || asked.starts_with(&format!("{group}__"));
+        let (server, attempt) = {
+            let mut servers = self.inner.servers.lock().unwrap();
+            let named = servers.values_mut().filter(|entry| names(&namespace(&entry.connection.name)));
+            let Some(entry) = named.max_by_key(|entry| entry.connection.name.len()) else { return Ok(None) };
+            let in_flight = entry.attempt.clone().filter(|attempt| attempt.peek().is_none());
+            let attempt = in_flight.unwrap_or_else(|| spawn_attempt(entry.connection.clone()));
+            entry.attempt = Some(attempt.clone());
+            (entry.connection.name.clone(), attempt)
         };
-        let _ = tokio::time::timeout(limit, all).await;
+        match tokio::time::timeout(limit, attempt).await {
+            Ok(connected) => connected.map(|()| Some(namespace(&server))),
+            Err(_) => Err(format!("MCP server \"{server}\" is still connecting after {limit:?}: ask again in a while")),
+        }
     }
 
     /// The tools of the servers connected so far, as the session's tools. Those of a
@@ -240,7 +248,7 @@ impl Servers {
                 return Err(format!("There is an MCP server named \"{other}\" already"));
             }
             let connection = Connection::new(&self.inner.dirs, name, server, reach, &self.inner.cwd, with);
-            let entry = Entry { connection: connection.clone(), settled: watch::channel(true).1 };
+            let entry = Entry { connection: connection.clone(), attempt: Some(future::ready(Ok(())).boxed().shared()) };
             servers.insert(name.to_owned(), entry);
             connection
         };
@@ -275,6 +283,17 @@ impl Servers {
             let _ = closed.await;
         }
     }
+}
+
+fn spawn_attempt(connection: Arc<Connection>) -> Attempt {
+    let attempt = tokio::spawn(async move {
+        let connected = connection.client().await.map(drop).map_err(|e| e.to_string());
+        if let Err(e) = &connected {
+            tracing::warn!("mcp: {e}");
+        }
+        connected
+    });
+    async move { attempt.await.unwrap_or_else(|e| Err(e.to_string())) }.boxed().shared()
 }
 
 struct McpTool {
@@ -315,7 +334,6 @@ pub(crate) struct Connection {
     live: Mutex<Live>,
     opening: tokio::sync::Mutex<()>,
     shutdown: CancellationToken,
-    warned: AtomicBool,
 }
 
 #[derive(Default)]
@@ -333,7 +351,7 @@ impl Connection {
             Reach::Http(url) if server.uses_oauth() => Some(Arc::new(Auth::new(dirs, name, url, server.oauth.as_ref()))),
             _ => None,
         };
-        let (live, opening, warned) = Default::default();
+        let (live, opening) = Default::default();
         Arc::new(Self {
             name: name.to_owned(),
             server,
@@ -344,7 +362,6 @@ impl Connection {
             live,
             opening,
             shutdown: CancellationToken::new(),
-            warned,
         })
     }
 

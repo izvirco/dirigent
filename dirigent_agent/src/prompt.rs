@@ -4,9 +4,13 @@ use dirigent_protocol::visuals::{FENCE, WIDTH};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-const SERVERS: &str = "These MCP servers' tools are not declared to you: call them from codemode scripts. In a script, \
-`describeNamespace(\"<server>\")` says how to use a server and names its tools, `searchTools(query)` finds tools, and \
-`describeTool(name)` has a tool's arguments.";
+const SERVERS: &str = "These MCP servers' tools are not declared to you: call them from codemode scripts. A server connects \
+when a script first names it: `describeNamespace(\"<server>\")` connects it, says how to use it and names its tools, or rejects \
+with why it can't connect, and a call of one of its tools connects it too. `searchTools(query, { namespace: \"<server>\" })` \
+finds a server's tools, and `describeTool(name)` has a tool's arguments. `ALL_TOOLS` lists the tools of the servers connected \
+when the script started, and `searchTools` without a namespace searches those connected so far.";
+
+const UNCONNECTED: &str = "These MCP servers didn't connect, so you don't have their tools:";
 
 const IMAGES: &str = "## Showing images
 Your replies are rendered as markdown in a desktop app. To show the user an image file on this machine (a screenshot you took, a \
@@ -65,7 +69,7 @@ impl Prompt {
         Self { instructions, skills: skills(&dirs.config.join("skills")), cwd: cwd.to_owned() }
     }
 
-    pub fn system(&self, tools: &[ToolSpec], servers: &[(String, Option<String>)]) -> String {
+    pub fn system(&self, tools: &[ToolSpec], servers: &[(String, Option<String>)], unconnected: &[String]) -> String {
         let mut out = String::from(
             "You are a coding agent running in Dirigent, a desktop app for working with coding agents. You work on the user's \
              machine, in their project: inspect files, run commands and change code to do what they ask.",
@@ -86,6 +90,7 @@ impl Prompt {
         let mut seen = HashSet::new();
         let rules: Vec<String> = rules.into_iter().filter(|r| seen.insert(*r)).map(|r| format!("- {r}")).collect();
         section("rules", &rules.join("\n"));
+        let mut mcp = vec![];
         if !servers.is_empty() {
             let listed: Vec<String> = servers
                 .iter()
@@ -94,18 +99,14 @@ impl Prompt {
                     None => format!("- {name}"),
                 })
                 .collect();
-            section(
-                "mcp_servers",
-                &format!(
-                    "{SERVERS}
-
-{}",
-                    listed.join(
-                        "
-"
-                    )
-                ),
-            );
+            mcp.push(format!("{SERVERS}\n\n{}", listed.join("\n")));
+        }
+        if !unconnected.is_empty() {
+            let listed: Vec<String> = unconnected.iter().map(|why| format!("- {}", why.replace('\n', " "))).collect();
+            mcp.push(format!("{UNCONNECTED}\n\n{}", listed.join("\n")));
+        }
+        if !mcp.is_empty() {
+            section("mcp_servers", &mcp.join("\n\n"));
         }
         section("addendum", &format!("{IMAGES}\n\n{}", visuals()));
         if !self.instructions.is_empty() {
@@ -268,7 +269,7 @@ mod tests {
             ..ToolSpec::new("read", "", json!({}))
         };
         let bash = ToolSpec { guidelines: vec!["Use read.".into()], ..ToolSpec::new("bash", "", json!({})) };
-        let system = prompt.system(&[read, bash], &[]);
+        let system = prompt.system(&[read, bash], &[], &[]);
         assert!(!system.contains("mcp_servers"));
         assert!(system.contains("<tools>\n- read: Read file contents\n\nAdditional tools may be available.\n</tools>"));
         assert!(
@@ -292,10 +293,17 @@ mod tests {
                     },
                     ToolSpec { guidelines: vec!["Use read.".into()], ..ToolSpec::new("bash", "", json!({})) },
                 ],
+                &[],
                 &[]
             )
         );
         let servers = [("mcp__docs".to_owned(), Some("Our docs.\nAll of them.".to_owned())), ("mcp__sentry".to_owned(), None)];
-        assert!(prompt.system(&[], &servers).contains("\n\n- mcp__docs: Our docs.\n- mcp__sentry\n</mcp_servers>"));
+        assert!(prompt.system(&[], &servers, &[]).contains("\n\n- mcp__docs: Our docs.\n- mcp__sentry\n</mcp_servers>"));
+        let unconnected = ["MCP server \"web\" failed to connect: refused\nby the host".to_owned()];
+        let system = prompt.system(&[], &[], &unconnected);
+        assert!(system.contains(&format!(
+            "<mcp_servers>\n{UNCONNECTED}\n\n- MCP server \"web\" failed to connect: refused by the host\n</mcp_servers>"
+        )));
+        assert!(!system.contains(SERVERS));
     }
 }

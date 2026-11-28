@@ -1,5 +1,9 @@
 ## 0.0.13 (draft)
 
+- A thread connects to an MCP server when it first uses it, not when it starts. A server that can't connect tells the agent why, not you with a toast ([#267])
+
+[#267]: https://forge.sebba.dev/izvir/dirigent/changes/267
+
 ## 0.0.12
 
 Faster with many agents at work, compaction on Anthropic's side, and queued messages you can edit.

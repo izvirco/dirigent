@@ -8,6 +8,13 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\n and the rest";
 struct FakeHost {
     stored: Mutex<BTreeMap<String, Value>>,
     log: Mutex<Vec<String>>,
+    web: std::sync::atomic::AtomicBool,
+}
+
+fn web() -> (Namespace, Vec<ToolSpec>) {
+    let mut fetch = spec("mcp__web__fetch", "Fetch a page.", json!({ "url": { "type": "string" } }));
+    (fetch.namespace, fetch.deferred) = (Some("mcp__web".into()), true);
+    (Namespace { name: "mcp__web".into(), description: Some("The web.".into()), instructions: None }, vec![fetch])
 }
 
 impl FakeHost {
@@ -36,14 +43,15 @@ impl ScriptHost for FakeHost {
             (tool.namespace, tool.deferred) = (Some("mcp__docs".into()), true);
         }
         let plain = ["echo", "sleep", "fail", "hang", "read"].map(|name| spec(name, &format!("The {name} tool."), json!({})));
-        plain.into_iter().chain([bash, search, fetch]).collect()
+        let web = if self.web.load(std::sync::atomic::Ordering::Relaxed) { web().1 } else { vec![] };
+        plain.into_iter().chain([bash, search, fetch]).chain(web).collect()
     }
 
     async fn call(&self, name: &str, input: Value, call: &Call) -> ToolOutput {
         assert!(call.script);
         self.log(format!("{name} called"));
         match name {
-            "echo" | "mcp__docs__search-pages" => ToolOutput::text(input.to_string()),
+            "echo" | "mcp__docs__search-pages" | "mcp__web__fetch" => ToolOutput::text(input.to_string()),
             "sleep" => {
                 tokio::time::sleep(Duration::from_millis(input["ms"].as_u64().unwrap())).await;
                 ToolOutput::text("slept")
@@ -70,6 +78,18 @@ impl ScriptHost for FakeHost {
             instructions: Some("Search before you fetch.".into()),
         };
         (name == "mcp__docs").then_some(known)
+    }
+
+    async fn connect(&self, name: &str) -> Result<Option<(Namespace, Vec<ToolSpec>)>, String> {
+        self.log(format!("connect {name}"));
+        match name.strip_prefix("mcp__").unwrap_or(name).split("__").next().unwrap_or_default() {
+            "web" => {
+                self.web.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(Some(web()))
+            }
+            "down" => Err("MCP server \"down\" failed to connect: refused".into()),
+            _ => Ok(None),
+        }
     }
 
     fn stored(&self) -> BTreeMap<String, Value> {
@@ -461,6 +481,57 @@ async fn a_script_finds_the_tools_it_was_not_told_of() {
         "unknown": [null, null],
     });
     assert_eq!(serde_json::from_str::<Value>(&fixture.output(code).await).unwrap(), expected);
+}
+
+#[tokio::test]
+async fn a_script_connects_the_mcp_servers_it_names() {
+    let fixture = Fixture::new();
+    let code = r#"
+        const before = ALL_TOOLS.some((tool) => tool.name.startsWith("mcp__web"));
+        const fetched = await tools.mcp__web__fetch({ url: "x" });
+        const failure = (error) => error.message;
+        return {
+            before,
+            fetched,
+            all: ALL_TOOLS.some((tool) => tool.name.startsWith("mcp__web")),
+            namespace: await describeNamespace("web"),
+            described: (await describeTool("mcp__web__fetch")).split("\n")[0],
+            found: (await searchTools("page", { namespace: "web" })).map((tool) => tool.name),
+            down: [
+                await describeNamespace("down").catch(failure),
+                await tools.mcp__down__get({}).catch(failure),
+                await searchTools("x", { namespace: "mcp__down" }).catch(failure),
+            ],
+            unknown: [await describeNamespace("nope"), await describeTool("mcp__nope__get")],
+            no_tool: (await tools.mcp__web__get().catch(failure)).startsWith("tools.mcp__web__get does not exist."),
+        };
+    "#;
+    let refused = "MCP server \"down\" failed to connect: refused";
+    let expected = json!({
+        "before": false,
+        "fetched": "{\"url\":\"x\"}",
+        "all": false,
+        "namespace": { "name": "mcp__web", "description": "The web.", "tools": ["mcp__web__fetch"] },
+        "described": "Fetch a page.",
+        "found": ["mcp__web__fetch"],
+        "down": [refused, refused, refused],
+        "unknown": [null, null],
+        "no_tool": true,
+    });
+    assert_eq!(serde_json::from_str::<Value>(&fixture.output(code).await).unwrap(), expected);
+    let connects: Vec<String> = fixture.log().into_iter().filter(|line| line.starts_with("connect ")).collect();
+    assert_eq!(
+        connects,
+        [
+            "connect mcp__web__fetch",
+            "connect down",
+            "connect mcp__down__get",
+            "connect mcp__down",
+            "connect nope",
+            "connect mcp__nope__get",
+            "connect mcp__web__get"
+        ]
+    );
 }
 
 #[test]

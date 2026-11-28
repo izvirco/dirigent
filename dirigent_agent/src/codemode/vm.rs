@@ -6,7 +6,7 @@ use crate::tool::ToolSpec;
 use rquickjs::context::EvalOptions;
 use rquickjs::{Context, Ctx, Function, Module, Object, Runtime, Value as JsValue};
 use serde_json::{Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -40,13 +40,21 @@ pub struct Script {
 pub enum Event {
     Output(Item),
     Call { id: u32, name: String, args: Option<String> },
+    Connect { id: u32, name: String },
     Done(Result<String, String>),
     Crash(String),
 }
 
+pub type Connected = Result<Option<(Namespace, Vec<ToolSpec>)>, String>;
+
+enum Settled {
+    Call(Result<String, String>),
+    Connect(Connected),
+}
+
 pub struct Vm {
     pub events: UnboundedReceiver<Event>,
-    results: Sender<(u32, Result<String, String>)>,
+    results: Sender<(u32, Settled)>,
     interrupt: Arc<AtomicBool>,
 }
 
@@ -68,7 +76,11 @@ impl Vm {
     }
 
     pub fn settle(&self, id: u32, result: Result<String, String>) {
-        let _ = self.results.send((id, result));
+        let _ = self.results.send((id, Settled::Call(result)));
+    }
+
+    pub fn connected(&self, id: u32, connected: Connected) {
+        let _ = self.results.send((id, Settled::Connect(connected)));
     }
 }
 
@@ -81,7 +93,7 @@ impl Drop for Vm {
 fn run(
     script: Script,
     events: &UnboundedSender<Event>,
-    results: &Receiver<(u32, Result<String, String>)>,
+    results: &Receiver<(u32, Settled)>,
     interrupt: &Arc<AtomicBool>,
 ) -> Result<(), String> {
     let runtime = Runtime::new().map_err(|e| e.to_string())?;
@@ -97,17 +109,17 @@ fn drive<'js>(
     ctx: &Ctx<'js>,
     script: Script,
     events: &UnboundedSender<Event>,
-    results: &Receiver<(u32, Result<String, String>)>,
+    results: &Receiver<(u32, Settled)>,
     interrupt: &AtomicBool,
 ) -> rquickjs::Result<()> {
     let Script { code, tools, namespaces, stored } = script;
     let stored: serde_json::Map<String, Value> =
         stored.into_iter().filter(|(_, v)| !v.is_null()).map(|(key, v)| (key, v.to_string().into())).collect();
-    let catalog = Catalog { tools, namespaces };
-    let tools_json = catalog.tools_json();
+    let tools_json = entries(&tools);
+    let catalog = Rc::new(RefCell::new(Catalog { tools, namespaces }));
     let done = Rc::new(Cell::new(false));
 
-    let host = host(ctx, events.clone(), catalog, done.clone())?;
+    let host = host(ctx, events.clone(), catalog.clone(), done.clone())?;
     let (prelude, loaded) = Module::declare(ctx.clone(), "codemode-prelude.js", PRELUDE)?.eval()?;
     loaded.finish::<()>()?;
     let prelude: Function = prelude.get("default")?;
@@ -139,22 +151,38 @@ fn drive<'js>(
         if stalled.call::<_, bool>(())? {
             return Ok(());
         }
-        let Ok((id, result)) = results.recv() else { return Ok(()) };
-        let (ok, payload) = match result {
-            Ok(json) => (true, json),
-            Err(message) => (false, message),
+        let Ok((id, settled)) = results.recv() else { return Ok(()) };
+        let (ok, payload) = match settled {
+            Settled::Call(Ok(json)) => (true, json),
+            Settled::Connect(Ok(Some((namespace, tools)))) => {
+                let added = entries(&tools);
+                catalog.borrow_mut().add(namespace, tools);
+                (true, added)
+            }
+            Settled::Connect(Ok(None)) => (true, "[]".into()),
+            Settled::Call(Err(message)) | Settled::Connect(Err(message)) => (false, message),
         };
         settle.call::<_, ()>((id, ok, payload))?;
     }
 }
 
-fn host<'js>(ctx: &Ctx<'js>, events: UnboundedSender<Event>, catalog: Catalog, done: Rc<Cell<bool>>) -> rquickjs::Result<Object<'js>> {
+fn host<'js>(
+    ctx: &Ctx<'js>,
+    events: UnboundedSender<Event>,
+    catalog: Rc<RefCell<Catalog>>,
+    done: Rc<Cell<bool>>,
+) -> rquickjs::Result<Object<'js>> {
     let host = Object::new(ctx.clone())?;
     let out = events.clone();
     let call = move |id: u32, name: JsValue<'js>, args: JsValue<'js>| {
         let _ = out.send(Event::Call { id, name: text(name).unwrap_or_default(), args: text(args) });
     };
     host.set("call", Function::new(ctx.clone(), call)?)?;
+    let out = events.clone();
+    let connect = move |id: u32, name: JsValue<'js>| {
+        let _ = out.send(Event::Connect { id, name: text(name).unwrap_or_default() });
+    };
+    host.set("connect", Function::new(ctx.clone(), connect)?)?;
     let out = events.clone();
     let output = move |kind: JsValue<'js>, data: JsValue<'js>, mime: JsValue<'js>| {
         let item = match text(kind).as_deref() {
@@ -171,13 +199,13 @@ fn host<'js>(ctx: &Ctx<'js>, events: UnboundedSender<Event>, catalog: Catalog, d
         let _ = events.send(Event::Done(if ok { Ok(payload) } else { Err(payload) }));
     };
     host.set("done", Function::new(ctx.clone(), finish)?)?;
-    let catalog = Rc::new(catalog);
     let searched = catalog.clone();
     let search = move |query: JsValue<'js>, limit: f64, namespace: JsValue<'js>| {
-        searched.search(&text(query).unwrap_or_default(), limit as usize, text(namespace).as_deref())
+        searched.borrow().search(&text(query).unwrap_or_default(), limit as usize, text(namespace).as_deref())
     };
     host.set("search", Function::new(ctx.clone(), search)?)?;
-    host.set("namespace", Function::new(ctx.clone(), move |name: JsValue<'js>| catalog.namespace(&text(name).unwrap_or_default()))?)?;
+    let namespace = move |name: JsValue<'js>| catalog.borrow().namespace(&text(name).unwrap_or_default());
+    host.set("namespace", Function::new(ctx.clone(), namespace)?)?;
     Ok(host)
 }
 
@@ -207,11 +235,21 @@ struct Catalog {
     namespaces: Vec<Namespace>,
 }
 
+fn entries<'a>(tools: impl IntoIterator<Item = &'a ToolSpec>) -> String {
+    let tools = tools.into_iter().map(|tool| json!({ "name": tool.name, "jsName": identifier(&tool.name), "description": sample(tool) }));
+    Value::Array(tools.collect()).to_string()
+}
+
 impl Catalog {
-    fn tools_json(&self) -> String {
-        let tools =
-            self.tools.iter().map(|tool| json!({ "name": tool.name, "jsName": identifier(&tool.name), "description": sample(tool) }));
-        Value::Array(tools.collect()).to_string()
+    fn add(&mut self, namespace: Namespace, tools: Vec<ToolSpec>) {
+        if self.known(&namespace.name).is_none() {
+            self.namespaces.push(namespace);
+        }
+        for tool in tools {
+            if !self.tools.iter().any(|known| known.name == tool.name) {
+                self.tools.push(tool);
+            }
+        }
     }
 
     fn of<'a>(&'a self, namespace: &str) -> impl Iterator<Item = &'a ToolSpec> {

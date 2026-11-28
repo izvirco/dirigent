@@ -2,7 +2,7 @@ use crate::Out;
 use crate::config::Config;
 use crate::context::{self, Plan};
 use crate::proxy::{Chunk, Failure, Model, Reply, Request};
-use crate::session::{Counted, Queued, SERVER_COMPACTION, ServersFor, Session, State};
+use crate::session::{Counted, Queued, SERVER_COMPACTION, Session, State};
 use crate::tool::{Call, Content, Tool, ToolOutput};
 use crate::tools::images;
 use anyhow::Result;
@@ -173,9 +173,9 @@ impl Session {
         let mut compacted =
             !on_server && context::tokens(&self.window()) > limit && self.compact(&model, effort.as_deref(), &config, cancel).await;
         loop {
-            self.servers_ready(ServersFor::Request).await;
+            self.servers_ready().await;
             let specs = self.declared();
-            let system = self.prompt.system(&specs, self.scripted_servers());
+            let system = self.prompt.system(&specs, self.scripted_servers(), &self.unconnected_servers());
             let window = self.window();
             let tokens = context::tokens(&window);
             let messages = context::messages(&window, &model.id, model.images, &mut |blob| self.image(blob));
@@ -343,9 +343,6 @@ impl Session {
 
     pub(crate) async fn call_tool(&self, tool: &Arc<dyn Tool>, name: &str, input: Value, call: &Call) -> ToolOutput {
         let _host_call = self.is_host_tool(name).then(|| Counted::new(&self.host_calls));
-        if name == crate::session::CODEMODE {
-            self.servers_ready(ServersFor::Script).await;
-        }
         let stopped = async {
             call.cancel.cancelled().await;
             tokio::time::sleep(TOOL_STOP_GRACE).await;
@@ -827,6 +824,42 @@ mod tests {
         let declared = |request: usize| requests[request].2.iter().any(|name| name == "mcp__files__echo");
         assert!(declared(0) && !requests[0].1.contains("<mcp_servers>"), "{:?}", requests[0].2);
         assert!(!declared(1) && requests[1].1.contains("\n- mcp__files\n"), "{:?}", requests[1].2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_connects_when_a_script_names_it_and_the_model_hears_why_it_cant() {
+        use crate::mcp::tests::{STDIO_SERVER, sh};
+        use crate::mcp::{Exposure, Server};
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = crate::config::Dirs { config: dir.path().join("config"), data: dir.path().join("data") };
+        Config::update(&dirs, |config| {
+            config.mcp.insert("files".into(), sh(STDIO_SERVER));
+            config.mcp.insert("broken".into(), sh("echo 'no license' >&2; exit 3"));
+            config.mcp.insert("down".into(), Server { exposure: Exposure::Direct, ..sh("echo 'no license' >&2; exit 3") });
+            Ok(())
+        })
+        .unwrap();
+        let code = r#"return [(await describeNamespace("files")).tools, await describeNamespace("broken").catch((e) => e.message)]"#;
+        let script = Script::new(vec![
+            Step::Say(vec![text("a")]),
+            Step::Say(vec![call("c1", "codemode", json!({ "code": code }))]),
+            Step::Say(vec![text("b")]),
+        ]);
+        let (host, session) = session(dir.path(), script.clone());
+        let with_scripts = || Prompt { tools: Some(vec!["codemode".into()]), ..prompt("go") };
+        session.prompt(with_scripts()).await.unwrap();
+        host.settled(1).await;
+        assert!(session.mcp.tools().is_empty(), "a run without a script connects none");
+        session.prompt(with_scripts()).await.unwrap();
+        host.settled(2).await;
+        let result = &host.transcript()[4];
+        let said = r#"[["mcp__files__echo","mcp__files__where_am_i"],"MCP server \"broken\" failed to connect: The connection to the server closed\nno license"]"#;
+        assert!(result.ends_with(said), "{result}");
+        assert!(!host.outs.lock().unwrap().iter().any(|out| matches!(out, Out::Event(Event::Warning { .. }))));
+        let system = &script.requests.lock().unwrap()[0].1;
+        let down = "- MCP server \"down\" failed to connect: The connection to the server closed no license\n</mcp_servers>";
+        assert!(system.contains(down), "{system}");
     }
 
     #[tokio::test]
