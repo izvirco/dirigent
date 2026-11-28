@@ -324,13 +324,16 @@ pub fn side_panel(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
     let handle = div()
         .id("panel-resize")
         .absolute()
-        .top(u(titlebar::HEIGHT))
+        .top_0()
         .bottom_0()
         .left(u(-3.))
         .w(u(6.))
         .cursor_col_resize()
         .hover(|d| d.bg(rgba(theme::t().line)))
         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.start_resize(Resize::Log, cx)));
+    // Under the handle's top, over `titlebar::strip` on Windows, where the system takes a press to
+    // move the window. The handle itself doesn't occlude: the wheel still scrolls through it.
+    let strip_cover = div().absolute().top_0().left(u(-3.)).w(u(6.)).h(u(titlebar::HEIGHT)).occlude();
     div()
         .relative()
         .size_full()
@@ -338,6 +341,7 @@ pub fn side_panel(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
         .border_color(rgba(theme::t().line_soft))
         .flex()
         .flex_col()
+        .child(strip_cover)
         .child(header(toggles, actions).justify_end())
         .children(crate::screen::section(this, cx))
         .children(tree)
