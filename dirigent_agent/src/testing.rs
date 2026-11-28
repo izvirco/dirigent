@@ -225,6 +225,10 @@ impl Llm for Script {
             }
             Step::Hang => {
                 on(Chunk::Start);
+                on(Chunk::Thinking { index: 0, delta: "hm, ".into() });
+                on(Chunk::Thinking { index: 0, delta: "so".into() });
+                on(Chunk::Text { index: 1, delta: "half ".into() });
+                on(Chunk::Text { index: 1, delta: "a".into() });
                 cancel.cancelled().await;
                 Reply { message: message(vec![text("half a")], Stop::Aborted, None), failure: None, compaction: None }
             }

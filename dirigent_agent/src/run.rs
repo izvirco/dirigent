@@ -362,7 +362,7 @@ mod tests {
     use super::*;
     use crate::session::Prompt;
     use crate::testing::{Does, Script, Step, call, line, prompt, session, session_with, text};
-    use dirigent_protocol::transcript::Notice;
+    use dirigent_protocol::transcript::{Entry, Notice};
     use dirigent_protocol::{ImageAttachment, Notify, PromptMode};
     use serde_json::json;
 
@@ -490,7 +490,7 @@ mod tests {
         host.until(|outs| queue(outs).is_some_and(|q| q == steered)).await;
         let sent = |outs: &[Out]| outs.iter().filter(|o| matches!(o, Out::Event(Event::Queue { .. }))).count();
         let before = sent(&host.outs.lock().unwrap());
-        session.resend_queue();
+        session.resend();
         host.until(|outs| sent(outs) == before + 1 && queue(outs).is_some_and(|q| q == steered)).await;
         host.settled(1).await;
         assert!(!session.steer_queued(&steer) && session.take_queued(&twin_steer).is_none());
@@ -522,6 +522,35 @@ mod tests {
         host.settled(2).await;
         assert_eq!(host.transcript(), ["user: go", "assistant: half a [aborted]", "user: again", "assistant: fresh"]);
         assert!(!script.requests.lock().unwrap()[1].0.contains("half a"));
+    }
+
+    #[tokio::test]
+    async fn a_client_that_opens_the_thread_mid_reply_gets_what_streamed_so_far() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = Script::new(vec![Step::Hang, Step::Say(vec![text("fresh")])]);
+        let (host, session) = session(dir.path(), script);
+        session.prompt(prompt("go")).await.unwrap();
+        let deltas = |outs: &[Out]| outs.iter().filter(|o| matches!(o, Out::Event(Event::Text { .. }))).count();
+        host.until(|outs| deltas(outs) == 2).await;
+        let before = host.outs.lock().unwrap().len();
+        session.resend();
+        host.until(|outs| outs.len() == before + 3).await;
+        assert_eq!(
+            host.outs.lock().unwrap()[before..],
+            [
+                Out::Event(Event::MessageStart),
+                Out::Event(Event::Thinking { index: 0, delta: "hm, so".into() }),
+                Out::Event(Event::Text { index: 1, delta: "half a".into() }),
+            ]
+        );
+        session.abort();
+        host.settled(1).await;
+        let before = host.outs.lock().unwrap().len();
+        session.resend();
+        session.prompt(prompt("again")).await.unwrap();
+        host.settled(2).await;
+        let user = |o: &Out| matches!(o, Out::Entry(Entry { body: Body::User { .. }, .. }));
+        assert!(user(&host.outs.lock().unwrap()[before]), "nothing streams after the reply, so nothing is resent");
     }
 
     #[tokio::test]
