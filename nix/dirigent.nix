@@ -112,6 +112,9 @@ in
           name
         ];
         doCheck = false;
+        # Keeps the bundled sqlite, as the releases have: nixpkgs' cargo hook (from 26.11) otherwise
+        # tells libsqlite3-sys to link the system's, which no package here has in its inputs.
+        dontCargoUseSystemLibs = true;
         meta.mainProgram = name;
       }
       // args

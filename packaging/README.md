@@ -529,7 +529,8 @@ environment.systemPackages = [ pkgs.dirigent_desktop ];
 
 The overlay builds them with the system's nixpkgs and the flake's toolchain (`rust-toolchain.toml`, through the
 flake's rust-overlay, which it doesn't add to `pkgs`); the flake's own `packages` are the same files built with
-its locked nixpkgs.
+its locked nixpkgs. Either way they link the sqlite that rusqlite bundles, as the releases do: the packages
+opt out of nixpkgs' default of linking the system's libraries (`dontCargoUseSystemLibs` in `nix/dirigent.nix`).
 
 The desktop and the service are laid out like an install: the binaries in `libexec/dirigent/`, next to Cua Driver
 (patched to find its libraries in the store), sway and wtype, and symlinked into `bin/`. The desktop comes with
