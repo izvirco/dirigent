@@ -21,54 +21,60 @@ pub struct LineageNode<'a> {
 }
 
 pub enum Line<'a> {
-    Thread(&'a ThreadSummary),
+    Thread(&'a str, &'a ThreadSummary),
     Archived { parent: &'a str, count: usize, open: bool },
 }
 
-pub fn lineage<'a>(threads: &'a Threads, id: &str, unfolded: &HashSet<String>) -> Option<Vec<LineageNode<'a>>> {
-    let find = |id: &str| threads.by_id(id);
-    let mut root = find(id)?;
-    let mut path = HashSet::new();
-    while path.insert(root.id.as_str()) {
-        match root.parent_id.as_deref().and_then(find) {
-            Some(up) => root = up,
+pub type Lists<'a> = [(&'a str, &'a Threads)];
+
+pub fn lineage<'a>(lists: &Lists<'a>, host: &str, id: &str, unfolded: &HashSet<String>) -> Option<Vec<LineageNode<'a>>> {
+    let mut family = Family { lists, path: HashSet::new(), unfolded };
+    let (mut host, mut root) = family.find(id, host)?;
+    while family.path.insert(root.id.as_str()) {
+        match root.parent_id.as_deref().and_then(|p| family.find(p, host)) {
+            Some(up) => (host, root) = up,
             None => break,
         }
     }
     let mut out = vec![];
-    Family { threads, path, unfolded }.descend(root, 0, false, &mut out);
+    family.descend(host, root, 0, false, &mut out);
     (out.len() > 1).then_some(out)
 }
 
 struct Family<'a, 'b> {
-    threads: &'a Threads,
+    lists: &'b Lists<'a>,
     path: HashSet<&'a str>,
     unfolded: &'b HashSet<String>,
 }
 
 impl<'a> Family<'a, '_> {
-    fn kids(&self, id: &str) -> Vec<&'a ThreadSummary> {
-        self.threads.kids(id).collect()
+    fn find(&self, id: &str, prefer: &str) -> Option<(&'a str, &'a ThreadSummary)> {
+        let on = |&(host, threads): &(&'a str, &'a Threads)| threads.by_id(id).map(|t| (host, t));
+        self.lists.iter().filter(|(h, _)| *h == prefer).find_map(on).or_else(|| self.lists.iter().find_map(on))
+    }
+
+    fn kids(&self, id: &str) -> Vec<(&'a str, &'a ThreadSummary)> {
+        self.lists.iter().flat_map(|&(host, threads)| threads.kids(id).map(move |t| (host, t))).collect()
     }
 
     fn branch_archived(&self, t: &ThreadSummary) -> bool {
-        t.archived && self.kids(&t.id).into_iter().all(|k| self.branch_archived(k))
+        t.archived && self.kids(&t.id).into_iter().all(|(_, k)| self.branch_archived(k))
     }
 
-    fn descend(&self, node: &'a ThreadSummary, depth: usize, in_fold: bool, out: &mut Vec<LineageNode<'a>>) {
-        out.push(LineageNode { line: Line::Thread(node), depth });
+    fn descend(&self, host: &'a str, node: &'a ThreadSummary, depth: usize, in_fold: bool, out: &mut Vec<LineageNode<'a>>) {
+        out.push(LineageNode { line: Line::Thread(host, node), depth });
         let mut kids = self.kids(&node.id);
-        kids.sort_by_key(|k| (k.prompted_at.unwrap_or(k.created_at), k.created_at, k.id.as_str()));
+        kids.sort_by_key(|(_, k)| (k.prompted_at.unwrap_or(k.created_at), k.created_at, k.id.as_str()));
         let open = self.unfolded.contains(&node.id);
         let (folded, live): (Vec<_>, Vec<_>) =
-            kids.into_iter().partition(|k| !in_fold && self.branch_archived(k) && (open || !self.path.contains(k.id.as_str())));
-        for kid in live {
-            self.descend(kid, depth + 1, in_fold, out);
+            kids.into_iter().partition(|(_, k)| !in_fold && self.branch_archived(k) && (open || !self.path.contains(k.id.as_str())));
+        for (h, kid) in live {
+            self.descend(h, kid, depth + 1, in_fold, out);
         }
         if !folded.is_empty() {
             out.push(LineageNode { line: Line::Archived { parent: &node.id, count: folded.len(), open }, depth: depth + 1 });
-            for kid in folded.into_iter().filter(|_| open) {
-                self.descend(kid, depth + 1, true, out);
+            for (h, kid) in folded.into_iter().filter(|_| open) {
+                self.descend(h, kid, depth + 1, true, out);
             }
         }
     }
@@ -79,16 +85,16 @@ pub fn tree(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<Div> {
     let (host, id) = (open.host.clone(), open.id.clone());
     let (host, id) = (host.as_str(), id.as_str());
     let nodes = this.lineage(host, id)?;
-    let Line::Thread(root) = nodes[0].line else { return None };
-    let total = this.host(host).map(|h| spend(&h.threads, root)).unwrap_or_default();
-    let heights: Vec<f32> = nodes.iter().map(|n| if matches!(n.line, Line::Thread(_)) { ROW } else { FOLD_ROW }).collect();
+    let Line::Thread(root_host, root) = nodes[0].line else { return None };
+    let total = spend(&this.thread_lists(), root);
+    let heights: Vec<f32> = nodes.iter().map(|n| if matches!(n.line, Line::Thread(..)) { ROW } else { FOLD_ROW }).collect();
     let (scrolled, viewport) = (-this.lineage_scroll.offset().y, this.lineage_scroll.bounds().size.height);
     let laid_out = (viewport > gpui::px(0.)).then(|| f32::from(viewport) / theme::zoom());
     let shown = in_view(&heights, f32::from(scrolled) / theme::zoom(), laid_out);
     let rows: Vec<AnyElement> = nodes[shown.rows.clone()]
         .iter()
         .map(|n| match n.line {
-            Line::Thread(t) => thread_row(host, t, n.depth, t.id == id, this, cx),
+            Line::Thread(host, t) => thread_row(host, t, n.depth, t.id == id, (host != root_host).then_some(host), this, cx),
             Line::Archived { parent, count, open } => fold_row(parent, count, open, n.depth, cx),
         })
         .collect();
@@ -141,7 +147,15 @@ fn in_view(heights: &[f32], scrolled: f32, viewport: Option<f32>) -> InView {
     }
 }
 
-fn thread_row(host: &str, t: &ThreadSummary, depth: usize, selected: bool, this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
+fn thread_row(
+    host: &str,
+    t: &ThreadSummary,
+    depth: usize,
+    selected: bool,
+    elsewhere: Option<&str>,
+    this: &Dirigent,
+    cx: &mut Context<Dirigent>,
+) -> AnyElement {
     let (h, tid, archived) = (host.to_owned(), t.id.clone(), t.archived);
     let status = this.status(host, t);
     let active = status.busy() || status == Status::Asking;
@@ -204,6 +218,7 @@ fn thread_row(host: &str, t: &ThreadSummary, depth: usize, selected: bool, this:
                 .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
                 .child(t.name.clone().unwrap_or_else(|| "Untitled".into())),
         )
+        .children(elsewhere.map(|h| small(h.to_owned()).max_w(u(96.)).truncate()))
         .child(small(model).max_w(u(120.)).truncate())
         .child(time)
         .into_any_element()
@@ -220,10 +235,12 @@ fn fold_row(parent: &str, count: usize, open: bool, depth: usize, cx: &mut Conte
         .into_any_element()
 }
 
-fn spend(threads: &Threads, t: &ThreadSummary) -> Spend {
+fn spend(lists: &Lists, t: &ThreadSummary) -> Spend {
     let mut total = t.spend;
-    for kid in threads.kids(&t.id) {
-        total += spend(threads, kid);
+    for (_, threads) in lists {
+        for kid in threads.kids(&t.id) {
+            total += spend(lists, kid);
+        }
     }
     total
 }
@@ -286,6 +303,7 @@ mod tests {
             workspace: None,
             workspace_missing: false,
             parent_id: parent.map(str::to_owned),
+            parent_service: None,
             snoozed: false,
             pinned: false,
             seen_at: None,
@@ -293,6 +311,7 @@ mod tests {
             prompted_at: Some(prompted_at),
             jobs: 0,
             free_jobs: 0,
+            awaits_remote: false,
             spend: Default::default(),
             forked_from: None,
             setup: None,
@@ -303,13 +322,24 @@ mod tests {
     }
 
     fn rows(threads: &[ThreadSummary], id: &str, unfolded: &[&str]) -> Vec<String> {
+        rows_across(&[("h", threads)], "h", id, unfolded)
+    }
+
+    fn rows_across(hosts: &[(&str, &[ThreadSummary])], host: &str, id: &str, unfolded: &[&str]) -> Vec<String> {
         let unfolded = unfolded.iter().map(|s| s.to_string()).collect();
-        lineage(&threads.to_vec().into(), id, &unfolded)
-            .unwrap_or_default()
+        let threads: Vec<(&str, Threads)> = hosts.iter().map(|(h, list)| (*h, list.to_vec().into())).collect();
+        let lists: Vec<(&str, &Threads)> = threads.iter().map(|(h, t)| (*h, t)).collect();
+        let nodes = lineage(&lists, host, id, &unfolded).unwrap_or_default();
+        let root = match nodes.first().map(|n| &n.line) {
+            Some(Line::Thread(host, _)) => *host,
+            _ => host,
+        };
+        nodes
             .iter()
             .map(|n| {
                 let line = match n.line {
-                    Line::Thread(t) => t.id.clone(),
+                    Line::Thread(host, t) if host != root => format!("{}@{host}", t.id),
+                    Line::Thread(_, t) => t.id.clone(),
                     Line::Archived { count, open, .. } => format!("{}{count}", if open { '-' } else { '+' }),
                 };
                 format!("{}{line}", " ".repeat(n.depth))
@@ -353,6 +383,26 @@ mod tests {
         let tree = ["p", " c2", "  g2", "  g1", " c3", " c1"];
         assert_eq!(rows(&threads, "p", &[]), tree);
         assert_eq!(rows(&threads, "g2", &[]), tree);
+    }
+
+    #[test]
+    fn the_tree_crosses_hosts() {
+        let remote = |t: ThreadSummary| ThreadSummary { parent_service: Some("a-service".into()), ..t };
+        let spent = |t: ThreadSummary, cost: f64| ThreadSummary { spend: Spend { cost, ..Spend::default() }, ..t };
+        let a = [spent(thread("p", None, 0, 0), 1.), thread("c1", Some("p"), 1, 3), thread("alone", None, 0, 0)];
+        let b = [
+            spent(remote(thread("r", Some("p"), 2, 2)), 2.),
+            spent(thread("rk", Some("r"), 3, 3), 4.),
+            remote(ThreadSummary { archived: true, ..thread("done", Some("c1"), 4, 4) }),
+        ];
+        let hosts: [(&str, &[ThreadSummary]); 2] = [("a", &a), ("b", &b)];
+        let tree = ["p", " r@b", "  rk@b", " c1", "  +1"];
+        assert_eq!(rows_across(&hosts, "a", "p", &[]), tree);
+        assert_eq!(rows_across(&hosts, "b", "rk", &[]), tree);
+        assert_eq!(rows_across(&hosts, "a", "p", &["c1"])[4..], ["  -1", "  done@b"]);
+        assert!(rows_across(&hosts, "a", "alone", &[]).is_empty());
+        let (a, b): (Threads, Threads) = (a.to_vec().into(), b.to_vec().into());
+        assert_eq!(spend(&[("a", &a), ("b", &b)], &a[0]).cost, 7.);
     }
 
     #[test]

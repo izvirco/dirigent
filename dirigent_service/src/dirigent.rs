@@ -1,5 +1,7 @@
 use crate::Service;
+use crate::remote::{self, NoReply, Remote};
 use crate::server::Conn;
+use crate::storage::{Awaited, RemoteChild};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use dirigent_agent::tool::{Call, Tool, ToolOutput, ToolSpec};
@@ -7,21 +9,12 @@ use dirigent_protocol::transcript::{Body, Stop, branch, text_of};
 use dirigent_protocol::{
     ClientMessage, FirstPrompt, HostInfo, Notify, Project, PromptMode, Report, SearchHit, ServerMessage, ThreadSummary,
 };
-use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 
 const LOCAL: &str = "local";
-/// A host that doesn't answer a connect this fast is reported unreachable (an offline
-/// tailscale peer never refuses).
-const CONNECT: Duration = Duration::from_secs(3);
-const REQUEST: Duration = Duration::from_secs(30);
 const LINK: &str = "dirigent://thread/";
 
 static OWNERS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
@@ -91,7 +84,7 @@ impl Tool for Dirigent {
                         "action": {
                             "type": "string",
                             "enum": ["spawn", "new", "send", "read", "status", "list", "search", "projects", "add_project", "archive", "snooze", "pin", "abort", "open"],
-                            "description": "spawn: a sub-agent called `name` for `task`. \
+                            "description": "spawn: a sub-agent called `name` for `task`, here or on another `host`. \
                                 new: a top-level thread for the user (not a sub-agent) called `name` for `task`, in any project on any host. \
                                 send: message `thread_id` with `text`. \
                                 read: a thread's final reply (`full`: the whole conversation). \
@@ -104,8 +97,8 @@ impl Tool for Dirigent {
                         },
                         "thread_id": string("A thread id, or its dirigent://thread/<id> link."),
                         "task": string("spawn / new: the thread's full prompt. A `new` thread knows nothing of you or this conversation: make it self-contained."),
-                        "host": string("new / add_project: a host name from `projects` (default \"local\", the host you run on)."),
-                        "project": string("new: a project id or path on that host (default: your project; on another host, the one with the same git origin). add_project: the directory's path there, absolute or under `~/`."),
+                        "host": string("spawn / new / add_project: a host name from `projects` (default \"local\", the host you run on). A sub-agent on another host sees that host's checkout of the project, not your files: push the commits it needs and pass a commit id as `base` (a commit id resolves in git and jj alike, a branch name doesn't after a fetch); it returns its work as pushed commits or in its reply."),
+                        "project": string("new, or spawn on another host: a project id or path on that host (default: your project; on another host, the one with the same git origin). add_project: the directory's path there, absolute or under `~/`."),
                         "report": {
                             "type": "string",
                             "enum": ["reply", "done"],
@@ -124,7 +117,7 @@ impl Tool for Dirigent {
                         },
                         "model": string("spawn / new: a model's id; default: your own model."),
                         "effort": string("spawn / new: reasoning effort; default: your own."),
-                        "workspace": boolean("spawn / new: give it its own git worktree / jj workspace (from `base`, default HEAD) instead of your directory (spawn) or the project's (new). Use it when it edits files while others work in the same checkout."),
+                        "workspace": boolean("spawn / new: give it its own git worktree / jj workspace (from `base`, default HEAD) instead of your directory (spawn) or the project's (new). Use it when it edits files while others work in the same checkout. On by default for a spawn on another host in a repo."),
                         "base": { "type": "string" },
                         "query": { "type": "string" },
                         "limit": { "type": "number" },
@@ -150,13 +143,21 @@ impl Tool for Dirigent {
         let text = match p.action.as_str() {
             "spawn" => {
                 let name = need(&p.name, "name")?;
-                let id = d.spawn(&p, &name, &need(&p.task, "task")?).await?;
+                let task = need(&p.task, "task")?;
+                let (id, on) = match p.host.as_deref().filter(|h| *h != LOCAL) {
+                    None => (d.spawn(&p, &name, &task).await?, String::new()),
+                    Some(host) => {
+                        let spawned = d.spawn_remote(&p, host, &name, &task).await?;
+                        let place = if spawned.workspace { ", in a workspace of its own" } else { "" };
+                        (spawned.thread_id, format!(" It runs on {host}{place}."))
+                    }
+                };
                 let what = if p.report == Some(Report::Done) { "that it finished" } else { "its reply" };
                 let when = if p.notify == Some(Notify::WhenIdle) { " (once your turn has ended)" } else { "" };
                 // MUST KILL: type: the desktop parses this reply's "Spawned sub-agent thread " prefix; return the id as structured output
                 format!(
-                    "Spawned sub-agent thread {id}. You will get a message with {what} when it finishes{when}; use status / read to \
-                     look in on it, send to steer it. Put {} in your reply so the user can open it.",
+                    "Spawned sub-agent thread {id}.{on} You will get a message with {what} when it finishes{when}; use status / read \
+                     to look in on it, send to steer it. Put {} in your reply so the user can open it.",
                     link(&id, Some(&name))
                 )
             }
@@ -200,6 +201,10 @@ impl Tool for Dirigent {
                     let mut lines = vec![];
                     for kid in kids {
                         lines.push(d.found(&local, kid, None).await.describe());
+                    }
+                    let remote = d.svc.storage.lock().unwrap().remote_children(&self.thread_id)?;
+                    for kid in remote {
+                        lines.push(d.remote_kid(&kid).await);
                     }
                     let kids = if lines.is_empty() { "No sub-agents.".to_owned() } else { format!("Sub-agents:\n{}", lines.join("\n")) };
                     format!("You are thread {}.\n{kids}", self.thread_id)
@@ -330,73 +335,9 @@ fn ago(ms: i64) -> String {
     }
 }
 
-struct Remote {
-    ws: tokio::sync::Mutex<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>,
-}
-
-impl Remote {
-    async fn connect(host: &HostInfo) -> Result<Self> {
-        if let Some(error) = &host.error {
-            bail!("{error}");
-        }
-        let mut request = host.url.as_str().into_client_request()?;
-        if let Some(bearer) = &host.bearer {
-            request.headers_mut().insert(AUTHORIZATION, format!("Bearer {bearer}").parse()?);
-        }
-        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-            .max_message_size(Some(dirigent_protocol::MAX_MESSAGE))
-            .max_frame_size(Some(dirigent_protocol::MAX_MESSAGE));
-        let connect = async {
-            let (mut ws, _) = tokio_tungstenite::connect_async_with_config(request, Some(config), true).await?;
-            while let Some(message) = ws.next().await {
-                let Message::Text(text) = message? else { continue };
-                let Ok(ServerMessage::Hello { version, protocol, .. }) = serde_json::from_str(&text) else { continue };
-                if protocol != dirigent_protocol::PROTOCOL {
-                    let (ours, which) =
-                        (dirigent_protocol::release::VERSION, if protocol < dirigent_protocol::PROTOCOL { "it" } else { "this host" });
-                    bail!("it runs dirigent {version}, which {ours} here can't talk to: update {which}");
-                }
-                return Ok(ws);
-            }
-            bail!("connection closed")
-        };
-        match tokio::time::timeout(CONNECT, connect).await {
-            Ok(Ok(ws)) => Ok(Self { ws: tokio::sync::Mutex::new(ws) }),
-            Ok(Err(e)) => bail!("cannot reach {}: {e:#}", host.url),
-            Err(_) => bail!("cannot reach {} (no answer in {}s)", host.url, CONNECT.as_secs()),
-        }
-    }
-
-    async fn request(&self, request: ClientMessage, id: u64) -> Result<ServerMessage> {
-        let mut ws = self.ws.lock().await;
-        ws.send(Message::Text(serde_json::to_string(&request)?.into())).await?;
-        let reply = async {
-            while let Some(message) = ws.next().await {
-                let Message::Text(text) = message? else { continue };
-                let Ok(message) = serde_json::from_str::<ServerMessage>(&text) else { continue };
-                if reply_to(&message) == Some(id) {
-                    return Ok(message);
-                }
-            }
-            bail!("connection closed")
-        };
-        tokio::time::timeout(REQUEST, reply).await.map_err(|_| NoReply)?
-    }
-}
-
-#[derive(Debug)]
-struct NoReply;
-
-impl std::fmt::Display for NoReply {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "no reply in {}s", REQUEST.as_secs())
-    }
-}
-
-impl std::error::Error for NoReply {}
-
-fn reply_to(message: &ServerMessage) -> Option<u64> {
-    serde_json::to_value(message).ok()?.get("reply_to")?.as_u64()
+struct RemoteSpawn {
+    thread_id: String,
+    workspace: bool,
 }
 
 struct Hosts {
@@ -415,16 +356,19 @@ impl Hosts {
     }
 
     async fn request(&mut self, host: &HostInfo, request: impl FnOnce(u64) -> ClientMessage) -> Result<ServerMessage> {
-        self.next += 1;
-        let id = self.next;
-        let reply = if host.name == LOCAL {
-            self.local(request(id)).await
-        } else {
-            self.remote(host).await?.request(request(id), id).await.with_context(|| host.name.clone())?
-        };
-        match reply {
+        match self.any_reply(host, request).await? {
             ServerMessage::Error { message, .. } => bail!("{message}"),
             reply => Ok(reply),
+        }
+    }
+
+    async fn any_reply(&mut self, host: &HostInfo, request: impl FnOnce(u64) -> ClientMessage) -> Result<ServerMessage> {
+        self.next += 1;
+        let id = self.next;
+        if host.name == LOCAL {
+            Ok(self.local(request(id)).await)
+        } else {
+            self.remote(host).await?.request(request(id), id).await.with_context(|| host.name.clone())
         }
     }
 
@@ -583,6 +527,7 @@ impl Hosts {
             workspace: p.workspace.unwrap_or(false),
             base: p.base.clone(),
             parent: Some(parent),
+            parent_service: None,
             name: Some(name.to_owned()),
             report: p.report.unwrap_or_default(),
             notify: p.notify.unwrap_or_default(),
@@ -592,6 +537,115 @@ impl Hosts {
         match sent.map_err(|e| may_have(e, &format!("it may have started anyway, as thread {thread_id}")))? {
             ServerMessage::ThreadCreated { thread, .. } => Ok(thread.id),
             _ => bail!("the thread wasn't created"),
+        }
+    }
+
+    async fn spawn_remote(&mut self, p: &Input, host: &str, name: &str, task: &str) -> Result<RemoteSpawn> {
+        let local = self.this.clone();
+        let threads = self.threads(&local).await?;
+        let by_id = |id: &str| threads.iter().find(|t| t.id == id);
+        let me = by_id(&self.me).cloned().ok_or_else(|| anyhow!("no thread {} here", self.me))?;
+        let mut lineage = std::iter::successors(Some(&me), |t| t.parent_id.as_deref().and_then(by_id)).take(64);
+        anyhow::ensure!(!lineage.any(|t| t.parent_service.is_some()), "a sub-agent of another host's thread spawns on its own host only");
+        let host = self.host(host).await?;
+        let project = self.pick_project(&host, p.project.as_deref(), &me).await?;
+        let model = p.model.clone().or(me.model.clone()).ok_or_else(|| anyhow!("no model: pass `model`"))?;
+        self.check_model(&host, &model).await?;
+        let thread_id = uuid::Uuid::now_v7().to_string();
+        let probe = |id| ClientMessage::WaitThread { id, thread_id: thread_id.clone(), seen: None };
+        match self.any_reply(&host, probe).await? {
+            ServerMessage::ThreadSettled { settled: None, .. } => {}
+            ServerMessage::Error { message, .. } => {
+                bail!("{0} can't report a sub-agent's end ({message}): update {0} to spawn there", host.name)
+            }
+            _ => bail!("{} already has a thread {thread_id}", host.name),
+        }
+        let workspace = match p.workspace {
+            Some(workspace) => workspace,
+            None => {
+                let status = self.request(&host, |id| ClientMessage::VcsStatus { id, path: project.path.clone() }).await?;
+                matches!(status, ServerMessage::VcsStatus { vcs: Some(_), .. })
+            }
+        };
+        let (report, notify) = (p.report.unwrap_or_default(), p.notify.unwrap_or_default());
+        let tail = match report {
+            Report::Done => "When you finish, it is told that you did and may read your final reply",
+            Report::Reply => "When you finish, your final reply is reported to it",
+        };
+        let text = format!(
+            "{}\n\n---\nYou are a sub-agent (thread {thread_id}) spawned by thread {}. {tail}, so make that reply a complete, \
+             self-contained summary of what you did, found and left undone. You run on another host than that thread: it \
+             sees none of your files, so your results go in that reply, or in commits you push.",
+            task.trim(),
+            self.me
+        );
+        let tools = self.svc.thread_tools(&self.me)?;
+        let prompt = FirstPrompt {
+            text,
+            model: Some(model),
+            effort: p.effort.clone().or(me.effort),
+            images: vec![],
+            title: None,
+            tools: Some(tools),
+        };
+        let row = RemoteChild {
+            thread_id: thread_id.clone(),
+            parent_id: self.me.clone(),
+            host: host.name.clone(),
+            name: Some(name.to_owned()),
+            report,
+            notify,
+            seen: None,
+            state: Awaited::Working,
+        };
+        let remote = self.remote(&host).await?;
+        self.next += 1;
+        let create = ClientMessage::CreateThread {
+            id: self.next,
+            thread_id: Some(thread_id.clone()),
+            project_id: project.id.clone(),
+            workspace,
+            base: p.base.clone(),
+            parent: Some(self.me.clone()),
+            parent_service: Some(self.svc.service_id.clone()),
+            name: Some(name.to_owned()),
+            report,
+            notify,
+            prompt: Some(prompt),
+        };
+        self.svc.storage.lock().unwrap().add_remote_child(&row)?;
+        let (svc, id, host_name, request) = (self.svc.clone(), thread_id.clone(), host.name.clone(), self.next);
+        let detached = tokio::spawn(async move {
+            let created = match remote.request(create, request).await {
+                Ok(ServerMessage::ThreadCreated { .. }) => Ok(()),
+                Err(e) if e.is::<NoReply>() => Ok(()),
+                Ok(ServerMessage::Error { message, .. }) => Err(anyhow!("{message}")),
+                Ok(_) => Err(anyhow!("the thread wasn't created")),
+                Err(e) => Err(e.context(host_name)),
+            };
+            match created {
+                Ok(()) => remote::watch(&svc, &id),
+                Err(_) => svc.storage.lock().unwrap().remove_remote_child(&id)?,
+            }
+            created
+        });
+        detached.await.map_err(|e| anyhow!("the spawn was not finished: {e}"))??;
+        learn(&thread_id, Some(&host.name));
+        Ok(RemoteSpawn { thread_id, workspace })
+    }
+
+    async fn remote_kid(&mut self, kid: &RemoteChild) -> String {
+        let fallback = link(&kid.thread_id, kid.name.as_deref());
+        let host = match self.host(&kid.host).await {
+            Ok(host) => host,
+            Err(e) => return format!("- {fallback} host={}: not reached ({e:#})", kid.host),
+        };
+        match self.threads(&host).await {
+            Ok(threads) => match threads.into_iter().find(|t| t.id == kid.thread_id) {
+                Some(thread) => self.found(&host, thread, None).await.describe(),
+                None => format!("- {fallback} host={}: gone (deleted there)", kid.host),
+            },
+            Err(e) => format!("- {fallback} host={}: not reached ({e:#})", kid.host),
         }
     }
 
@@ -617,6 +671,7 @@ impl Hosts {
             workspace: p.workspace.unwrap_or(false),
             base: p.base.clone(),
             parent: None,
+            parent_service: None,
             name: Some(name.to_owned()),
             report: Report::default(),
             notify: Notify::default(),
@@ -665,6 +720,9 @@ impl Hosts {
         let prompt =
             |id| ClientMessage::Prompt { id, thread_id, text, mode, model: None, effort: None, images: vec![], title: None, tools: None };
         let sent = self.request(&f.host, prompt).await;
+        if sent.as_ref().is_ok() || sent.as_ref().is_err_and(|e| e.is::<NoReply>()) {
+            remote::sent(&self.svc, &f.thread.id);
+        }
         sent.map_err(|e| may_have(e, "the thread may have got the message anyway: `read` it before sending again"))?;
         Ok(f)
     }

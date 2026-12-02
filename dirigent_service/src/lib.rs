@@ -10,6 +10,7 @@ mod logging;
 mod mcp;
 pub mod platform;
 mod proxy;
+mod remote;
 mod screen;
 mod server;
 mod storage;
@@ -25,7 +26,8 @@ use dirigent_agent::session::{Prompt, Session, Thread};
 use dirigent_agent::{Agent, Out};
 use dirigent_protocol::transcript::{Body, Entry, Event, Notice};
 use dirigent_protocol::{
-    ClientMessage, FirstPrompt, HostInfo, ModelInfo, Notify, PromptMode, Report, ServerMessage, Setup, ThreadSummary, TitleGen, Vcs,
+    ClientMessage, FirstPrompt, HostInfo, ModelInfo, Notify, PromptMode, Report, ServerMessage, Settled, Setup, ThreadSummary, TitleGen,
+    Vcs,
 };
 use live::Live;
 use server::Conn;
@@ -33,6 +35,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 use storage::Storage;
 use tokio::sync::broadcast;
@@ -68,8 +71,10 @@ pub struct Service {
     logins: mcp::Logins,
     proxy: proxy::Poller,
     screens: screen::Screens,
+    watchers: remote::Watchers,
     pub push: broadcast::Sender<ServerMessage>,
     list_due: tokio::sync::Notify,
+    lists_pushed: tokio::sync::watch::Sender<u64>,
     pub host_name: String,
     pub service_id: String,
 }
@@ -97,13 +102,17 @@ impl Service {
     }
 
     fn threads(&self) -> Result<Vec<ThreadSummary>> {
-        let mut threads = self.storage.lock().unwrap().list_threads()?;
+        let (mut threads, awaiting) = {
+            let storage = self.storage.lock().unwrap();
+            (storage.list_threads()?, storage.awaiting_remote()?)
+        };
         let missing = self.missing.lock().unwrap();
         let starting = self.starting.lock().unwrap();
         for t in &mut threads {
             t.running_since = self.live.running_since(&t.id).or(t.prompted_at.filter(|_| starting.contains_key(&t.id)));
             let jobs = self.live.jobs(&t.id);
             (t.jobs, t.free_jobs) = (jobs.waited_on, jobs.left_running);
+            t.awaits_remote = awaiting.contains(&t.id);
             t.workspace_missing = missing.threads.contains(&t.id);
             t.setup = match starting.get(&t.id) {
                 Some(Starting::MakingWorkspace) => Some(Setup::Workspace),
@@ -134,6 +143,7 @@ impl Service {
             Ok(threads) => self.push(ServerMessage::Threads { reply_to: None, threads }),
             Err(e) => error!("list threads: {e:#}"),
         }
+        self.lists_pushed.send_modify(|n| *n += 1);
     }
 
     fn push_threads_soon(&self) {
@@ -210,6 +220,7 @@ impl Service {
             | ClientMessage::FocusThread { id, .. }
             | ClientMessage::SearchThreads { id, .. }
             | ClientMessage::DeleteThread { id, .. }
+            | ClientMessage::WaitThread { id, .. }
             | ClientMessage::ListModels { id }
             | ClientMessage::LoginAnswer { id, .. }
             | ClientMessage::LoginCancel { id, .. }
@@ -275,12 +286,26 @@ impl Service {
                 }
                 ServerMessage::Thread { reply_to: id, thread_id, entries }
             }
-            ClientMessage::CreateThread { id, thread_id, project_id, workspace, base, parent, name, report, notify, prompt } => {
+            ClientMessage::CreateThread {
+                id,
+                thread_id,
+                project_id,
+                workspace,
+                base,
+                parent,
+                parent_service,
+                name,
+                report,
+                notify,
+                prompt,
+            } => {
                 let thread_id = new_thread_id(thread_id)?;
+                anyhow::ensure!(parent_service.is_none() || parent.is_some(), "`parent_service` without a `parent`");
+                let local_parent = parent.as_deref().filter(|_| parent_service.is_none());
                 let thread = {
                     let storage = self.storage.lock().unwrap();
                     let mut cwd = storage.project_path(&project_id)?.ok_or_else(|| anyhow!("no such project"))?;
-                    if let Some(p) = &parent {
+                    if let Some(p) = local_parent {
                         let parent_cwd = storage.thread_cwd(p)?.ok_or_else(|| anyhow!("no such parent thread"))?;
                         anyhow::ensure!(storage.depth(p)? + 1 < MAX_DEPTH, "sub-agents can't nest deeper than {MAX_DEPTH} levels");
                         if !workspace {
@@ -288,7 +313,10 @@ impl Service {
                         }
                     }
                     let thread = storage.create_thread(&thread_id, &project_id, &cwd, parent.as_deref(), name.as_deref(), now())?;
-                    if let Some(p) = &parent {
+                    if let Some(host) = &parent_service {
+                        storage.set_parent_service(&thread_id, host)?;
+                    }
+                    if let Some(p) = local_parent {
                         storage.set_tools(&thread_id, &storage.thread_tools(p)?)?;
                         storage.set_report(&thread_id, report, notify)?;
                     }
@@ -305,6 +333,7 @@ impl Service {
                     thread = %thread_id,
                     project = %project_id,
                     parent = parent.as_deref().map(tracing::field::display),
+                    parent_service = parent_service.as_deref().map(tracing::field::display),
                     workspace,
                     "thread created"
                 );
@@ -312,10 +341,15 @@ impl Service {
                     if prompt.is_some() {
                         self.push_threads();
                     }
-                    let (this, id) = (self.clone(), thread_id.clone());
-                    let made = tokio::task::spawn_blocking(move || this.move_to_workspace(&id, Moving::NewThread, base.as_deref()))
-                        .await
-                        .unwrap_or_else(|e| Err(anyhow!("making the workspace failed: {e}")));
+                    let (this, id, fetch) = (self.clone(), thread_id.clone(), parent_service.is_some());
+                    let made = tokio::task::spawn_blocking(move || {
+                        if fetch {
+                            this.fetch_project(&id);
+                        }
+                        this.move_to_workspace(&id, Moving::NewThread, base.as_deref())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow!("making the workspace failed: {e}")));
                     if let Err(e) = made {
                         return Err(self.abandon(&thread_id, e));
                     }
@@ -329,6 +363,7 @@ impl Service {
                         return Err(self.abandon(&thread_id, e));
                     }
                     self.starting.lock().unwrap().remove(&thread_id);
+                    self.push_threads_soon();
                 }
                 let thread = self.threads()?.into_iter().find(|t| t.id == thread_id).unwrap_or(thread);
                 ServerMessage::ThreadCreated { reply_to: id, thread: Box::new(thread) }
@@ -597,7 +632,36 @@ impl Service {
                 self.delete_thread(&thread_id)?;
                 ServerMessage::Ok { reply_to: id }
             }
+            ClientMessage::WaitThread { id, thread_id, seen } => {
+                let mut lists = self.lists_pushed.subscribe();
+                loop {
+                    if let Poll::Ready(settled) = self.settled_past(&thread_id, seen.as_deref())? {
+                        return Ok(ServerMessage::ThreadSettled { reply_to: id, thread_id, settled });
+                    }
+                    tokio::select! {
+                        _ = conn.out.closed() => anyhow::bail!("the connection closed"),
+                        pushed = lists.changed() => pushed?,
+                    }
+                }
+            }
         })
+    }
+
+    fn settled_past(&self, thread_id: &str, seen: Option<&str>) -> Result<Poll<Option<Settled>>> {
+        let storage = self.storage.lock().unwrap();
+        if storage.thread_cwd(thread_id)?.is_none() {
+            return Ok(Poll::Ready(None));
+        }
+        let family = storage.family(thread_id)?;
+        let works = self.live.any_working(&family) || family.iter().any(|t| self.starting(t));
+        if works || storage.last_entry_id(thread_id)?.as_deref() == seen {
+            return Ok(Poll::Pending);
+        }
+        let Some(mut settled) = settled(&storage, thread_id)? else { return Ok(Poll::Ready(None)) };
+        for sub_agent in family.iter().filter(|t| *t != thread_id) {
+            settled.asks.extend(storage.thread(sub_agent)?.iter().flat_map(questions));
+        }
+        Ok(Poll::Ready(Some(settled)))
     }
 
     fn unload_idle_sessions(&self) {
@@ -733,35 +797,36 @@ impl Service {
     }
 
     async fn on_child_settled(&self, thread_id: &str, parent: &str) {
-        let (name, asks, reply, (report, notify)) = {
+        let (settled, (report, notify)) = {
             let storage = self.storage.lock().unwrap();
-            let summary = storage.list_threads().ok().and_then(|ts| ts.into_iter().find(|t| t.id == thread_id));
-            let name = summary.as_ref().and_then(|t| t.name.clone());
-            let asks: Vec<String> =
-                summary.map(|t| t.asks.iter().flat_map(|a| a.questions.iter().map(|q| q.text.clone())).collect()).unwrap_or_default();
-            (name, asks, storage.last_reply(thread_id).ok().flatten(), storage.report(thread_id).unwrap_or_default())
+            (settled(&storage, thread_id).ok().flatten().unwrap_or_default(), storage.report(thread_id).unwrap_or_default())
         };
-        let name = name.unwrap_or_else(|| "untitled".into());
-        let who = format!("Sub-agent \"{name}\" (thread {thread_id})");
-        let content = if !asks.is_empty() {
-            format!("{who} is waiting on the user's answer to:\n{}", asks.iter().map(|q| format!("- {q}")).collect::<Vec<_>>().join("\n"))
-        } else {
-            match &reply {
-                Some(_) if report == Report::Done => format!("{who} finished. Use `read` for its reply."),
-                Some(r) => format!("{who} finished. Its reply:\n\n{}", truncate(r, NOTICE_CHARS)),
-                None => format!("{who} stopped without a reply (aborted or failed)."),
-            }
-        };
-        let notice = Notice::Child {
-            text: content,
-            thread_id: thread_id.to_owned(),
-            name,
-            asking: !asks.is_empty(),
-            failed: asks.is_empty() && reply.is_none(),
-        };
-        info!(thread = %parent, child = %thread_id, "notifying parent of sub-agent");
+        self.notify_parent(parent, thread_id, child_notice(thread_id, None, &settled, report), notify).await;
+    }
+
+    fn wake_parent(&self, parent: &str) {
+        if let Err(e) = self.storage.lock().unwrap().unarchive(parent) {
+            error!(thread = %parent, "unarchive: {e:#}");
+        }
+        self.live.begin_run(parent);
+        self.live.notice_coming(parent);
+        self.push_threads_soon();
+    }
+
+    async fn notify_parent(&self, parent: &str, child: &str, notice: Notice, notify: Notify) {
+        info!(thread = %parent, child = %child, "notifying parent of sub-agent");
         if let Err(e) = self.notify_thread(parent, notice, notify).await {
-            error!(thread = %parent, child = %thread_id, "notify parent: {e:#}");
+            error!(thread = %parent, child = %child, "notify parent: {e:#}");
+        }
+        self.live.notice_arrived(parent);
+        self.push_threads_soon();
+    }
+
+    fn fetch_project(&self, thread_id: &str) {
+        let fetched = self.thread_repo(thread_id).and_then(|(repo, vcs)| vcs::fetch(vcs, &repo));
+        match fetched {
+            Ok(()) => info!(thread = %thread_id, "fetched the project for a remote parent"),
+            Err(e) => warn!(thread = %thread_id, "fetch for a remote parent: {e:#}"),
         }
     }
 
@@ -891,6 +956,10 @@ impl Service {
                     }
                     Event::RunEnd => {
                         self.screens.clear(&thread_id);
+                        parent = self.storage.lock().unwrap().local_parent(&thread_id).ok().flatten();
+                        if let Some(parent) = &parent {
+                            self.wake_parent(parent);
+                        }
                         let ms = self.live.settle(&thread_id);
                         info!(thread = %thread_id, secs = ms.map(|ms| ms / 1000), "run ended");
                         if let Some(ms) = ms
@@ -898,7 +967,6 @@ impl Service {
                         {
                             error!(thread = %thread_id, "set last run: {e:#}");
                         }
-                        parent = self.storage.lock().unwrap().thread_parent(&thread_id).ok().flatten();
                     }
                     Event::CompactionStart => self.live.set_compacting(&thread_id, true),
                     Event::CompactionEnd => self.live.set_compacting(&thread_id, false),
@@ -906,10 +974,6 @@ impl Service {
                     _ => {}
                 }
                 if let Some(parent) = parent {
-                    if let Err(e) = self.storage.lock().unwrap().unarchive(&parent) {
-                        error!(thread = %parent, "unarchive: {e:#}");
-                    }
-                    self.live.begin_run(&parent);
                     let (this, id) = (self.clone(), thread_id.clone());
                     tokio::spawn(async move { this.on_child_settled(&id, &parent).await });
                 }
@@ -969,13 +1033,47 @@ impl dirigent_agent::Host for AgentHost {
 
     fn children_busy(&self, thread_id: &str) -> bool {
         let Some(svc) = self.0.upgrade() else { return false };
-        svc.threads()
-            .map_or(true, |threads| threads.iter().any(|t| t.parent_id.as_deref() == Some(thread_id) && (t.running() || t.jobs > 0)))
+        svc.threads().map_or(true, |threads| {
+            threads.iter().any(|t| {
+                (t.id == thread_id && t.awaits_remote) || (t.parent_id.as_deref() == Some(thread_id) && (t.running() || t.jobs > 0))
+            })
+        })
     }
 
     fn tools(&self, thread_id: &str) -> Vec<Arc<dyn dirigent_agent::tool::Tool>> {
         vec![Arc::new(dirigent::Dirigent::new(self.0.clone(), thread_id))]
     }
+}
+
+fn child_notice(thread_id: &str, host: Option<&str>, settled: &Settled, report: Report) -> Notice {
+    let name = settled.name.clone().unwrap_or_else(|| "untitled".into());
+    let on = host.map(|h| format!(", on {h}")).unwrap_or_default();
+    let who = format!("Sub-agent \"{name}\" (thread {thread_id}{on})");
+    let (asks, reply) = (&settled.asks, &settled.reply);
+    let text = if !asks.is_empty() {
+        format!("{who} is waiting on the user's answer to:\n{}", asks.iter().map(|q| format!("- {q}")).collect::<Vec<_>>().join("\n"))
+    } else {
+        match reply {
+            Some(_) if report == Report::Done => format!("{who} finished. Use `read` for its reply."),
+            Some(r) => format!("{who} finished. Its reply:\n\n{}", truncate(r, NOTICE_CHARS)),
+            None => format!("{who} stopped without a reply (aborted or failed)."),
+        }
+    };
+    Notice::Child { text, thread_id: thread_id.to_owned(), name, asking: !asks.is_empty(), failed: asks.is_empty() && reply.is_none() }
+}
+
+fn settled(storage: &Storage, thread_id: &str) -> Result<Option<Settled>> {
+    let Some(thread) = storage.thread(thread_id)? else { return Ok(None) };
+    Ok(Some(Settled {
+        asks: questions(&thread),
+        name: thread.name,
+        reply: storage.last_reply(thread_id)?,
+        last: storage.last_entry_id(thread_id)?,
+    }))
+}
+
+fn questions(thread: &ThreadSummary) -> Vec<String> {
+    thread.asks.iter().flat_map(|a| a.questions.iter().map(|q| q.text.clone())).collect()
 }
 
 pub(crate) fn now() -> i64 {
@@ -1140,8 +1238,10 @@ pub async fn run(port: u16) -> Result<()> {
         logins: Default::default(),
         proxy: Default::default(),
         screens: Default::default(),
+        watchers: Default::default(),
         push: broadcast::channel(1024).0,
         list_due: Default::default(),
+        lists_pushed: tokio::sync::watch::channel(0).0,
         host_name,
         service_id,
     });
@@ -1151,6 +1251,7 @@ pub async fn run(port: u16) -> Result<()> {
         let svc = svc.clone();
         async move { svc.push_due_lists().await }
     });
+    remote::resume(&svc);
     tokio::spawn({
         let svc = svc.clone();
         async move {

@@ -12,6 +12,7 @@ struct Inner {
     jobs: HashMap<String, Jobs>,
     nix_shells: HashSet<String>,
     compacting: HashMap<String, i64>,
+    notices_coming: HashMap<String, u32>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -33,6 +34,27 @@ impl Live {
         let mut inner = self.inner.lock().unwrap();
         inner.compacting.remove(thread_id);
         inner.running.remove(thread_id).map(|since| crate::now() - since)
+    }
+
+    pub fn any_working(&self, threads: &[String]) -> bool {
+        let inner = self.inner.lock().unwrap();
+        threads.iter().any(|t| {
+            inner.running.contains_key(t) || inner.jobs.get(t).is_some_and(|j| j.waited_on > 0) || inner.notices_coming.contains_key(t)
+        })
+    }
+
+    pub fn notice_coming(&self, thread_id: &str) {
+        *self.inner.lock().unwrap().notices_coming.entry(thread_id.to_owned()).or_default() += 1;
+    }
+
+    pub fn notice_arrived(&self, thread_id: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(n) = inner.notices_coming.get_mut(thread_id) {
+            *n -= 1;
+            if *n == 0 {
+                inner.notices_coming.remove(thread_id);
+            }
+        }
     }
 
     pub fn jobs(&self, thread_id: &str) -> Jobs {

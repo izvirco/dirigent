@@ -92,6 +92,12 @@ scripts/ui.sh log 400 | grep 'bench scroll'
 - **Sub-agents**: prompt "use the dirigent tool to spawn a sub-agent named … with model
   claude-haiku-5-5 whose task is …". A job with `notify: "never"` leaves a finished thread with a job
   running. `create_thread` without a prompt pushes nothing until an `archive_thread`. `open` jumps to a thread.
+- **A sub-agent on another host**: a remote host (above), and a project on each side, both clones of one small
+  test repo with a bare origin, all outside the session dir. Push a commit from the app's clone and prompt "spawn
+  a sub-agent on host remote … with base <its commit id>". The parent's side is a row of `remote_children` in
+  `data/service.db` (`state`: `working`, `asking`, `settled`), the child's a thread with a `parent_service` in the
+  remote's. `stop` and `start` while the child works: the row's watcher asks again. `delete_thread` on the
+  remote while it works, or its host taken out of `hosts.toml`: the parent hears it is gone or out of reach. The remote's log has the parent's `wait_thread` requests.
 - **Refused messages**: a model the proxy doesn't serve: `"model":"nope"` in an `rpc` prompt, or
   `UPDATE threads SET model = 'nope'` in `service.db` with the app stopped. A host without a proxy: Settings › Proxy ›
   Remove (the setup's proxy step and the model picker's `Set up the proxy` show then).

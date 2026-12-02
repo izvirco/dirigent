@@ -41,6 +41,10 @@ impl Index {
                 index.kids.entry(parent.clone()).or_default().push(i);
             }
         }
+        for (i, t) in list.iter().enumerate().filter(|(_, t)| t.awaits_remote) {
+            index.busy_below[i] = true;
+            index.mark_ancestors_not_yet_marked(list, t);
+        }
         for t in list.iter().filter(|t| t.running() || t.jobs > 0) {
             index.mark_ancestors_not_yet_marked(list, t);
         }
@@ -73,6 +77,18 @@ impl Threads {
     pub fn busy_below(&self, id: &str) -> bool {
         let index = self.index();
         index.by_id.get(id).is_some_and(|&i| index.busy_below[i])
+    }
+}
+
+pub fn find<'a>(hosts: &'a [HostState], id: &str, prefer: &str) -> Option<(&'a str, &'a ThreadSummary)> {
+    let on = |h: &'a HostState| h.threads.by_id(id).map(|t| (h.name.as_str(), t));
+    hosts.iter().filter(|h| h.name == prefer).find_map(on).or_else(|| hosts.iter().find_map(on))
+}
+
+pub fn listed(hosts: &[HostState], t: &ThreadSummary) -> bool {
+    match &t.parent_id {
+        None => true,
+        Some(parent) => t.parent_service.is_some() && !hosts.iter().any(|h| h.threads.by_id(parent).is_some()),
     }
 }
 
@@ -170,7 +186,7 @@ pub fn groups(hosts: &[HostState], links: &Links, names: &Names, order: &[String
 
     let mut orphans = vec![];
     for host in hosts {
-        for thread in host.threads.iter().filter(|t| t.top_level()) {
+        for thread in host.threads.iter().filter(|t| listed(hosts, t)) {
             let key = thread
                 .project_id
                 .as_ref()
@@ -293,6 +309,7 @@ mod tests {
             workspace: None,
             workspace_missing: false,
             parent_id: None,
+            parent_service: None,
             snoozed: false,
             pinned: false,
             seen_at: None,
@@ -300,6 +317,7 @@ mod tests {
             prompted_at: None,
             jobs: 0,
             free_jobs: 0,
+            awaits_remote: false,
             spend: Default::default(),
             forked_from: None,
             setup: None,
@@ -460,6 +478,40 @@ mod tests {
         threads.retain(|t| t.id != "c1");
         assert_eq!(busy(&threads), [false; 6]);
         assert!(threads.by_id("c1").is_none());
+    }
+
+    #[test]
+    fn sub_agents_on_another_host() {
+        let remote = |id: &str, parent: &str| ThreadSummary { parent_service: Some("a-service".into()), ..child(id, parent) };
+        let hosts = vec![
+            host("a", vec![], vec![thread("p", None, 0), child("k", "p"), thread("q", None, 0)]),
+            host(
+                "b",
+                vec![],
+                vec![remote("r", "p"), child("rk", "r"), remote("s", "k"), remote("stray", "elsewhere"), child("lost", "deleted")],
+            ),
+        ];
+        let (_, orphans) = groups(&hosts, &Links::new(), &Names::new(), &[]);
+        let mut shown: Vec<&str> = orphans.iter().map(|(_, t)| t.id.as_str()).collect();
+        shown.sort();
+        assert_eq!(shown, ["p", "q", "stray"]);
+        assert_eq!(find(&hosts, "r", "a").map(|(h, t)| (h, t.id.as_str())), Some(("b", "r")));
+        assert_eq!(find(&hosts, "p", "b").map(|(h, t)| (h, t.id.as_str())), Some(("a", "p")));
+        assert!(find(&hosts, "gone", "a").is_none());
+    }
+
+    #[test]
+    fn a_thread_that_awaits_a_remote_sub_agent_has_work_below() {
+        let mut threads = Threads::from(vec![
+            thread("p", None, 0),
+            ThreadSummary { awaits_remote: true, ..child("k", "p") },
+            child("g", "k"),
+            thread("q", None, 0),
+        ]);
+        let busy = |threads: &Threads| ["p", "k", "g", "q"].map(|id| threads.busy_below(id));
+        assert_eq!(busy(&threads), [true, true, false, false]);
+        threads.iter_mut().find(|t| t.id == "k").unwrap().awaits_remote = false;
+        assert_eq!(busy(&threads), [false; 4]);
     }
 
     #[test]

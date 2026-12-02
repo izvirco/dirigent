@@ -8,17 +8,26 @@ use std::path::Path;
 /// brings its files to the new commit; that is done here, once, and the command retried,
 /// so a thread's workspace follows what the user did to its history.
 fn run(program: &str, dir: &Path, args: &[&str]) -> Result<String> {
-    match run_once(program, dir, args) {
+    run_with(program, dir, args, &[])
+}
+
+fn run_with(program: &str, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
+    match run_once_with(program, dir, args, env) {
         Err(e) if program == "jj" && e.to_string().contains("working copy is stale") => {
             run_once("jj", dir, &["workspace", "update-stale"])?;
-            run_once(program, dir, args)
+            run_once_with(program, dir, args, env)
         }
         r => r,
     }
 }
 
 fn run_once(program: &str, dir: &Path, args: &[&str]) -> Result<String> {
-    let out = crate::platform::command(program).current_dir(dir).args(args).output().with_context(|| format!("run {program}"))?;
+    run_once_with(program, dir, args, &[])
+}
+
+fn run_once_with(program: &str, dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String> {
+    let mut command = crate::platform::command(program);
+    let out = command.current_dir(dir).args(args).envs(env.iter().copied()).output().with_context(|| format!("run {program}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(anyhow!("{program} {}: {}", args.join(" "), err.trim()));
@@ -80,6 +89,21 @@ pub fn refs(vcs: Vcs, path: &Path) -> Vec<String> {
         Vcs::Jj => run("jj", path, &["bookmark", "list", "--ignore-working-copy", "-T", "name ++ \"\\n\""]),
     };
     out.map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()).unwrap_or_default()
+}
+
+/// Fetch what the repo's remote (`origin`) has that it doesn't, without waiting on a prompt for
+/// a password or a host key.
+pub fn fetch(vcs: Vcs, repo: &Path) -> Result<()> {
+    let own_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some() || run("git", repo, &["config", "--get", "core.sshCommand"]).is_ok();
+    let mut env = vec![("GIT_TERMINAL_PROMPT", "0")];
+    if !own_ssh {
+        env.push(("GIT_SSH_COMMAND", "ssh -o BatchMode=yes"));
+    }
+    match vcs {
+        Vcs::Git => run_with("git", repo, &["fetch", "origin"], &env),
+        Vcs::Jj => run_with("jj", repo, &["git", "fetch"], &env),
+    }
+    .map(drop)
 }
 
 pub fn default_base(vcs: Vcs) -> &'static str {
@@ -222,6 +246,45 @@ mod tests {
         remove_workspace(Vcs::Jj, repo.path(), &dest, "0198-abcdef12").unwrap();
         assert!(!dest.exists());
         assert!(!run("jj", repo.path(), &["workspace", "list"]).unwrap().contains("dirigent-abcdef12"));
+    }
+
+    fn clone_behind_origin() -> (tempfile::TempDir, std::path::PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let (origin, ours, theirs) = (dir.path().join("origin.git"), dir.path().join("ours"), dir.path().join("theirs"));
+        let git = |dir: &Path, args: &[&str]| run("git", dir, &[&["-c", "user.name=t", "-c", "user.email=t@t"], args].concat()).unwrap();
+        git(dir.path(), &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        git(dir.path(), &["clone", "-q", &origin.to_string_lossy(), "theirs"]);
+        git(&theirs, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        git(&theirs, &["push", "-q", "origin", "main"]);
+        git(dir.path(), &["clone", "-q", &origin.to_string_lossy(), "ours"]);
+        git(&theirs, &["commit", "-q", "--allow-empty", "-m", "for the sub-agent"]);
+        git(&theirs, &["push", "-q", "origin", "HEAD:refs/heads/handoff"]);
+        let commit = git(&theirs, &["rev-parse", "HEAD"]).trim().to_owned();
+        (dir, ours, commit)
+    }
+
+    #[test]
+    fn a_fetch_brings_a_pushed_commit_to_start_from() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let (dir, ours, commit) = clone_behind_origin();
+        let dest = dir.path().join("ws");
+        assert!(add_workspace(Vcs::Git, &ours, &dest, "0198-abcdef12", Some(&commit)).is_err());
+        fetch(Vcs::Git, &ours).unwrap();
+        add_workspace(Vcs::Git, &ours, &dest, "0198-abcdef12", Some(&commit)).unwrap();
+        assert_eq!(run("git", &dest, &["rev-parse", "HEAD"]).unwrap().trim(), commit);
+
+        if Command::new("jj").arg("--version").output().is_err() {
+            return;
+        }
+        let (dir, ours, commit) = clone_behind_origin();
+        run("jj", &ours, &["git", "init", "--colocate"]).unwrap();
+        let dest = dir.path().join("ws");
+        assert!(add_workspace(Vcs::Jj, &ours, &dest, "0198-abcdef12", Some(&commit)).is_err());
+        fetch(Vcs::Jj, &ours).unwrap();
+        add_workspace(Vcs::Jj, &ours, &dest, "0198-abcdef12", Some(&commit)).unwrap();
+        assert_eq!(run("jj", &dest, &["log", "-r", "@-", "--no-graph", "-T", "commit_id"]).unwrap().trim(), commit);
     }
 
     #[test]
