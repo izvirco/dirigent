@@ -8,7 +8,7 @@ use crate::mcp;
 use crate::net::{CONNECT_LIST_ID, HostStatus, Incoming, Net};
 use crate::orchestra::{self, LineageNode};
 use crate::outbox::{Change, Outbox};
-use crate::projects::{self, HostState, Links};
+use crate::projects::{self, HostState, Links, Threads};
 use crate::proxy;
 use crate::select::{Doc, OpenAppLink, Selection};
 use crate::theme::{self, Status, text, u};
@@ -801,6 +801,10 @@ impl Dirigent {
         self.host(host)?.threads.by_id(id)
     }
 
+    pub fn find_thread(&self, id: &str, prefer: &str) -> Option<(&str, &ThreadSummary)> {
+        projects::find(&self.hosts, id, prefer)
+    }
+
     fn is_pending(&self, host: &str, id: &str) -> bool {
         self.pending.iter().any(|p| p.target.host == host && p.thread.id == id)
     }
@@ -950,8 +954,9 @@ impl Dirigent {
     }
 
     pub fn all_threads(&self) -> Vec<(&str, &ThreadSummary)> {
+        let hosts = &self.hosts;
         let mut all: Vec<_> =
-            self.hosts.iter().flat_map(|h| h.threads.iter().filter(|t| t.top_level()).map(move |t| (h.name.as_str(), t))).collect();
+            hosts.iter().flat_map(|h| h.threads.iter().filter(|t| projects::listed(hosts, t)).map(move |t| (h.name.as_str(), t))).collect();
         all.sort_by_key(|(_, t)| std::cmp::Reverse(t.updated_at));
         all
     }
@@ -964,7 +969,11 @@ impl Dirigent {
     }
 
     pub fn lineage(&self, host: &str, id: &str) -> Option<Vec<LineageNode<'_>>> {
-        orchestra::lineage(&self.host(host)?.threads, id, &self.unfolded)
+        orchestra::lineage(&self.thread_lists(), host, id, &self.unfolded)
+    }
+
+    pub fn thread_lists(&self) -> Vec<(&str, &Threads)> {
+        self.hosts.iter().map(|h| (h.name.as_str(), &h.threads)).collect()
     }
 
     pub fn toggle_unfolded(&mut self, parent: &str, cx: &mut Context<Self>) {
@@ -1308,7 +1317,7 @@ impl Dirigent {
             }
             ServerMessage::Focus { thread_id } => self.show_thread(&host, &thread_id, cx),
             ServerMessage::Update { version, .. } => self.on_host_update(&host, version),
-            ServerMessage::Search { .. } | ServerMessage::Hosts { .. } => {}
+            ServerMessage::Search { .. } | ServerMessage::Hosts { .. } | ServerMessage::ThreadSettled { .. } => {}
             ServerMessage::ThreadCreated { reply_to, thread } => {
                 let pending = self.take_pending(&host, reply_to);
                 if let Some(h) = self.host_mut(&host)
@@ -1568,11 +1577,13 @@ impl Dirigent {
         let Some(id) = link.url.strip_prefix("dirigent://thread/") else {
             return self.toast(format!("Can't open {}", link.url), cx);
         };
-        match self.hosts.iter().find(|h| h.threads.iter().any(|t| t.id == id)) {
-            Some(h) => {
-                let host = h.name.clone();
-                self.select_thread(&host, id, cx);
-            }
+        let prefer = self.open().map(|t| t.host.clone()).unwrap_or_default();
+        self.open_by_id(id, &prefer, cx);
+    }
+
+    pub fn open_by_id(&mut self, id: &str, prefer: &str, cx: &mut Context<Self>) {
+        match self.find_thread(id, prefer).map(|(h, _)| h.to_owned()) {
+            Some(host) => self.select_thread(&host, id, cx),
             None => self.toast("Thread not found: it was deleted, or lives on a host this desktop doesn't connect to", cx),
         }
     }
@@ -2370,7 +2381,7 @@ impl Dirigent {
         }
         let family_runs = match self.open() {
             Some(open) => match self.lineage(&open.host, &open.id) {
-                Some(family) => family.iter().any(|n| matches!(n.line, orchestra::Line::Thread(t) if t.running())),
+                Some(family) => family.iter().any(|n| matches!(n.line, orchestra::Line::Thread(_, t) if t.running())),
                 None => self.is_running(),
             },
             None => true,
@@ -3487,6 +3498,7 @@ impl Dirigent {
                     workspace,
                     base,
                     parent: None,
+                    parent_service: None,
                     name: None,
                     report: Default::default(),
                     notify: Default::default(),

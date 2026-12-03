@@ -74,6 +74,11 @@ pub enum ClientMessage {
     /// `parent` makes it a sub-agent of that thread: it starts in the parent's cwd (unless
     /// `workspace`), and the parent is told when it finishes: with what (`report`) and when
     /// (`notify`); both are ignored without a parent.
+    /// `parent_service` (the `service_id` of the host `parent` lives on, when that is another
+    /// host) makes it a remote sub-agent: this host only stores the link. It starts in the
+    /// project's directory (unless `workspace`: then the project fetches first, so `base`
+    /// can be a commit the parent just pushed), takes its tools from `prompt`, and reports to
+    /// nobody here: the parent's host asks with `WaitThread`.
     /// `name` names it from the start (an agent names the threads it starts); a thread
     /// without one is titled from its first prompt.
     /// `prompt` sends the thread its first prompt in the same request (a `Prompt` in mode
@@ -95,6 +100,8 @@ pub enum ClientMessage {
         base: Option<String>,
         #[serde(default)]
         parent: Option<String>,
+        #[serde(default)]
+        parent_service: Option<String>,
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
@@ -292,6 +299,15 @@ pub enum ClientMessage {
     DeleteThread {
         id: u64,
         thread_id: String,
+    },
+    /// Reply (`ThreadSettled`) once the thread and its sub-agents on this host are idle (none
+    /// runs or starts, has a job it waits on or a sub-agent's notice on its way to it) and the
+    /// thread's last entry is not `seen`: at once if that holds already.
+    WaitThread {
+        id: u64,
+        thread_id: String,
+        #[serde(default)]
+        seen: Option<String>,
     },
     /// The models this host's proxy serves.
     ListModels {
@@ -586,6 +602,29 @@ pub enum ServerMessage {
         reply_to: u64,
         version: Option<String>,
     },
+    /// Reply to `WaitThread`: the thread as it settled, or `None`: there is no such thread
+    /// (never made, or deleted).
+    ThreadSettled {
+        reply_to: u64,
+        thread_id: String,
+        settled: Option<Settled>,
+    },
+}
+
+/// A thread at rest (`ServerMessage::ThreadSettled`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Settled {
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The texts of the questions it and its sub-agents on its host wait on the user for.
+    #[serde(default)]
+    pub asks: Vec<String>,
+    /// Its final reply: the last turn's closing text, if that turn ended with one.
+    #[serde(default)]
+    pub reply: Option<String>,
+    /// The id of its last entry: the `seen` to wait past next.
+    #[serde(default)]
+    pub last: Option<String>,
 }
 
 /// An MCP server in a host's `agent.toml` (see `ClientMessage::ListMcpServers`).
@@ -953,6 +992,9 @@ pub struct ThreadSummary {
     /// The thread that spawned this one as a sub-agent.
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// The `service_id` of the host the parent lives on, when that is another host.
+    #[serde(default)]
+    pub parent_service: Option<String>,
     /// Snoozed and not run since (see `ClientMessage::SnoozeThread`).
     #[serde(default)]
     pub snoozed: bool,
@@ -979,6 +1021,10 @@ pub struct ThreadSummary {
     /// Runtime state, never stored.
     #[serde(default)]
     pub free_jobs: u32,
+    /// It waits on a sub-agent of its own on another host, which works on a task and has not
+    /// settled since (`ClientMessage::WaitThread`). Runtime state, never stored.
+    #[serde(default)]
+    pub awaits_remote: bool,
     /// What the thread's own agent has consumed so far (its sub-agents not included, nor,
     /// in a fork, what its source spent on the history it copied).
     #[serde(default)]
@@ -1066,12 +1112,6 @@ impl ThreadSummary {
     pub fn asking(&self) -> bool {
         !self.asks.is_empty()
     }
-
-    /// Not spawned by another thread: what the desktop's lists show.
-    /// Sub-agents are reached through their parent's orchestration panel.
-    pub fn top_level(&self) -> bool {
-        self.parent_id.is_none()
-    }
 }
 
 /// The name an unnamed thread gets from its first prompt: the first non-blank line, cut to
@@ -1108,6 +1148,7 @@ mod tests {
             workspace: true,
             base: Some("main~2".into()),
             parent: Some("t0".into()),
+            parent_service: Some("5f0c".into()),
             name: Some("Review".into()),
             report: Report::Done,
             notify: Notify::WhenIdle,
@@ -1173,6 +1214,8 @@ mod tests {
         roundtrip(ClientMessage::SteerQueued { id: 40, thread_id: "t".into(), queued_id: "q".into() });
         roundtrip(ClientMessage::ArchiveThread { id: 7, thread_id: "t".into(), archived: true });
         roundtrip(ClientMessage::DeleteThread { id: 8, thread_id: "t".into() });
+        roundtrip(ClientMessage::WaitThread { id: 41, thread_id: "t".into(), seen: Some("e9".into()) });
+        roundtrip(ClientMessage::WaitThread { id: 42, thread_id: "t".into(), seen: None });
         roundtrip(ClientMessage::ListModels { id: 6 });
         roundtrip(ClientMessage::LoginAnswer { id: 28, login: 27, prompt: 1, value: "sk-x".into() });
         roundtrip(ClientMessage::ListMcpServers { id: 31 });
@@ -1225,12 +1268,17 @@ mod tests {
                 workspace: false,
                 base: None,
                 parent: None,
+                parent_service: None,
                 name: None,
                 report: Report::Reply,
                 notify: Notify::Asap,
                 prompt: None,
             }
         );
+        let w: ClientMessage = serde_json::from_value(json!({"type":"wait_thread","id":1,"thread_id":"t"})).unwrap();
+        assert_eq!(w, ClientMessage::WaitThread { id: 1, thread_id: "t".into(), seen: None });
+        let s: Settled = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(s, Settled::default());
         let s: ClientMessage = serde_json::from_value(json!({"type":"search_threads","id":1,"query":"x"})).unwrap();
         assert_eq!(s, ClientMessage::SearchThreads { id: 1, query: "x".into(), limit: 20 });
         let c: ClientMessage = serde_json::from_value(json!({"type":"cancel_queued","id":1,"thread_id":"t","text":"x"})).unwrap();
@@ -1238,9 +1286,9 @@ mod tests {
         let q: Event = serde_json::from_value(json!({"type":"queue","steering":["s"],"follow_up":[]})).unwrap();
         assert_eq!(q, Event::Queue { steering: vec!["s".into()], follow_up: vec![], ids: vec![] });
         assert!(!t.snoozed);
-        assert_eq!(t.parent_id, None);
+        assert_eq!((t.parent_id, t.parent_service), (None, None));
         assert_eq!(t.prompted_at, None);
-        assert_eq!((t.jobs, t.free_jobs), (0, 0));
+        assert_eq!((t.jobs, t.free_jobs, t.awaits_remote), (0, 0, false));
         assert_eq!(t.spend, Spend::default());
         assert_eq!(t.setup, None);
         assert_eq!(t.forked_from, None);
@@ -1272,6 +1320,7 @@ mod tests {
             workspace: Some("/ws/t".into()),
             workspace_missing: false,
             parent_id: Some("t0".into()),
+            parent_service: Some("5f0c".into()),
             snoozed: true,
             pinned: true,
             seen_at: Some(2),
@@ -1279,6 +1328,7 @@ mod tests {
             prompted_at: Some(4),
             jobs: 2,
             free_jobs: 1,
+            awaits_remote: true,
             spend: Spend { input: 10, output: 2, cached: 8, cost: 0.5 },
             forked_from: Some(ForkedFrom { thread_id: "t1".into(), entry_id: "e1".into() }),
             setup: Some(Setup::NixShell),
@@ -1353,6 +1403,17 @@ mod tests {
             images: vec![ImageAttachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1) }],
         });
         roundtrip(ServerMessage::Update { reply_to: 9, version: Some("0.0.11".into()) });
+        roundtrip(ServerMessage::ThreadSettled {
+            reply_to: 10,
+            thread_id: "t".into(),
+            settled: Some(Settled {
+                name: Some("Review".into()),
+                asks: vec!["db?".into()],
+                reply: Some("done".into()),
+                last: Some("e9".into()),
+            }),
+        });
+        roundtrip(ServerMessage::ThreadSettled { reply_to: 11, thread_id: "t".into(), settled: None });
         roundtrip(ServerMessage::Error { reply_to: Some(4), message: "boom".into() });
         roundtrip(ServerMessage::Entry { thread_id: "t".into(), entry: e });
         roundtrip(ServerMessage::Event { thread_id: "t".into(), event: Event::RunStart });

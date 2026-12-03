@@ -60,6 +60,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "pinned_entries", "TEXT"),
     ("threads", "spend", "TEXT"),
     ("threads", "forked_from", "TEXT"),
+    ("threads", "parent_service", "TEXT"),
 ];
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
@@ -171,7 +172,7 @@ impl Cache {
     pub fn threads(&self, host: &str) -> Result<Vec<ThreadSummary>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, project_id, cwd, name, model, thinking_level, created_at, updated_at, entry_count, archived, last_run_ms, workspace,
-                    parent_id, snoozed, prompted_at, pinned, seen_at, pinned_entries, spend, forked_from
+                    parent_id, snoozed, prompted_at, pinned, seen_at, pinned_entries, spend, forked_from, parent_service
              FROM threads WHERE host = ?1 ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map([host], |r| {
@@ -192,6 +193,7 @@ impl Cache {
                 workspace: r.get(11)?,
                 workspace_missing: false,
                 parent_id: r.get(12)?,
+                parent_service: r.get(20)?,
                 snoozed: r.get(13)?,
                 pinned: r.get(15)?,
                 seen_at: r.get(16)?,
@@ -199,6 +201,7 @@ impl Cache {
                 prompted_at: r.get(14)?,
                 jobs: 0,
                 free_jobs: 0,
+                awaits_remote: false,
                 spend: r.get::<_, Option<String>>(18)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
                 forked_from: r.get::<_, Option<String>>(19)?.and_then(|s| serde_json::from_str(&s).ok()),
                 setup: None,
@@ -224,8 +227,8 @@ impl Cache {
         }
         {
             let mut put = tx.prepare(
-                "INSERT OR REPLACE INTO threads (host, id, project_id, cwd, name, model, thinking_level, created_at, updated_at, entry_count, archived, last_run_ms, workspace, parent_id, snoozed, prompted_at, pinned, seen_at, pinned_entries, spend, forked_from)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+                "INSERT OR REPLACE INTO threads (host, id, project_id, cwd, name, model, thinking_level, created_at, updated_at, entry_count, archived, last_run_ms, workspace, parent_id, snoozed, prompted_at, pinned, seen_at, pinned_entries, spend, forked_from, parent_service)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
             )?;
             for t in threads.iter().filter(|t| known.get(t.id.as_str()).is_none_or(|k| k != t)) {
                 put.execute(params![
@@ -249,7 +252,8 @@ impl Cache {
                     t.seen_at,
                     serde_json::to_string(&t.pinned_entries)?,
                     serde_json::to_string(&t.spend)?,
-                    t.forked_from.as_ref().map(serde_json::to_string).transpose()?
+                    t.forked_from.as_ref().map(serde_json::to_string).transpose()?,
+                    t.parent_service
                 ])?;
             }
         }
@@ -479,6 +483,7 @@ mod tests {
             workspace: None,
             workspace_missing: false,
             parent_id: None,
+            parent_service: None,
             snoozed: false,
             pinned: false,
             seen_at: None,
@@ -486,6 +491,7 @@ mod tests {
             prompted_at: None,
             jobs: 0,
             free_jobs: 0,
+            awaits_remote: false,
             spend: Default::default(),
             forked_from: None,
             setup: None,
@@ -613,6 +619,8 @@ mod tests {
         t.pinned_entries = vec!["e1".into(), "e2".into()];
         t.spend = dirigent_protocol::Spend { input: 1200, output: 30, cached: 900, cost: 0.25 };
         t.forked_from = Some(dirigent_protocol::ForkedFrom { thread_id: "s".into(), entry_id: "e1".into() });
+        t.parent_id = Some("p".into());
+        t.parent_service = Some("5f0c".into());
         cache.set_threads("h", std::slice::from_ref(&t)).unwrap();
         assert_eq!(cache.threads("h").unwrap(), vec![t]);
     }

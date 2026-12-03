@@ -1,8 +1,10 @@
 ## 0.0.13 (draft)
 
 - A thread connects to an MCP server when it first uses it, not when it starts. A server that can't connect tells the agent why, not you with a toast ([#267])
+- An agent can spawn a sub-agent on another host. It hears back when that one finishes, as from a local one, and the sub-agent shows in its tree with the host's name ([#273])
 
 [#267]: https://forge.sebba.dev/izvir/dirigent/changes/267
+[#273]: https://forge.sebba.dev/izvir/dirigent/changes/273
 
 ## 0.0.12
 

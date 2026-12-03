@@ -105,11 +105,11 @@ pub fn render(this: &mut Dirigent, window: &Window, cx: &mut Context<Dirigent>) 
             .child(icon("git-branch", if missing { theme::t().warn } else { theme::t().fg_2 }).size(u(12.)))
             .child(name)
     });
-    let parent = summary.as_ref().and_then(|s| s.parent_id.clone()).and_then(|pid| this.summary(&host, &pid)).map(|p| Via {
-        host: host.clone(),
+    let parent = summary.as_ref().and_then(|s| s.parent_id.clone()).and_then(|pid| this.find_thread(&pid, &host)).map(|(h, p)| Via {
+        host: h.to_owned(),
         id: p.id.clone(),
         name: p.name.clone().unwrap_or_else(|| "Untitled".into()).into(),
-        status: this.status(&host, p),
+        status: this.status(h, p),
     });
     let crumb = div()
         .flex()
@@ -1452,7 +1452,7 @@ fn child_line(id: String, host: &str, thread_id: &str, text: &str, cx: &mut Cont
         .text_color(rgba(theme::t().fg_2))
         .cursor_pointer()
         .hover(|d| d.text_color(rgba(theme::t().fg)))
-        .on_click(cx.listener(move |this, _, _, cx| this.select_thread(&host, &thread_id, cx)))
+        .on_click(cx.listener(move |this, _, _, cx| this.open_by_id(&thread_id, &host, cx)))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {

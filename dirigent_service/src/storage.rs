@@ -98,7 +98,57 @@ CREATE TABLE IF NOT EXISTS proxy_samples (
     used REAL NOT NULL,
     PRIMARY KEY (at, account, name)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS remote_children (
+    thread_id TEXT PRIMARY KEY,
+    parent_id TEXT NOT NULL,
+    host TEXT NOT NULL,
+    name TEXT,
+    report TEXT,
+    notify TEXT,
+    seen TEXT,
+    state TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS remote_children_parent ON remote_children (parent_id);
 ";
+
+const COLUMNS: &[(&str, &str, &str)] = &[("threads", "parent_service", "TEXT")];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteChild {
+    pub thread_id: String,
+    pub parent_id: String,
+    pub host: String,
+    pub name: Option<String>,
+    pub report: Report,
+    pub notify: Notify,
+    pub seen: Option<String>,
+    pub state: Awaited,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Awaited {
+    Working,
+    Asking,
+    Settled,
+}
+
+impl Awaited {
+    fn as_str(self) -> &'static str {
+        match self {
+            Awaited::Working => "working",
+            Awaited::Asking => "asking",
+            Awaited::Settled => "settled",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "working" => Awaited::Working,
+            "asking" => Awaited::Asking,
+            _ => Awaited::Settled,
+        }
+    }
+}
 
 pub struct Storage {
     conn: Connection,
@@ -123,6 +173,12 @@ impl Storage {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(SCHEMA)?;
+        for (table, column, decl) in COLUMNS {
+            let exists = conn.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?.exists([column])?;
+            if !exists {
+                conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), [])?;
+            }
+        }
         Ok(Self { conn })
     }
 
@@ -188,17 +244,27 @@ impl Storage {
     }
 
     pub fn list_threads(&self) -> Result<Vec<ThreadSummary>> {
+        self.summaries(None)
+    }
+
+    pub fn thread(&self, id: &str) -> Result<Option<ThreadSummary>> {
+        Ok(self.summaries(Some(id))?.pop())
+    }
+
+    fn summaries(&self, only: Option<&str>) -> Result<Vec<ThreadSummary>> {
         let mut asks: HashMap<String, Vec<Ask>> = HashMap::new();
-        let mut stmt = self.conn.prepare("SELECT thread_id, json FROM asks ORDER BY created_at, rowid")?;
-        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let mut stmt =
+            self.conn.prepare("SELECT thread_id, json FROM asks WHERE ?1 IS NULL OR thread_id = ?1 ORDER BY created_at, rowid")?;
+        for row in stmt.query_map([only], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (thread_id, json) = row?;
             if let Ok(ask) = serde_json::from_str(&json) {
                 asks.entry(thread_id).or_default().push(ask);
             }
         }
         let mut pins: HashMap<String, Vec<String>> = HashMap::new();
-        let mut stmt = self.conn.prepare("SELECT thread_id, entry_id FROM message_pins ORDER BY rowid")?;
-        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let mut stmt =
+            self.conn.prepare("SELECT thread_id, entry_id FROM message_pins WHERE ?1 IS NULL OR thread_id = ?1 ORDER BY rowid")?;
+        for row in stmt.query_map([only], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (thread_id, entry_id) = row?;
             pins.entry(thread_id).or_default().push(entry_id);
         }
@@ -206,11 +272,12 @@ impl Storage {
             "SELECT t.id, p.id, t.cwd, t.name, t.model, t.effort, t.created_at, t.updated_at,
                     (SELECT COUNT(*) FROM entries e WHERE e.thread_id = t.id), t.archived_at IS NOT NULL, t.last_run_ms, t.workspace,
                     t.parent_id, t.snoozed_at IS NOT NULL AND t.updated_at <= t.snoozed_at, t.prompted_at, t.pinned, t.seen_at,
-                    t.spend_cost, t.spend_input, t.spend_output, t.spend_cached, t.forked_from, t.forked_at, t.locked
+                    t.spend_cost, t.spend_input, t.spend_output, t.spend_cached, t.forked_from, t.forked_at, t.locked, t.parent_service
              FROM threads t LEFT JOIN projects p ON p.id = t.project_id AND p.deleted_at IS NULL
+             WHERE ?1 IS NULL OR t.id = ?1
              ORDER BY t.updated_at DESC",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([only], |r| {
             let id: String = r.get(0)?;
             Ok(ThreadSummary {
                 asks: asks.remove(&id).unwrap_or_default(),
@@ -243,6 +310,7 @@ impl Storage {
                     .zip(r.get::<_, Option<String>>(22)?)
                     .map(|(thread_id, entry_id)| ForkedFrom { thread_id, entry_id }),
                 locked: r.get(23)?,
+                parent_service: r.get(24)?,
                 ..Default::default()
             })
         })?;
@@ -356,10 +424,80 @@ impl Storage {
         Ok(n == 1)
     }
 
-    pub fn thread_parent(&self, id: &str) -> Result<Option<String>> {
+    pub fn local_parent(&self, id: &str) -> Result<Option<String>> {
         let p: Option<Option<String>> =
-            self.conn.query_row("SELECT parent_id FROM threads WHERE id = ?1", [id], |r| r.get(0)).optional()?;
+            self.conn.query_row("SELECT parent_id FROM threads WHERE id = ?1 AND parent_service IS NULL", [id], |r| r.get(0)).optional()?;
         Ok(p.flatten())
+    }
+
+    pub fn set_parent_service(&self, id: &str, host: &str) -> Result<()> {
+        let n = self.conn.execute("UPDATE threads SET parent_service = ?2 WHERE id = ?1", params![id, host])?;
+        anyhow::ensure!(n == 1, "no such thread");
+        Ok(())
+    }
+
+    pub fn add_remote_child(&self, c: &RemoteChild) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO remote_children (thread_id, parent_id, host, name, report, notify, seen, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![c.thread_id, c.parent_id, c.host, c.name, word(c.report)?, word(c.notify)?, c.seen, c.state.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn remote_child(&self, thread_id: &str) -> Result<Option<RemoteChild>> {
+        Ok(self.remote_children_where("thread_id = ?1", thread_id)?.pop())
+    }
+
+    pub fn remote_children(&self, parent_id: &str) -> Result<Vec<RemoteChild>> {
+        self.remote_children_where("parent_id = ?1", parent_id)
+    }
+
+    pub fn awaited_remote_children(&self) -> Result<Vec<RemoteChild>> {
+        self.remote_children_where("state <> ?1", Awaited::Settled.as_str())
+    }
+
+    fn remote_children_where(&self, filter: &str, value: &str) -> Result<Vec<RemoteChild>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT thread_id, parent_id, host, name, report, notify, seen, state FROM remote_children WHERE {filter} ORDER BY rowid"
+        ))?;
+        let rows = stmt.query_map([value], |r| {
+            Ok(RemoteChild {
+                thread_id: r.get(0)?,
+                parent_id: r.get(1)?,
+                host: r.get(2)?,
+                name: r.get(3)?,
+                report: parse(r.get(4)?),
+                notify: parse(r.get(5)?),
+                seen: r.get(6)?,
+                state: Awaited::parse(&r.get::<_, String>(7)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn awaiting_remote(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.conn.prepare_cached("SELECT DISTINCT parent_id FROM remote_children WHERE state = ?1")?;
+        let rows = stmt.query_map([Awaited::Working.as_str()], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_remote_state(&self, thread_id: &str, state: Awaited) -> Result<bool> {
+        let n = self.conn.execute("UPDATE remote_children SET state = ?2 WHERE thread_id = ?1", params![thread_id, state.as_str()])?;
+        Ok(n == 1)
+    }
+
+    pub fn set_remote_settled(&self, thread_id: &str, seen: Option<&str>, name: Option<&str>, state: Awaited) -> Result<()> {
+        self.conn.execute(
+            "UPDATE remote_children SET seen = ?2, name = COALESCE(?3, name), state = ?4 WHERE thread_id = ?1",
+            params![thread_id, seen, name, state.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_remote_child(&self, thread_id: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM remote_children WHERE thread_id = ?1", [thread_id])?;
+        Ok(())
     }
 
     pub fn thread_locked(&self, id: &str) -> Result<bool> {
@@ -367,20 +505,13 @@ impl Storage {
     }
 
     pub fn set_report(&self, id: &str, report: Report, notify: Notify) -> Result<()> {
-        let name = |v: Value| v.as_str().map(str::to_owned);
-        self.conn.execute(
-            "UPDATE threads SET report = ?2, notify = ?3 WHERE id = ?1",
-            params![id, name(serde_json::to_value(report)?), name(serde_json::to_value(notify)?)],
-        )?;
+        self.conn.execute("UPDATE threads SET report = ?2, notify = ?3 WHERE id = ?1", params![id, word(report)?, word(notify)?])?;
         Ok(())
     }
 
     pub fn report(&self, id: &str) -> Result<(Report, Notify)> {
         let (report, notify): (Option<String>, Option<String>) =
             self.conn.query_row("SELECT report, notify FROM threads WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        fn parse<T: serde::de::DeserializeOwned + Default>(s: Option<String>) -> T {
-            s.and_then(|s| serde_json::from_value(Value::String(s)).ok()).unwrap_or_default()
-        }
         Ok((parse(report), parse(notify)))
     }
 
@@ -393,13 +524,13 @@ impl Storage {
 
     pub fn depth(&self, id: &str) -> Result<usize> {
         let mut depth = 0;
-        let mut cur = self.thread_parent(id)?;
+        let mut cur = self.local_parent(id)?;
         while let Some(p) = cur {
             depth += 1;
             if depth > 64 {
                 break;
             }
-            cur = self.thread_parent(&p)?;
+            cur = self.local_parent(&p)?;
         }
         Ok(depth)
     }
@@ -455,6 +586,7 @@ impl Storage {
         self.conn.execute("DELETE FROM entries_fts WHERE thread_id = ?1", [id])?;
         self.conn.execute("DELETE FROM asks WHERE thread_id = ?1", [id])?;
         self.conn.execute("DELETE FROM message_pins WHERE thread_id = ?1", [id])?;
+        self.conn.execute("DELETE FROM remote_children WHERE parent_id = ?1", [id])?;
         let n = self.conn.execute("DELETE FROM threads WHERE id = ?1", [id])?;
         anyhow::ensure!(n == 1, "no such thread");
         Ok(())
@@ -644,6 +776,14 @@ impl Storage {
     pub fn blob(&self, id: &str) -> Result<Option<(String, Vec<u8>)>> {
         Ok(self.conn.query_row("SELECT mime, bytes FROM blobs WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
+}
+
+fn word<T: serde::Serialize>(value: T) -> Result<Option<String>> {
+    Ok(serde_json::to_value(value)?.as_str().map(str::to_owned))
+}
+
+fn parse<T: serde::de::DeserializeOwned + Default>(s: Option<String>) -> T {
+    s.and_then(|s| serde_json::from_value(Value::String(s)).ok()).unwrap_or_default()
 }
 
 fn current_branch(entries: &[Entry]) -> Vec<&Entry> {
@@ -938,7 +1078,7 @@ mod tests {
         s.create_thread("grandkid", "p", "/x", Some("kid"), None, 3).unwrap();
         assert_eq!(s.depth("root").unwrap(), 0);
         assert_eq!(s.depth("grandkid").unwrap(), 2);
-        assert_eq!(s.thread_parent("kid").unwrap().as_deref(), Some("root"));
+        assert_eq!(s.local_parent("kid").unwrap().as_deref(), Some("root"));
         let mut family = s.family("root").unwrap();
         family.sort();
         assert_eq!(family, ["grandkid", "kid", "root"]);
@@ -999,6 +1139,82 @@ mod tests {
         assert!(s.search("index", 10).unwrap().is_empty());
         s.append_entry("root", user("late", None, "the index again"), 60).unwrap_err();
         assert!(s.search("index", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_sub_agent_of_another_hosts_thread_has_no_parent_here() {
+        let s = Storage::in_memory().unwrap();
+        s.create_thread("root", "p", "/x", None, None, 1).unwrap();
+        s.create_thread("kid", "p", "/x", Some("root"), None, 2).unwrap();
+        s.create_thread("far", "p", "/x", Some("theirs"), None, 3).unwrap();
+        s.set_parent_service("far", "5f0c").unwrap();
+        assert!(s.set_parent_service("nope", "5f0c").is_err());
+        let far = by_id(&s, "far");
+        assert_eq!((far.parent_id.as_deref(), far.parent_service.as_deref()), (Some("theirs"), Some("5f0c")));
+        assert_eq!(by_id(&s, "kid").parent_service, None);
+        assert_eq!(s.thread("far").unwrap(), Some(far));
+        assert_eq!(s.thread("nope").unwrap(), None);
+        assert_eq!(s.local_parent("far").unwrap(), None);
+        assert_eq!(s.local_parent("kid").unwrap().as_deref(), Some("root"));
+        s.create_thread("farkid", "p", "/x", Some("far"), None, 4).unwrap();
+        assert_eq!((s.depth("far").unwrap(), s.depth("farkid").unwrap()), (0, 1));
+    }
+
+    #[test]
+    fn remote_children_live_with_their_parent() {
+        let s = Storage::in_memory().unwrap();
+        s.create_thread("p", "proj", "/x", None, None, 1).unwrap();
+        s.create_thread("q", "proj", "/x", None, None, 1).unwrap();
+        let row = |id: &str, parent: &str| RemoteChild {
+            thread_id: id.into(),
+            parent_id: parent.into(),
+            host: "box".into(),
+            name: Some("Review".into()),
+            report: Report::Done,
+            notify: Notify::WhenIdle,
+            seen: None,
+            state: Awaited::Working,
+        };
+        s.add_remote_child(&row("r1", "p")).unwrap();
+        s.add_remote_child(&row("r2", "p")).unwrap();
+        s.add_remote_child(&row("r3", "q")).unwrap();
+        assert!(s.add_remote_child(&row("r1", "q")).is_err());
+        assert_eq!(s.remote_child("r1").unwrap(), Some(row("r1", "p")));
+        assert_eq!(s.remote_children("p").unwrap(), [row("r1", "p"), row("r2", "p")]);
+        assert_eq!(s.awaiting_remote().unwrap(), ["p".to_owned(), "q".to_owned()].into());
+
+        s.set_remote_settled("r3", Some("e7"), None, Awaited::Asking).unwrap();
+        let asking = RemoteChild { seen: Some("e7".into()), state: Awaited::Asking, ..row("r3", "q") };
+        assert_eq!(s.remote_child("r3").unwrap(), Some(asking));
+        assert_eq!(s.awaiting_remote().unwrap(), ["p".to_owned()].into());
+        s.set_remote_settled("r2", Some("e9"), Some("Renamed"), Awaited::Settled).unwrap();
+        assert_eq!(s.remote_child("r2").unwrap().unwrap().name.as_deref(), Some("Renamed"));
+        let awaited: Vec<String> = s.awaited_remote_children().unwrap().into_iter().map(|c| c.thread_id).collect();
+        assert_eq!(awaited, ["r1", "r3"]);
+        assert!(s.set_remote_state("r2", Awaited::Working).unwrap());
+        assert!(!s.set_remote_state("nope", Awaited::Working).unwrap());
+        assert_eq!(s.awaited_remote_children().unwrap().len(), 3);
+
+        s.remove_remote_child("r3").unwrap();
+        assert_eq!(s.remote_child("r3").unwrap(), None);
+        s.delete_thread("p").unwrap();
+        assert!(s.remote_children("p").unwrap().is_empty());
+        assert!(s.awaited_remote_children().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_db_from_before_remote_sub_agents_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("service.db");
+        let s = Storage::open(&db).unwrap();
+        s.create_thread("t", "p", "/x", None, None, 1).unwrap();
+        s.conn.execute_batch("ALTER TABLE threads DROP COLUMN parent_service; DROP TABLE remote_children").unwrap();
+        drop(s);
+        let s = Storage::open(&db).unwrap();
+        assert_eq!(by_id(&s, "t").parent_service, None);
+        s.set_parent_service("t", "5f0c").unwrap();
+        assert_eq!(by_id(&s, "t").parent_service.as_deref(), Some("5f0c"));
+        assert!(s.awaited_remote_children().unwrap().is_empty());
     }
 
     #[test]

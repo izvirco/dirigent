@@ -128,7 +128,6 @@ impl Tool for Bash {
                         },
                         None => Ended::Exit(job.exited().await),
                     };
-                    session.report_jobs();
                     if !job.killed() {
                         let output = match finish(&job, ended, false, true) {
                             Ok(output) => output.as_text(),
@@ -136,6 +135,7 @@ impl Tool for Bash {
                         };
                         session.deliver(job_notice(&job, format!("{}\n{output}", job.describe(false))), Notify::Asap);
                     }
+                    session.report_jobs();
                 });
                 return Ok(ToolOutput::text(text));
             }
@@ -407,15 +407,15 @@ async fn start(session: &Arc<Session>, command: &str, tell: Tell, cancel: &Cance
     let session = session.clone();
     tokio::spawn(async move {
         job.exited().await;
-        session.report_jobs();
         let when = match tell {
-            Tell::Asap => Notify::Asap,
-            Tell::WhenIdle => Notify::WhenIdle,
-            Tell::Never => return,
+            Tell::Asap => Some(Notify::Asap),
+            Tell::WhenIdle => Some(Notify::WhenIdle),
+            Tell::Never => None,
         };
-        if !job.killed() {
+        if let Some(when) = when.filter(|_| !job.killed()) {
             session.deliver(job_notice(&job, job.describe(true)), when);
         }
+        session.report_jobs();
     });
     Ok(text)
 }
