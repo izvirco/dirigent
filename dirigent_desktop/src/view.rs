@@ -746,6 +746,74 @@ mod tests {
     }
 
     #[test]
+    fn a_run_that_died_ends_where_it_was_last_heard_of_and_the_next_message_starts_anew() {
+        let bash = |id: &str| call(id, "bash", json!({}));
+        let mut end = assistant(12_000, Stop::Error, vec![]);
+        if let Body::Assistant(a) = &mut end.body {
+            a.error = Some("The run was interrupted when Dirigent stopped".into());
+        }
+        let days = 3 * 24 * 3_600_000;
+        let entries = [
+            user(1000, "go"),
+            assistant(2000, Stop::ToolUse, vec![bash("c1")]),
+            result(5000, "c1", vec![], false),
+            assistant(12_000, Stop::ToolUse, vec![bash("c2")]),
+            end,
+            user(days, "again"),
+            assistant(days + 1000, Stop::ToolUse, vec![bash("c3")]),
+            result(days + 21_000, "c3", vec![], false),
+            assistant(days + 22_000, Stop::End, vec![Block::text("ok")]),
+        ];
+        let t = Timeline::from_entries(&entries);
+        let works: Vec<_> =
+            t.items.iter().filter_map(|i| if let Item::Work(w) = i { Some((w.duration_ms(), w.tool_count())) } else { None }).collect();
+        assert_eq!(works, [(11_000, 2), (22_000, 1)]);
+        assert_eq!(t.items[2], Item::Error("The run was interrupted when Dirigent stopped".into()));
+        assert_eq!(t.items[3], Item::User { text: "again".into(), images: vec![], at: days });
+        assert!(matches!(t.items[4], Item::Work(_)) && t.items[5] == Item::Assistant("ok".into()) && t.items.len() == 6);
+    }
+
+    #[test]
+    fn a_work_is_open_where_the_transcript_says_a_run_is() {
+        let calls = |stop| assistant(2, stop, vec![call("c", "bash", json!({}))]);
+        let mut failed = calls(Stop::ToolUse);
+        if let Body::Assistant(a) = &mut failed.body {
+            a.error = Some("529".into());
+        }
+        let taken_in = vec![
+            result(3, "c", vec![], false),
+            notice(4, Notice::Info { text: "moved".into() }),
+            notice(4, Notice::Answer { text: "pg".into(), ask_id: "a".into(), questions: vec![], answers: None }),
+            notice(4, Notice::Child { text: "done".into(), thread_id: "kid".into(), name: "Review".into(), asking: false, failed: false }),
+            entry(5, Body::Store { values: Default::default() }),
+            user(6, "this way"),
+        ];
+        let after_calls = |entry: Entry| vec![calls(Stop::ToolUse), entry];
+        let ends = [
+            vec![],
+            vec![calls(Stop::ToolUse)],
+            [vec![calls(Stop::ToolUse)], taken_in].concat(),
+            vec![calls(Stop::MaxTokens)],
+            after_calls(assistant(7, Stop::End, vec![Block::text("done")])),
+            vec![calls(Stop::Aborted)],
+            vec![calls(Stop::Error)],
+            vec![failed],
+            after_calls(compaction()),
+            after_calls(entry(7, Body::CompactionFailed { error: "Compaction failed: 529".into() })),
+            after_calls(entry(7, Body::Unknown)),
+        ];
+        let open: Vec<(bool, bool)> = ends
+            .into_iter()
+            .map(|end| {
+                let branch = [vec![user(1, "go")], end].concat();
+                (Timeline::from_entries(&branch).open_work().is_some(), transcript::open_run(&branch).is_some())
+            })
+            .collect();
+        let said = |open: bool| (open, open);
+        assert_eq!(open, [false, true, true, true, false, false, false, false, false, false, false].map(said));
+    }
+
+    #[test]
     fn spawn_adds_a_child_step() {
         let spawn =
             |id: &str| assistant(1, Stop::ToolUse, vec![call(id, "dirigent", json!({"action":"spawn","name":"Review","task":"look"}))]);

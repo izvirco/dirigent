@@ -345,6 +345,19 @@ pub fn branch<'a>(entries: &'a [Entry], leaf: &str) -> Vec<&'a Entry> {
     branch
 }
 
+/// The reply that leaves `branch` (oldest first) inside a run, if one does: a whole reply that
+/// calls tools, with nothing after it but what a run takes in (tool results, steers, notices,
+/// stored values). A run ends with a reply that calls none or failed, and a compaction ends
+/// the work before it. With no run going, such a branch is a run that died: the app or the
+/// service was killed or quit while it ran.
+pub fn open_run(branch: &[Entry]) -> Option<&Assistant> {
+    let taken_in = |e: &Entry| matches!(e.body, Body::User { .. } | Body::ToolResult(_) | Body::Notice(_) | Body::Store { .. });
+    let Body::Assistant(last) = &branch.iter().rfind(|e| !taken_in(e))?.body else { return None };
+    let calls_tools = last.content.iter().any(|b| matches!(b, Block::ToolCall { .. }));
+    let whole = last.error.is_none() && !matches!(last.stop, Stop::Error | Stop::Aborted);
+    (calls_tools && whole).then_some(last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

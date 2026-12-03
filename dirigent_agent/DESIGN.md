@@ -64,7 +64,11 @@ Host (service)                          dirigent_agent
   channel, so the host gets it in order, and no session lock is held while it does.
 - A request is built from the branch every turn (`context`): notices become user messages,
   images are loaded from the host's blobs, a tool call left without a result (a crash, an
-  abort) gets one saying so. Nothing is repaired in the stored history.
+  abort) gets one saying so, in the request and not in the stored history.
+- A run that never ended (the app or the service was killed or quit while it ran) gets its end
+  when the next run starts: a failed stand-in reply, dated at the branch's last entry, goes in
+  before the message (`Session::start`, `transcript::open_run`). Without it the new run reads
+  as more of the dead one.
 - Thinking is replayed only to the model that made it, on the wire that made it
   (`Assistant::api`), and only when signed.
 - Steers go in after the current tool calls, all that are queued at once; follow-ups once
