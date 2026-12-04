@@ -247,8 +247,9 @@ impl Notice {
     }
 }
 
-/// What happens in a thread between entries (`ServerMessage::Event`): nothing here is
-/// stored, and a client that missed one loses nothing but the moment.
+/// What happens in a thread between entries (`ServerMessage::Event`), never stored. A client
+/// that opens a thread (`GetThread`) gets the reply streaming so far and the queue again;
+/// anything else it missed is gone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {

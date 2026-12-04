@@ -89,6 +89,37 @@ impl Drop for Counted<'_> {
     }
 }
 
+#[derive(Default)]
+struct Streaming(BTreeMap<usize, Event>);
+
+impl Streaming {
+    fn follow(&mut self, out: &Out) {
+        let blocks = &mut self.0;
+        match out {
+            Out::Event(Event::MessageStart | Event::RunEnd) | Out::Entry(Entry { body: Body::Assistant(_), .. }) => blocks.clear(),
+            Out::Event(event @ (Event::Text { index, .. } | Event::Thinking { index, .. } | Event::ToolCall { index, .. })) => {
+                match (blocks.get_mut(index), event) {
+                    (
+                        Some(Event::Text { delta: all, .. } | Event::Thinking { delta: all, .. }),
+                        Event::Text { delta, .. } | Event::Thinking { delta, .. },
+                    ) => all.push_str(delta),
+                    _ => {
+                        blocks.insert(*index, event.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn replay(&self) -> Vec<Event> {
+        if self.0.is_empty() {
+            return vec![];
+        }
+        std::iter::once(Event::MessageStart).chain(self.0.values().cloned()).collect()
+    }
+}
+
 struct Waiting<'a> {
     session: &'a Session,
     waiter: mpsc::UnboundedSender<String>,
@@ -110,6 +141,7 @@ pub struct Session {
     host_tools: Vec<String>,
     pub jobs: Jobs,
     pub(crate) state: Mutex<State>,
+    streaming: Mutex<Streaming>,
     waiters: Mutex<Vec<mpsc::UnboundedSender<String>>>,
     ready: watch::Sender<bool>,
     unloaded: AtomicBool,
@@ -180,6 +212,7 @@ impl Session {
                 mcp,
                 jobs: Jobs::default(),
                 state: Mutex::new(state),
+                streaming: Mutex::default(),
                 waiters: Mutex::default(),
                 ready: watch::channel(!nix).0,
                 unloaded: AtomicBool::new(false),
@@ -207,6 +240,10 @@ impl Session {
     pub(crate) fn emit(&self, out: Out) {
         if !self.unloaded.load(Ordering::Relaxed) {
             *self.active.lock().unwrap() = std::time::Instant::now();
+            // Held over the send, as `resend` replays under it: a replay then goes out between
+            // two deltas, never holding one that is also sent after it.
+            let mut streaming = self.streaming.lock().unwrap();
+            streaming.follow(&out);
             let _ = self.env.out.send((self.env.thread_id.clone(), out));
         }
     }
@@ -426,12 +463,21 @@ impl Session {
         true
     }
 
-    /// Send what waits in the queue again, for a client that opens the thread: `Event::Queue`
-    /// only comes when the queue changes.
-    pub fn resend_queue(&self) {
-        let state = self.state.lock().unwrap();
-        if state.steering.iter().chain(&state.follow_up).any(|q| matches!(q, Queued::User { .. })) {
-            self.emit_queue(&state);
+    /// Sends again, for a client that opens the thread, the events it would hold had it
+    /// watched: the queue, when a message of the user's waits in it, then the reply streaming
+    /// so far, as a `MessageStart` and each of its blocks whole.
+    pub fn resend(&self) {
+        {
+            let state = self.state.lock().unwrap();
+            if state.steering.iter().chain(&state.follow_up).any(|q| matches!(q, Queued::User { .. })) {
+                self.emit_queue(&state);
+            }
+        }
+        let streaming = self.streaming.lock().unwrap();
+        if !self.unloaded.load(Ordering::Relaxed) {
+            for event in streaming.replay() {
+                let _ = self.env.out.send((self.env.thread_id.clone(), Out::Event(event)));
+            }
         }
     }
 

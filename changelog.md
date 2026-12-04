@@ -3,8 +3,10 @@
 - A thread connects to an MCP server when it first uses it, not when it starts. A server that can't connect tells the agent why, not you with a toast ([#267])
 - An agent can spawn a sub-agent on another host. It hears back when that one finishes, as from a local one, and the sub-agent shows in its tree with the host's name ([#273])
 - Fixed: when Dirigent stopped while a thread worked (killed, quit or updated), your next message there showed twice and joined the stopped work as a steer ([#274])
+- Fixed: a thread opened in the middle of a reply, such as a sub-agent you switch back to, showed none of the reasoning or text streamed before ([#271])
 
 [#267]: https://forge.sebba.dev/izvir/dirigent/changes/267
+[#271]: https://forge.sebba.dev/izvir/dirigent/changes/271
 [#273]: https://forge.sebba.dev/izvir/dirigent/changes/273
 [#274]: https://forge.sebba.dev/izvir/dirigent/changes/274
 

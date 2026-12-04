@@ -282,7 +282,7 @@ impl Service {
             ClientMessage::GetThread { id, thread_id } => {
                 let entries = self.storage.lock().unwrap().get_thread(&thread_id)?.ok_or_else(|| anyhow!("no such thread"))?;
                 if let Some(session) = self.agent.session(&thread_id) {
-                    session.resend_queue();
+                    session.resend();
                 }
                 ServerMessage::Thread { reply_to: id, thread_id, entries }
             }
