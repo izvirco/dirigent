@@ -12,7 +12,7 @@ use anyhow::{Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use dirigent_protocol::transcript::{Block, Body, Entry, Event, Notice, ToolResult, branch};
+use dirigent_protocol::transcript::{Assistant, Block, Body, Entry, Event, Notice, Stop, ToolResult, Usage, branch, open_run};
 use dirigent_protocol::{Ask, ImageAttachment, Notify, PromptMode};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -27,6 +27,7 @@ pub(crate) const CODEMODE: &str = "codemode";
 pub(crate) const SERVER_COMPACTION: &str = "server_compaction";
 const SERVERS_WAIT: Duration = Duration::from_secs(10);
 const MAX_LINKED_IMAGE: u64 = 16 * 1024 * 1024;
+const INTERRUPTED: &str = "The run was interrupted when Dirigent stopped";
 
 #[derive(Debug, Clone, Default)]
 pub struct Thread {
@@ -265,8 +266,12 @@ impl Session {
     }
 
     pub(crate) fn append(&self, state: &mut State, body: Body) -> Entry {
+        self.append_at(state, body, crate::unix_ms())
+    }
+
+    fn append_at(&self, state: &mut State, body: Body, at: i64) -> Entry {
         let parent_id = state.branch.last().map(|e| e.id.clone());
-        let entry = Entry { seq: 0, id: crate::short_id(16), parent_id, at: crate::unix_ms(), body };
+        let entry = Entry { seq: 0, id: crate::short_id(16), parent_id, at, body };
         state.branch.push(entry.clone());
         self.emit(Out::Entry(entry.clone()));
         entry
@@ -308,12 +313,15 @@ impl Session {
             let at = state.branch.iter().position(|e| e.id == *edit && matches!(e.body, Body::User { .. }));
             state.branch.truncate(at.ok_or_else(|| anyhow!("not a user message: {edit}"))?);
         }
-        self.append(&mut state, Body::User { content });
-        self.start(&mut state);
+        self.start(&mut state, Body::User { content });
         Ok(())
     }
 
-    fn start(self: &Arc<Self>, state: &mut State) {
+    fn start(self: &Arc<Self>, state: &mut State, first: Body) {
+        if let Some((end, at)) = end_of_dead_run(&state.branch) {
+            self.append_at(state, Body::Assistant(end), at);
+        }
+        self.append(state, first);
         if self.unloaded.load(Ordering::Relaxed) {
             return;
         }
@@ -338,8 +346,7 @@ impl Session {
             return false;
         }
         if state.run.is_none() {
-            self.append(&mut state, Body::Notice(notice));
-            self.start(&mut state);
+            self.start(&mut state, Body::Notice(notice));
             return true;
         }
         let model_waits = !self.waiters.lock().unwrap().is_empty();
@@ -692,6 +699,22 @@ fn linked_image(cwd: &Path, target: &str) -> Option<(&'static str, Vec<u8>)> {
     Some((mime, std::fs::read(&path).ok()?))
 }
 
+fn end_of_dead_run(branch: &[Entry]) -> Option<(Assistant, i64)> {
+    let last = open_run(branch)?;
+    let end = Assistant {
+        content: vec![],
+        model: last.model.clone(),
+        provider: String::new(),
+        api: last.api,
+        effort: last.effort.clone(),
+        usage: Usage::default(),
+        stop: Stop::Error,
+        error: Some(INTERRUPTED.to_owned()),
+        duration_ms: 0,
+    };
+    Some((end, branch.last()?.at))
+}
+
 fn first_line(text: &str) -> String {
     let line = text.lines().next().unwrap_or("");
     match line.char_indices().nth(200) {
@@ -726,8 +749,115 @@ async fn nix_env(cwd: &Path) -> Result<HashMap<String, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Does, Script, Step, call, prompt, session, session_with, text};
+    use crate::testing::{Does, Script, Step, agent, call, prompt, session, session_with, text, thread};
+    use dirigent_protocol::transcript::Api;
     use serde_json::json;
+
+    fn stored(bodies: Vec<Body>) -> Vec<Entry> {
+        let mut entries: Vec<Entry> = vec![];
+        for (seq, body) in bodies.into_iter().enumerate() {
+            let parent_id = entries.last().map(|e| e.id.clone());
+            entries.push(Entry { seq: seq as u64, id: format!("e{seq}"), parent_id, at: 1000 * (seq as i64 + 1), body });
+        }
+        entries
+    }
+
+    fn said(text: &str) -> Body {
+        Body::User { content: vec![Block::text(text)] }
+    }
+
+    fn replied(content: Vec<Block>, stop: Stop) -> Body {
+        let usage = Usage { input: 100, output: 10, ..Usage::default() };
+        let effort = Some("high".into());
+        Body::Assistant(Assistant {
+            content,
+            model: "old".into(),
+            provider: "test".into(),
+            api: Api::Anthropic,
+            effort,
+            usage,
+            stop,
+            error: None,
+            duration_ms: 0,
+        })
+    }
+
+    fn answered(call_id: &str) -> Body {
+        let content = vec![Block::text("ok")];
+        Body::ToolResult(ToolResult { call_id: call_id.into(), tool: "bash".into(), content, is_error: false, duration_ms: 0 })
+    }
+
+    fn bash(id: &str) -> Block {
+        call(id, "bash", json!({ "command": "sleep 600" }))
+    }
+
+    fn loaded(dir: &Path, entries: Vec<Entry>) -> (Arc<crate::testing::Memory>, Arc<Session>, Arc<Script>) {
+        let script = Script::new(vec![Step::Say(vec![text("fresh")])]);
+        let (host, agent) = agent(dir, script.clone(), vec![]);
+        (host, agent.load(Thread { entries, ..thread(dir) }), script)
+    }
+
+    #[tokio::test]
+    async fn a_run_that_died_is_ended_before_the_next_one_starts() {
+        let script = call("c1", "codemode", json!({ "code": "store('k', 1)" }));
+        let dead_bodies = || {
+            let notice = Body::Notice(Notice::Info { text: "a job ended".into() });
+            let store = Body::Store { values: [("k".to_owned(), json!(1))].into() };
+            vec![said("go"), replied(vec![script.clone()], Stop::ToolUse), store, answered("c1"), notice, said("this way")]
+        };
+        let dead = stored(dead_bodies());
+        let continued_by_an_older_agent = stored([&dead_bodies()[..], &[said("more"), replied(vec![text("done")], Stop::End)]].concat());
+        let edit = Prompt { edit: Some("e6".into()), ..prompt("more, reworded") };
+        let starts = [
+            (&dead, Some(prompt("again")), "user: again"),
+            (&dead, None, "notice: moved"),
+            (&continued_by_an_older_agent, Some(edit), "user: more, reworded"),
+        ];
+        for (entries, prompted, first) in starts {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, session, model) = loaded(dir.path(), entries.clone());
+            match prompted {
+                Some(prompted) => session.prompt(prompted).await.unwrap(),
+                None => assert!(session.deliver(Notice::Info { text: "moved".into() }, Notify::Asap)),
+            }
+            host.settled(1).await;
+            assert_eq!(host.transcript(), ["assistant: [The run was interrupted when Dirigent stopped]", first, "assistant: fresh"]);
+            let (end, last_heard) = (&host.entries()[0], &entries[5]);
+            assert_eq!((end.parent_id.as_deref(), end.at), (Some(last_heard.id.as_str()), last_heard.at));
+            let Body::Assistant(end) = &end.body else { panic!("{end:?}") };
+            assert_eq!((end.stop, end.model.as_str(), end.effort.as_deref()), (Stop::Error, "old", Some("high")));
+            assert!(end.provider.is_empty() && end.usage == Usage::default(), "no request to count: {end:?}");
+            let request = &model.requests.lock().unwrap()[0].0;
+            assert!(request.contains("this way") && !request.contains("Dirigent stopped"), "{request}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_branch_that_ends_outside_a_run_starts_the_next_one_as_it_is() {
+        let compaction = Body::Compaction {
+            summary: "so far".into(),
+            first_kept: "e1".into(),
+            tokens_before: 0,
+            model: "old".into(),
+            usage: Usage::default(),
+        };
+        let ran = || vec![said("go"), replied(vec![bash("c1")], Stop::ToolUse), answered("c1")];
+        let branches = [
+            vec![said("go")],
+            vec![said("go"), replied(vec![text("done")], Stop::End), said("next")],
+            [ran(), vec![replied(vec![text("half"), bash("c2")], Stop::Aborted)]].concat(),
+            [ran(), vec![replied(vec![bash("c2")], Stop::Error)]].concat(),
+            [ran(), vec![Body::CompactionFailed { error: "Compaction failed: 529".into() }]].concat(),
+            [ran(), vec![compaction]].concat(),
+        ];
+        for bodies in branches {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, session, _) = loaded(dir.path(), stored(bodies));
+            session.prompt(prompt("again")).await.unwrap();
+            host.settled(1).await;
+            assert_eq!(host.transcript(), ["user: again", "assistant: fresh"]);
+        }
+    }
 
     #[tokio::test]
     async fn a_wait_is_not_held_by_the_hosts_calls_and_leaves_nothing_behind() {
