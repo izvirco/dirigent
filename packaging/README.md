@@ -68,10 +68,12 @@ the install: a machine that refuses lingering to a user runs the service while t
 says what an admin has to run. Without systemd it says to start `dirigent_service` by hand. The unit starts the
 service through the user's login shell (`$SHELL -l -c`), so that the commands agents run find what the user's
 login profile puts on `PATH` (not what only an interactive shell's rc file adds): systemd's own environment has
-little of one. It restarts a service that failed, not one that was stopped. A service that starts with the
-machine can be up before tailscale has addresses, and then listens on loopback alone until it is restarted
-(`systemctl --user restart dirigent`): `ssh://`, the way in the script names, needs loopback only (Remote hosts,
-below). Uninstalling: `systemctl --user disable --now dirigent`, then the unit, the link and the directory.
+little of one. It restarts a service that failed, not one that was stopped. `OOMPolicy=continue`: when the kernel
+kills a command of an agent's for lack of memory, that command fails and the rest runs on, where systemd's
+default (`stop`) stops the unit, the service and every agent's commands with it. A unit of your own for the
+service needs that line too. A service that starts with the machine can be up before tailscale has addresses,
+and then listens on loopback alone until it is restarted (`systemctl --user restart dirigent`): `ssh://`, the
+way in the script names, needs loopback only (Remote hosts, below). Uninstalling: `systemctl --user disable --now dirigent`, then the unit, the link and the directory.
 Needs glibc 2.35 or newer, and nothing of a desktop's; private screens for computer use need `Xvfb` (below).
 
 ## What an install is (macOS)
@@ -364,9 +366,10 @@ doesn't look at its threads again: one started while it downloads is cut off by 
 
 - Linux and macOS: the tarball's `dirigent/install.sh --update-service`, with `DIRIGENT_PREFIX` set to the prefix
   of the install it runs from. That swaps the directory, a headless install staying headless, and leaves the
-  systemd unit or LaunchAgent as it is. The service then shuts down as for a stop and becomes the new
-  executable (`exec`): the same process, arguments and environment, so systemd, launchd or the terminal that
-  started it keep it.
+  systemd unit or LaunchAgent as it is, but for `OOMPolicy=continue`, which it adds to a unit from before
+  0.0.13 (`systemctl --user daemon-reload` applies it to the running service). The service then shuts down as
+  for a stop and becomes the new executable (`exec`): the same process, arguments and environment, so systemd,
+  launchd or the terminal that started it keep it.
 - Windows: the setup exe, unseen (`/VERYSILENT /SERVICE /WAITPID=<pid>`). The service exits, and the setup starts
   the new one, without arguments: a service started with `--data-dir` or `--config-dir` doesn't update this way.
   A desktop open on that PC is closed by the setup, and stays closed.

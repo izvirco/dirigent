@@ -2,6 +2,7 @@ pub mod codemode;
 pub mod config;
 mod context;
 pub mod mcp;
+mod oom;
 mod prompt;
 pub mod proxy;
 mod run;

@@ -93,6 +93,10 @@ Host (service)                          dirigent_agent
 - Every command is a job with a log (`tools/shell.rs`): `bash` waits for its own, and hands
   one that takes long to the background when the thread allows it; `async_bash` starts them
   there. A job's end is a notice.
+- Out of memory on Linux (`oom.rs`): a command's shell raises its `oom_score_adj` above the
+  service's before it runs the command, so the kernel kills there first. A command that
+  failed while the kernel killed in the service's cgroup says so in the text of its result.
+  That the kill doesn't stop the service's systemd unit is the unit's `OOMPolicy=continue`.
 - An MCP server's tools are tools like the others. Those of a server set to reach the model
   through codemode are left out of what the model is told while the thread has codemode
   (`ToolSpec::deferred`), and a script calls them. A session connects to a server when it

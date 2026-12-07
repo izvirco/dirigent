@@ -6,8 +6,8 @@
 #   install.sh --update PID ARGS    the desktop updating: once PID is gone, install, then start
 #                                   the desktop again with ARGS
 #   install.sh --update-service     the service updating itself: install over what is there, a
-#                                   headless install staying one, and no more. The service
-#                                   restarts itself.
+#                                   headless install staying one, and no more (but adding
+#                                   OOMPolicy to an older unit). The service restarts itself.
 set -eu
 
 src=$(cd "$(dirname "$0")" && pwd)
@@ -54,6 +54,8 @@ if [ "$(uname -s)" = Darwin ]; then mac=1; fi
 start="exec '$dest/dirigent_service'"
 shell=${SHELL:-/bin/sh}
 
+# OOMPolicy: by systemd's default (stop), a process the kernel kills for lack of memory stops
+# the whole unit, the service and every agent's commands.
 write_unit() {
   mkdir -p "$(dirname "$unit")"
   cat >"$unit" <<EOF
@@ -64,6 +66,7 @@ Description=$title service
 ExecStart=$shell -l -c "$start"
 Restart=on-failure
 RestartSec=5
+OOMPolicy=continue
 
 [Install]
 WantedBy=default.target
@@ -174,6 +177,13 @@ case $mode in
       echo "Nothing here keeps it running (no systemd user session): start it as $prefix/bin/$service."
     fi
     echo "To use this machine from a desktop, add it there in Settings › Hosts, as ssh://$(id -un)@$(uname -n)."
+    ;;
+  --update-service)
+    if [ -z "$mac" ] && [ -f "$unit" ] && [ ! -L "$unit" ] && [ -w "$unit" ] && ! grep -q '^OOMPolicy=' "$unit"; then
+      if sed -i 's/^\[Service\]$/&\nOOMPolicy=continue/' "$unit" 2>/dev/null; then
+        systemctl --user daemon-reload 2>/dev/null || true
+      fi
+    fi
     ;;
   "")
     if [ -n "$mac" ]; then

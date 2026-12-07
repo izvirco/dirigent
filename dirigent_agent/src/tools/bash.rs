@@ -191,7 +191,11 @@ fn finish(job: &Job, ended: Ended, script: bool, keep_log: bool) -> Result<ToolO
         }
         Ended::Exit(code) => {
             let text = if text.is_empty() { "(no output)".into() } else { text };
-            Ok(ToolOutput { value: value(code)?, ..ToolOutput::error(status(text, format!("Command exited with code {code}"))) })
+            let exited = match job.cgroup_oom_note() {
+                Some(why) => format!("Command exited with code {code}\n{why}"),
+                None => format!("Command exited with code {code}"),
+            };
+            Ok(ToolOutput { value: value(code)?, ..ToolOutput::error(status(text, exited)) })
         }
         Ended::Aborted => Err(anyhow!(status(text, "Command aborted".into()))),
         Ended::TimedOut(secs) => Err(anyhow!(status(text, format!("Command timed out after {secs} seconds")))),
@@ -527,6 +531,35 @@ mod tests {
             let said = format!("Showing last {kept} of line 2 (line is {size}). Full output: ");
             assert!(note.starts_with(&said), "{command}: {note}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_kernel_out_of_memory_takes_a_command_before_the_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, session) = session(dir.path(), Script::new(vec![]));
+        let score = |text: String| text.trim().parse::<i32>().unwrap();
+        let ours = score(std::fs::read_to_string("/proc/self/oom_score_adj").unwrap());
+        let out = bash(&session, json!({"command": "cat /proc/self/oom_score_adj"}), CancellationToken::new()).await.unwrap();
+        assert_eq!(score(out.as_text()), (ours + 300).min(1000));
+    }
+
+    /// Needs a cgroup with a memory limit around the test, so that the kernel kills in it. Once
+    /// the tests are built (`--no-run`: under the limit, rustc is what gets killed):
+    /// `systemd-run --user --scope -p MemoryMax=400M -p MemorySwapMax=0 -p OOMPolicy=continue \
+    ///  cargo test -p dirigent_agent --lib -- --ignored out_of_memory`
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore]
+    async fn a_command_that_failed_out_of_memory_is_told_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, session) = session(dir.path(), Script::new(vec![]));
+        let hog = r#"bash -c 'x=$(head -c 600000000 /dev/zero | tr "\0" x)'; echo "child $?"; exit 3"#;
+        let out = bash(&session, json!({ "command": hog }), CancellationToken::new()).await.unwrap();
+        let said = format!("\nchild 137\n\n\nCommand exited with code 3\n{}", super::super::shell::CGROUP_OOM_NOTE);
+        assert!(out.as_text().ends_with(&said) && out.is_error, "{}", out.as_text());
+        let fine = bash(&session, json!({"command": "exit 3"}), CancellationToken::new()).await.unwrap();
+        assert_eq!(fine.as_text(), "(no output)\n\nCommand exited with code 3");
     }
 
     #[tokio::test]
