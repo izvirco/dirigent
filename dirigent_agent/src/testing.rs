@@ -35,6 +35,7 @@ pub struct Memory {
     pub came: tokio::sync::Notify,
     tools: Vec<Arc<dyn Tool>>,
     pub trip: AtomicBool,
+    pub children_busy: AtomicBool,
 }
 
 impl Host for Memory {
@@ -52,7 +53,7 @@ impl Host for Memory {
         self.blobs.lock().unwrap().get(id).cloned()
     }
     fn children_busy(&self, _: &str) -> bool {
-        false
+        self.children_busy.load(Ordering::Relaxed)
     }
     fn tools(&self, _: &str) -> Vec<Arc<dyn Tool>> {
         self.tools.clone()
@@ -132,6 +133,8 @@ pub fn line(entry: &Entry) -> String {
 pub enum Step {
     Say(Vec<Block>),
     Compact(&'static str, Vec<Block>),
+    /// A token, after writing this many to the prompt cache.
+    Write(u64),
     Fail(Failure, &'static str),
     Hang,
     Panic(&'static str),
@@ -149,6 +152,7 @@ pub struct Script {
     steps: Mutex<VecDeque<Step>>,
     pub requests: Mutex<Vec<(String, String, Vec<String>)>>,
     pub compact_at: Mutex<Vec<Option<u64>>>,
+    pub max_output: Mutex<Vec<Option<u64>>>,
     pub context_window: u64,
 }
 
@@ -158,7 +162,13 @@ impl Script {
     }
 
     pub fn with_window(steps: Vec<Step>, context_window: u64) -> Arc<Self> {
-        Arc::new(Self { steps: Mutex::new(steps.into()), requests: Mutex::default(), compact_at: Mutex::default(), context_window })
+        Arc::new(Self {
+            steps: Mutex::new(steps.into()),
+            requests: Mutex::default(),
+            compact_at: Mutex::default(),
+            max_output: Mutex::default(),
+            context_window,
+        })
     }
 }
 
@@ -186,6 +196,7 @@ impl Llm for Script {
         let tools = request.tools.iter().map(|tool| tool.name.clone()).collect();
         self.requests.lock().unwrap().push((format!("{:?}", request.messages), request.system.to_owned(), tools));
         self.compact_at.lock().unwrap().push(request.compact_at);
+        self.max_output.lock().unwrap().push(request.max_output);
         let step = self.steps.lock().unwrap().pop_front().expect("the model was asked more often than scripted");
         let compaction = match &step {
             Step::Compact(summary, _) => {
@@ -219,6 +230,11 @@ impl Llm for Script {
                 }
                 let stop = if content.iter().any(|b| matches!(b, Block::ToolCall { .. })) { Stop::ToolUse } else { Stop::End };
                 Reply { message: message(content, stop, None), failure: None, compaction }
+            }
+            Step::Write(tokens) => {
+                let mut message = message(vec![text("a")], Stop::MaxTokens, None);
+                message.usage.cache_write = tokens;
+                Reply { message, failure: None, compaction: None }
             }
             Step::Fail(failure, error) => {
                 Reply { message: message(vec![], Stop::Error, Some(error)), failure: Some(failure), compaction: None }

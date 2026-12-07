@@ -693,6 +693,14 @@ impl Storage {
         Ok(entry)
     }
 
+    /// Count a request of the thread's that left no entry (`Out::Spent`).
+    pub fn spend(&self, thread_id: &str, at: i64, provider: &str, model: &str, usage: &Usage) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        add_usage(&tx, at, provider, model, usage)?;
+        add_spend(&tx, thread_id, usage)?;
+        Ok(tx.commit()?)
+    }
+
     pub fn add_key(&self, name: &str, hash: &str, at: i64) -> Result<()> {
         anyhow::ensure!(!name.trim().is_empty(), "a key needs a name");
         let added =
@@ -1268,5 +1276,16 @@ mod tests {
         assert_eq!(s.list_threads().unwrap()[0].spend, want);
         s.delete_thread("t1").unwrap();
         assert_eq!(s.usage(0, 10_000, 10_000).unwrap().iter().map(|b| b.messages).sum::<u64>(), 4);
+    }
+
+    #[test]
+    fn a_request_that_left_no_entry_is_counted_too() {
+        let s = Storage::in_memory().unwrap();
+        s.create_thread("t1", "p", "/x", None, None, 0).unwrap();
+        let usage = Usage { input: 2, output: 1, cache_read: 100, cache_write: 0, cost: Cost { cache_read: 0.5, ..Cost::default() } };
+        s.spend("t1", 1000, "anthropic", "m", &usage).unwrap();
+        let b = s.usage(0, 5000, 1000).unwrap();
+        assert_eq!((b[0].model.as_str(), b[0].cache_read, b[0].cost, b[0].messages), ("m", 100, 0.5, 1));
+        assert_eq!(s.list_threads().unwrap()[0].spend, Spend { input: 102, output: 1, cached: 100, cost: 0.5 });
     }
 }
