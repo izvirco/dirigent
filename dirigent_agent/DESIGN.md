@@ -36,6 +36,7 @@ either: `examples/run.rs` is a session with a printer for a host, the tests scri
 | `session`  | a live thread: its branch, queues (steer / follow-up / notices), jobs, MCP servers; `prompt`, `abort`, …     |
 | `run`      | the loop of one run: request, stream, tool calls side by side, queues, compaction, retry                     |
 | `context`  | a branch as request messages; compaction                                                                     |
+| `warm`     | keeps the prompt cache warm while a thread waits on a tool call, a job or a sub-agent                        |
 | `prompt`   | the system prompt: tools, rules, `AGENTS.md` files, skills                                                   |
 | `tool`     | `Tool`, `ToolSpec`, `ToolOutput`                                                                             |
 | `tools`    | `read`, `bash`, `edit`, `write`, `async_bash` (jobs), `ask_user`, `computer`                                 |
@@ -90,6 +91,15 @@ Host (service)                          dirigent_agent
   messages verbatim, and no read and modified file lists, which the local summary has. A model that
   turns that down (`Failure::NoServerCompaction`), the other wire, and an overflow compact
   here instead: a model summarizes what is before the newest `keep_recent` tokens.
+- Claude's prompt cache keeps a thread's context for an hour after its last request. While a
+  thread goes on without the user (a tool call runs, it waits for a job or a sub-agent), `warm`
+  sends its last request again every 55 minutes with `max_output: 1`: a cache read, at a
+  twentieth or less of the write it saves, which restarts the hour. At most 8 times after a
+  real request: a thread that waited that long likely waits on the user after all (a
+  sub-agent that asked them something, a job that hangs). One that wrote the cache found it
+  gone and is the last, so a cache that does not last the hour costs one write per wait. What
+  they use counts for the thread (`Out::Spent`); none of them enters its history. A session
+  whose sub-agents are busy is not unloaded as idle.
 - Every command is a job with a log (`tools/shell.rs`): `bash` waits for its own, and hands
   one that takes long to the background when the thread allows it; `async_bash` starts them
   there. A job's end is a notice.
@@ -109,7 +119,8 @@ Host (service)                          dirigent_agent
 ## Storage (the service's)
 
 `<data dir>/service.db`: `entries(thread_id, seq, id, parent_id, at, kind, json)` with `json`
-the `transcript::Body`. Usage, spend and the search index are filled as entries are appended.
+the `transcript::Body`. Usage, spend and the search index are filled as entries are appended;
+a request that left no entry counts with `Out::Spent`.
 A thread's model is its id alone (`claude-opus-5-5`); usage rows keep a `provider` column,
 which is who makes the model (`anthropic`, `openai`).
 

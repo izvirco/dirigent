@@ -982,6 +982,12 @@ impl Service {
                     self.push_threads_soon();
                 }
             }
+            Out::Spent { provider, model, usage } => {
+                if let Err(e) = self.storage.lock().unwrap().spend(&thread_id, now(), &provider, &model, &usage) {
+                    error!(thread = %thread_id, "count a request: {e:#}");
+                }
+                self.push_threads_soon();
+            }
             Out::Ask(ask) => {
                 info!(thread = %thread_id, "asking the user");
                 if let Err(e) = self.storage.lock().unwrap().add_ask(&thread_id, &ask, now()) {

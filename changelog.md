@@ -3,6 +3,7 @@
 - A thread connects to an MCP server when it first uses it, not when it starts. A server that can't connect tells the agent why, not you with a toast ([#267])
 - An agent can spawn a sub-agent on another host. It hears back when that one finishes, as from a local one, and the sub-agent shows in its tree with the host's name ([#273])
 - Fixed: when Dirigent stopped while a thread worked (killed, quit or updated), your next message there showed twice and joined the stopped work as a steer ([#274])
+- A thread that waits over an hour on a sub-agent, a job or a tool call no longer pays to write its whole context to Claude's prompt cache again when it goes on. It reads the cache every 55 minutes while it waits, at a twentieth of the price or less ([#275])
 - Fixed: a thread opened in the middle of a reply, such as a sub-agent you switch back to, showed none of the reasoning or text streamed before ([#271])
 - Fixed: on a Linux remote host, one command that ran out of memory stopped the service, and every agent's work with it. Now that command fails, its agent is told why, and the others go on. A systemd unit you wrote yourself needs `OOMPolicy=continue` ([#276])
 
@@ -10,6 +11,7 @@
 [#271]: https://forge.sebba.dev/izvir/dirigent/changes/271
 [#273]: https://forge.sebba.dev/izvir/dirigent/changes/273
 [#274]: https://forge.sebba.dev/izvir/dirigent/changes/274
+[#275]: https://forge.sebba.dev/izvir/dirigent/changes/275
 [#276]: https://forge.sebba.dev/izvir/dirigent/changes/276
 
 ## 0.0.12

@@ -1,12 +1,12 @@
 use crate::Out;
 use crate::config::Config;
 use crate::context::{self, Plan};
-use crate::proxy::{Chunk, Failure, Model, Reply, Request};
+use crate::proxy::{Chunk, Failure, Message, Model, Reply, Request};
 use crate::session::{Counted, Queued, SERVER_COMPACTION, Session, State};
-use crate::tool::{Call, Content, Tool, ToolOutput};
+use crate::tool::{Call, Content, Tool, ToolOutput, ToolSpec};
 use crate::tools::images;
 use anyhow::Result;
-use dirigent_protocol::transcript::{Api, Assistant, Block, Body, Event, Stop, ToolResult, Usage};
+use dirigent_protocol::transcript::{Api, Assistant, Block, Body, Entry, Event, Stop, ToolResult, Usage};
 use futures_util::FutureExt;
 use serde_json::Value;
 use std::panic::AssertUnwindSafe;
@@ -19,6 +19,20 @@ const RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 const TOOL_STOP_GRACE: Duration = Duration::from_secs(3);
 const BAD_INPUT_CHARS: usize = 300;
+
+pub(crate) struct Asking {
+    pub model: Model,
+    pub effort: Option<String>,
+    pub config: Config,
+    pub compact_past: u64,
+    pub server_compacts: bool,
+}
+
+pub(crate) struct Parts {
+    system: String,
+    tools: Vec<ToolSpec>,
+    pub messages: Vec<Message>,
+}
 
 pub(crate) async fn run(session: Arc<Session>, cancel: CancellationToken) {
     let error = match AssertUnwindSafe(session.turns(&cancel)).catch_unwind().await {
@@ -155,11 +169,11 @@ impl Session {
         self.append(&mut state, Body::Assistant(stand_in));
     }
 
-    fn window(&self) -> Vec<dirigent_protocol::transcript::Entry> {
+    fn window(&self) -> Vec<Entry> {
         context::window(&self.state.lock().unwrap().branch).to_vec()
     }
 
-    async fn turn(&self, cancel: &CancellationToken) -> Result<Assistant> {
+    pub(crate) async fn asking(&self) -> Result<Asking> {
         let (model, effort) = {
             let state = self.state.lock().unwrap();
             (state.model.clone().unwrap_or_default(), state.effort.clone())
@@ -167,28 +181,48 @@ impl Session {
         let model = self.llm.model(&model).await?;
         let config = Config::load(&self.env.dirs)?;
         let effort = effort.filter(|e| model.efforts.contains(e));
-        let limit = model.context_window.saturating_sub(config.reserve(&model.id));
-        let mut on_server =
+        let compact_past = model.context_window.saturating_sub(config.reserve(&model.id));
+        let server_compacts =
             model.api == Api::Anthropic && self.is_on(SERVER_COMPACTION) && !self.no_server_compaction.lock().unwrap().contains(&model.id);
+        Ok(Asking { model, effort, config, compact_past, server_compacts })
+    }
+
+    pub(crate) async fn parts(&self, model: &Model, window: &[Entry]) -> Parts {
+        self.servers_ready().await;
+        let tools = self.declared();
+        let system = self.prompt.system(&tools, self.scripted_servers(), &self.unconnected_servers());
+        let messages = context::messages(window, &model.id, model.images, &mut |blob| self.image(blob));
+        Parts { system, tools, messages }
+    }
+
+    pub(crate) fn request<'a>(
+        &'a self,
+        parts: &'a Parts,
+        model: &'a Model,
+        effort: Option<&'a str>,
+        compact_at: Option<u64>,
+    ) -> Request<'a> {
+        Request {
+            model,
+            system: &parts.system,
+            messages: &parts.messages,
+            tools: &parts.tools,
+            effort,
+            max_output: None,
+            cache_key: &self.env.thread_id,
+            compact_at,
+        }
+    }
+
+    async fn turn(&self, cancel: &CancellationToken) -> Result<Assistant> {
+        let Asking { model, effort, config, compact_past: limit, server_compacts: mut on_server } = self.asking().await?;
         let mut compacted =
             !on_server && context::tokens(&self.window()) > limit && self.compact(&model, effort.as_deref(), &config, cancel).await;
         loop {
-            self.servers_ready().await;
-            let specs = self.declared();
-            let system = self.prompt.system(&specs, self.scripted_servers(), &self.unconnected_servers());
             let window = self.window();
             let tokens = context::tokens(&window);
-            let messages = context::messages(&window, &model.id, model.images, &mut |blob| self.image(blob));
-            let request = Request {
-                model: &model,
-                system: &system,
-                messages: &messages,
-                tools: &specs,
-                effort: effort.as_deref(),
-                max_output: None,
-                cache_key: &self.env.thread_id,
-                compact_at: on_server.then_some(limit),
-            };
+            let parts = self.parts(&model, &window).await;
+            let request = self.request(&parts, &model, effort.as_deref(), on_server.then_some(limit));
             let started = Instant::now();
             let retry = |attempt: u32, delay: Duration, error: &str| {
                 self.emit(Out::Event(Event::Retry { attempt, delay_ms: delay.as_millis() as u64, error: error.to_owned() }));
@@ -204,6 +238,7 @@ impl Session {
                         Chunk::ToolCall { index, id, name, input } => Event::ToolCall { index, id, name, input },
                     }));
                 };
+                self.requested.send_replace(());
                 self.llm.stream(&request, &mut on_chunk, cancel).await
             })
             .await;

@@ -11,11 +11,12 @@ pub mod session;
 mod testing;
 pub mod tool;
 mod tools;
+mod warm;
 
 use async_trait::async_trait;
 use config::Dirs;
 use dirigent_protocol::Ask;
-use dirigent_protocol::transcript::{Entry, Event};
+use dirigent_protocol::transcript::{Entry, Event, Usage};
 use proxy::{Chunk, Model, Reply, Request};
 use session::{Session, Thread};
 use std::collections::HashMap;
@@ -32,6 +33,12 @@ pub enum Out {
     /// The thread's next entry (`seq` is the host's to give).
     Entry(Entry),
     Event(Event),
+    /// A request that left no entry (a keep-alive, `warm`): what it used counts for the thread.
+    Spent {
+        provider: String,
+        model: String,
+        usage: Usage,
+    },
     /// The model called `ask_user`: the host keeps the ask until the user answers it.
     Ask(Ask),
     /// How many `async_bash` jobs run: those the thread waits on (their end wakes it), and
@@ -69,7 +76,8 @@ pub trait Host: Send + Sync + 'static {
     fn blob(&self, id: &str) -> Option<(String, Vec<u8>)>;
 
     /// Whether one of the thread's sub-agents runs or has jobs: what `async_bash wait` may
-    /// still hear from. `true` when the host can't say.
+    /// still hear from, and what keeps the thread's session loaded. `true` when the host
+    /// can't say.
     fn children_busy(&self, thread_id: &str) -> bool;
 
     fn tools(&self, thread_id: &str) -> Vec<Arc<dyn Tool>>;
@@ -150,18 +158,22 @@ impl Agent {
     }
 
     /// Unload the sessions that do nothing (no run, no message on its way in, no jobs:
-    /// unloading would kill them, even those left running) and have done nothing for longer
-    /// than `max_idle`. Returns their threads. Found and dropped under one lock: no prompt
-    /// finds its session gone under it.
+    /// unloading would kill them, even those left running), have done nothing for longer
+    /// than `max_idle`, and whose sub-agents do nothing either. Returns their threads. Checked
+    /// and dropped under one lock: no prompt finds its session gone under it.
     pub fn unload_idle(&self, max_idle: Duration) -> Vec<String> {
+        let idle = |session: &Session| !session.busy() && session.idle_for() >= max_idle;
+        let found: Vec<String> = self.sessions.lock().unwrap().iter().filter(|(_, s)| idle(s)).map(|(id, _)| id.clone()).collect();
+        // Asked with no lock held: the host takes locks of its own to answer.
+        let mut alone: Vec<String> = found.into_iter().filter(|id| !self.host.children_busy(id)).collect();
         let mut sessions = self.sessions.lock().unwrap();
-        let idle: Vec<String> = sessions.iter().filter(|(_, s)| !s.busy() && s.idle_for() >= max_idle).map(|(id, _)| id.clone()).collect();
-        for id in &idle {
+        alone.retain(|id| sessions.get(id).is_some_and(|session| idle(session)));
+        for id in &alone {
             if let Some(session) = sessions.remove(id) {
                 session.unload();
             }
         }
-        idle
+        alone
     }
 
     /// The host is going (the desktop quits, the service is told to stop): end what the
@@ -227,6 +239,17 @@ mod tests {
         assert!(agent.unload_idle(Duration::ZERO).is_empty());
         sent.await.unwrap().unwrap();
         host.settled(1).await;
+        assert_eq!(agent.unload_idle(Duration::ZERO), ["thread"]);
+    }
+
+    #[tokio::test]
+    async fn a_session_whose_sub_agents_run_is_not_unloaded_as_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, agent) = agent(dir.path(), Script::new(vec![]), vec![]);
+        agent.load(thread(dir.path()));
+        host.children_busy.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(agent.unload_idle(Duration::ZERO).is_empty());
+        host.children_busy.store(false, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(agent.unload_idle(Duration::ZERO), ["thread"]);
     }
 

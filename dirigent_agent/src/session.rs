@@ -144,8 +144,9 @@ pub struct Session {
     streaming: Mutex<Streaming>,
     waiters: Mutex<Vec<mpsc::UnboundedSender<String>>>,
     ready: watch::Sender<bool>,
-    unloaded: AtomicBool,
+    pub(crate) unloaded: AtomicBool,
     images: Mutex<HashMap<String, (String, String)>>,
+    pub(crate) requested: watch::Sender<()>,
     pub(crate) host_calls: watch::Sender<usize>,
     prompts: watch::Sender<usize>,
     active: Mutex<std::time::Instant>,
@@ -217,11 +218,13 @@ impl Session {
                 ready: watch::channel(!nix).0,
                 unloaded: AtomicBool::new(false),
                 images: Mutex::default(),
+                requested: watch::channel(()).0,
                 host_calls: watch::channel(0).0,
                 prompts: watch::channel(0).0,
                 no_server_compaction: Mutex::default(),
             }
         });
+        tokio::spawn(crate::warm::keep(Arc::downgrade(&session), session.requested.subscribe()));
         if nix {
             session.emit(Out::NixShell(true));
             let this = session.clone();
