@@ -14,6 +14,9 @@ const STOP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 const TAIL_LINES: usize = 30;
 const TAIL_CHARS: usize = 4000;
 const TAIL_BYTES: u64 = 64 * 1024;
+pub const CGROUP_OOM_NOTE: &str = "The kernel killed a process for lack of memory (OOM) while this ran, in the cgroup this command shares \
+                                   with what the other agents here run. If it was this command's, run it again with less at once (fewer \
+                                   build jobs or test threads).";
 
 #[derive(Debug, Clone, PartialEq)]
 struct Shell {
@@ -89,12 +92,14 @@ pub struct Job {
     pid: Option<u32>,
     pub started: i64,
     exit: watch::Receiver<Option<i32>>,
+    cgroup_oom_kills_at_start: Option<u64>,
     state: Mutex<State>,
 }
 
 #[derive(Debug, Default)]
 struct State {
     ended: Option<i64>,
+    cgroup_oom_killed: bool,
     killed: bool,
     tell: Option<Tell>,
 }
@@ -115,6 +120,9 @@ impl Job {
         cmd.envs(env.shell_env.read().unwrap().iter()).env("DIRIGENT_THREAD_ID", &env.thread_id);
         if shell.stdin {
             cmd.stdin(Stdio::piped());
+        } else if let Some(expendable) = crate::oom::expendable_sh() {
+            // Not a `pre_exec`: with one, std forks the whole service for every command.
+            cmd.arg(format!("{expendable}; exec \"$0\" -c \"$1\"")).arg(&shell.program).arg(command).stdin(Stdio::null());
         } else {
             cmd.arg(command).stdin(Stdio::null());
         }
@@ -130,6 +138,7 @@ impl Job {
                 let _ = tokio::io::AsyncWriteExt::write_all(&mut stdin, command.as_bytes()).await;
             });
         }
+        let cgroup_oom_kills_at_start = crate::oom::cgroup_kills();
         let (ended, exit) = watch::channel(None);
         let job = Arc::new(Job {
             id,
@@ -138,6 +147,7 @@ impl Job {
             pid: child.id(),
             started: crate::unix_ms(),
             exit,
+            cgroup_oom_kills_at_start,
             state: Mutex::default(),
         });
         let this = job.clone();
@@ -146,7 +156,11 @@ impl Job {
                 Ok(status) => exit_code(status),
                 Err(_) => 127,
             };
-            this.state.lock().unwrap().ended = Some(crate::unix_ms());
+            let cgroup_oom_killed =
+                this.cgroup_oom_kills_at_start.zip(crate::oom::cgroup_kills()).is_some_and(|(before, now)| now > before);
+            let mut state = this.state.lock().unwrap();
+            (state.ended, state.cgroup_oom_killed) = (Some(crate::unix_ms()), cgroup_oom_killed);
+            drop(state);
             let _ = ended.send(Some(code));
         });
         Ok(job)
@@ -170,6 +184,12 @@ impl Job {
 
     pub fn killed(&self) -> bool {
         self.state.lock().unwrap().killed
+    }
+
+    pub fn cgroup_oom_note(&self) -> Option<&'static str> {
+        let failed = self.exit().is_some_and(|code| code != 0);
+        let state = self.state.lock().unwrap();
+        (failed && state.cgroup_oom_killed && !state.killed).then_some(CGROUP_OOM_NOTE)
     }
 
     pub fn background(&self, tell: Tell) {
@@ -239,9 +259,13 @@ impl Job {
         if !with_tail {
             return head;
         }
-        match tail(&self.log) {
+        let described = match tail(&self.log) {
             tail if tail.is_empty() => format!("{head}\nlog: {}\n(no output)", self.log.display()),
             tail => format!("{head}\nlog: {}\nlast lines:\n{tail}", self.log.display()),
+        };
+        match self.cgroup_oom_note() {
+            Some(why) => format!("{described}\n\n{why}"),
+            None => described,
         }
     }
 }

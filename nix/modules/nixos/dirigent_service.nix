@@ -113,6 +113,9 @@ in
       serviceConfig = {
         Restart = "on-failure";
         RestartSec = 5;
+        # By systemd's default (stop), a process the kernel kills for lack of memory stops the
+        # whole unit.
+        OOMPolicy = "continue";
       };
     };
   };
