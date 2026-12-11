@@ -1,5 +1,5 @@
 //! Anthropic's prompt cache keeps a prompt for an hour after the last request that read or
-//! wrote it (CLIProxyAPI asks for the hour, `proxy::anthropic`); the request after that writes
+//! wrote it (the request asks for the hour, `proxy::anthropic`); the request after that writes
 //! the whole context again, at 20 times or more what a read costs. A read restarts the hour:
 //! through CLIProxyAPI with `claude-haiku-5-5` in December 2026, a prompt read at 50 minutes
 //! was still cached at 70, and one left alone was not.
