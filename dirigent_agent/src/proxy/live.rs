@@ -145,6 +145,13 @@ async fn reads_its_past_from_the_cache(proxy: &Proxy, model: &Model) {
     assert!(first.prompt() > 3000 && first.cache_read < first.prompt() / 2, "a new prompt is not read from the cache: {first:?}");
     assert!(second.cache_read > first.prompt() * 9 / 10 && second.input + second.cache_write < 200, "{second:?}");
     assert!(third.cache_read > second.cache_read && third.input + third.cache_write < 200, "{third:?}");
+    if model.api == Api::Anthropic {
+        // Behind a Claude login the proxy asks for the hour itself, so only a proxy behind an
+        // API key tells whether the request asked for it.
+        assert!(model.price.input > 0.0, "no price to tell the hour by: {:?}", model.price);
+        let hour = model.price.input * 2.0 * first.cache_write as f64 / 1e6;
+        assert!((first.cost.cache_write - hour).abs() < 1e-12, "not kept for an hour: {first:?}");
+    }
 }
 
 #[tokio::test]

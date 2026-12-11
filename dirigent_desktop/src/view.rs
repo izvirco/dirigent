@@ -1,6 +1,6 @@
 use crate::markdown;
 use dirigent_protocol::PromptMode;
-use dirigent_protocol::transcript::{self, Assistant, Block, Body, Entry, Event, Notice, Stop, text_of};
+use dirigent_protocol::transcript::{self, Api, Assistant, Block, Body, Entry, Event, Notice, Stop, text_of};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -125,8 +125,12 @@ impl Stats {
 }
 
 const MISS_FLOOR: i64 = 1024;
-/// Idle gaps longer than this (Anthropic's default cache TTL) are named as the likely cause.
-const CACHE_TTL_MS: i64 = 5 * 60 * 1000;
+fn cache_ttl_ms(api: Api) -> i64 {
+    match api {
+        Api::Anthropic => 60 * 60 * 1000,
+        Api::Codex => 5 * 60 * 1000,
+    }
+}
 
 #[derive(Debug, Default)]
 struct CacheBaseline {
@@ -146,7 +150,7 @@ struct Request {
 struct CacheMiss {
     tokens: u64,
     cost: f64,
-    idle_ms: i64,
+    idle_past_ttl_ms: Option<i64>,
     model_changed: bool,
 }
 
@@ -175,7 +179,7 @@ impl CacheBaseline {
                 CacheMiss {
                     tokens: missed as u64,
                     cost: missed as f64 * (paid_rate - read_rate).max(0.),
-                    idle_ms: (at - p.at).max(0),
+                    idle_past_ttl_ms: Some(at - p.at).filter(|&idle| idle >= cache_ttl_ms(a.api)),
                     model_changed: a.model != p.model,
                 }
             })
@@ -195,8 +199,8 @@ impl CacheMiss {
         }
         let label = if self.model_changed {
             "cache miss after model switch".to_owned()
-        } else if self.idle_ms >= CACHE_TTL_MS {
-            format!("cache miss after {}m idle", (self.idle_ms as f64 / 60_000.).round())
+        } else if let Some(idle_ms) = self.idle_past_ttl_ms {
+            format!("cache miss after {}m idle", (idle_ms as f64 / 60_000.).round())
         } else {
             "cache miss".to_owned()
         };
@@ -1070,23 +1074,33 @@ mod tests {
             user(0, "go"),
             msg(12 * min, "m", 0, 0, 30_000, Stop::End),
         ];
+        let misses = |t: &Timeline| -> Vec<String> {
+            t.items
+                .iter()
+                .flat_map(|i| match i {
+                    Item::Work(w) => {
+                        w.steps.iter().filter_map(|s| if let Step::CacheMiss(m) = s { Some(m.clone()) } else { None }).collect()
+                    }
+                    _ => vec![],
+                })
+                .collect()
+        };
         let t = Timeline::from_entries(&entries);
-        let misses: Vec<_> = t
-            .items
-            .iter()
-            .flat_map(|i| match i {
-                Item::Work(w) => w.steps.iter().filter_map(|s| if let Step::CacheMiss(m) = s { Some(m.as_str()) } else { None }).collect(),
-                _ => vec![],
-            })
-            .collect();
         assert_eq!(
-            misses,
+            misses(&t),
             [
                 "cache miss: 40k tokens re-billed (~$0.18)",
-                "cache miss after 7m idle: 50k tokens re-billed (~$0.29)",
+                "cache miss: 50k tokens re-billed (~$0.29)",
                 "cache miss: 30k tokens re-billed (~$0.17)",
             ]
         );
+        let codex = entries.clone().map(|mut e| {
+            if let Body::Assistant(a) = &mut e.body {
+                a.api = Api::Codex;
+            }
+            e
+        });
+        assert_eq!(misses(&Timeline::from_entries(&codex))[1], "cache miss after 7m idle: 50k tokens re-billed (~$0.29)");
         let ix = t.items.iter().rposition(|i| matches!(i, Item::Work(_))).unwrap();
         let Item::Work(w) = &t.items[ix] else { unreachable!() };
         assert_eq!(w.steps, [Step::CacheMiss("cache miss: 30k tokens re-billed (~$0.17)".into())]);

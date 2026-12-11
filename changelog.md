@@ -6,6 +6,7 @@
 - A thread that waits over an hour on a sub-agent, a job or a tool call no longer pays to write its whole context to Claude's prompt cache again when it goes on. It reads the cache every 55 minutes while it waits, at a twentieth of the price or less ([#275])
 - Fixed: a thread opened in the middle of a reply, such as a sub-agent you switch back to, showed none of the reasoning or text streamed before ([#271])
 - Fixed: on a Linux remote host, one command that ran out of memory stopped the service, and every agent's work with it. Now that command fails, its agent is told why, and the others go on. A systemd unit you wrote yourself needs `OOMPolicy=continue` ([#276])
+- Claude keeps a thread's prompt cache for an hour whatever account your proxy uses. Behind an API key it was five minutes, and a thread that went on after a longer wait wrote its whole context again. There, writing to the cache now costs twice the input price, not 1.25 times ([#283])
 
 [#267]: https://forge.sebba.dev/izvir/dirigent/changes/267
 [#271]: https://forge.sebba.dev/izvir/dirigent/changes/271
@@ -13,6 +14,7 @@
 [#274]: https://forge.sebba.dev/izvir/dirigent/changes/274
 [#275]: https://forge.sebba.dev/izvir/dirigent/changes/275
 [#276]: https://forge.sebba.dev/izvir/dirigent/changes/276
+[#283]: https://forge.sebba.dev/izvir/dirigent/changes/283
 
 ## 0.0.12
 

@@ -1,8 +1,9 @@
-//! The prompt cache, which makes a long conversation affordable, keeps a request's start up
-//! to the breakpoints the request sets (`cache_control`), four at most. CLIProxyAPI (8.0.63,
-//! tried from outside) sets its own where a request has none, keeps every one for an hour
-//! whatever the request asks, and drops what is over four. The ones set here are thus what a
-//! proxy that does none of this needs, and do no harm with one that does.
+//! The prompt cache keeps a request's start up to the breakpoints it sets (`cache_control`),
+//! four at most. CLIProxyAPI 8.1.17 (read in its source) gives a breakpoint without `ttl` an
+//! hour when it signs in to Claude with a login, and five minutes behind an API key.
+//! `"ttl": "1h"` gets an hour with both, with no beta header (tried with curl). An hour's
+//! write costs twice the input rate instead of 1.25 times. A read costs a tenth of the input
+//! rate either way.
 
 use super::{Chunk, Error, Message, Part, Partial, Progress, Request, STILL_STREAMING, Summary, Wire, sse};
 use dirigent_protocol::transcript::{Api, Block, Stop, Usage};
@@ -68,7 +69,7 @@ pub(super) fn body(request: &Request<'_>) -> Value {
 }
 
 fn breakpoint(block: &mut Value) {
-    block["cache_control"] = json!({"type": "ephemeral"});
+    block["cache_control"] = json!({"type": "ephemeral", "ttl": "1h"});
 }
 
 /// The dialects the API takes in a tool's `$schema`, over http or https, with a `#` or
@@ -393,7 +394,7 @@ mod tests {
             cache_key: "thread-1",
             compact_at: None,
         };
-        let cached = json!({"type": "ephemeral"});
+        let cached = json!({"type": "ephemeral", "ttl": "1h"});
         assert_eq!(
             body(&request),
             json!({
