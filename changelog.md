@@ -7,6 +7,8 @@
 - Fixed: a thread opened in the middle of a reply, such as a sub-agent you switch back to, showed none of the reasoning or text streamed before ([#271])
 - Fixed: on a Linux remote host, one command that ran out of memory stopped the service, and every agent's work with it. Now that command fails, its agent is told why, and the others go on. A systemd unit you wrote yourself needs `OOMPolicy=continue` ([#276])
 - Claude keeps a thread's prompt cache for an hour whatever account your proxy uses. Behind an API key it was five minutes, and a thread that went on after a longer wait wrote its whole context again. There, writing to the cache now costs twice the input price, not 1.25 times ([#283])
+- Switching to a thread no longer downloads its whole transcript: the host sends only the entries the desktop lacks, usually none. On a long thread that was 8 MB per switch ([#284])
+- Fixed: switching to a long thread showed its queued messages a second or more late ([#284])
 
 [#267]: https://forge.sebba.dev/izvir/dirigent/changes/267
 [#271]: https://forge.sebba.dev/izvir/dirigent/changes/271
@@ -15,6 +17,7 @@
 [#275]: https://forge.sebba.dev/izvir/dirigent/changes/275
 [#276]: https://forge.sebba.dev/izvir/dirigent/changes/276
 [#283]: https://forge.sebba.dev/izvir/dirigent/changes/283
+[#284]: https://forge.sebba.dev/izvir/dirigent/changes/284
 
 ## 0.0.12
 

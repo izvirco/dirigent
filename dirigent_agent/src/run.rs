@@ -525,7 +525,7 @@ mod tests {
         host.until(|outs| queue(outs).is_some_and(|q| q == steered)).await;
         let sent = |outs: &[Out]| outs.iter().filter(|o| matches!(o, Out::Event(Event::Queue { .. }))).count();
         let before = sent(&host.outs.lock().unwrap());
-        session.resend();
+        session.resend_queue();
         host.until(|outs| sent(outs) == before + 1 && queue(outs).is_some_and(|q| q == steered)).await;
         host.settled(1).await;
         assert!(!session.steer_queued(&steer) && session.take_queued(&twin_steer).is_none());
@@ -568,7 +568,7 @@ mod tests {
         let deltas = |outs: &[Out]| outs.iter().filter(|o| matches!(o, Out::Event(Event::Text { .. }))).count();
         host.until(|outs| deltas(outs) == 2).await;
         let before = host.outs.lock().unwrap().len();
-        session.resend();
+        session.resend_stream();
         host.until(|outs| outs.len() == before + 3).await;
         assert_eq!(
             host.outs.lock().unwrap()[before..],
@@ -578,14 +578,20 @@ mod tests {
                 Out::Event(Event::Text { index: 1, delta: "half a".into() }),
             ]
         );
+        let before = host.outs.lock().unwrap().len();
+        session.resend_queue();
+        host.until(|outs| outs.len() == before + 1).await;
+        let empty = Event::Queue { steering: vec![], follow_up: vec![], ids: vec![] };
+        assert_eq!(host.outs.lock().unwrap()[before], Out::Event(empty), "the client may have kept one that has since emptied");
         session.abort();
         host.settled(1).await;
         let before = host.outs.lock().unwrap().len();
-        session.resend();
+        session.resend_queue();
+        session.resend_stream();
         session.prompt(prompt("again")).await.unwrap();
         host.settled(2).await;
         let user = |o: &Out| matches!(o, Out::Entry(Entry { body: Body::User { .. }, .. }));
-        assert!(user(&host.outs.lock().unwrap()[before]), "nothing streams after the reply, so nothing is resent");
+        assert!(user(&host.outs.lock().unwrap()[before]), "no run, so nothing is resent");
     }
 
     #[tokio::test]

@@ -276,10 +276,16 @@ impl Cache {
         Ok(rows.filter_map(|r| r.ok()).filter_map(|s| serde_json::from_str(&s).ok()).collect())
     }
 
-    pub fn set_entries_up_to(&mut self, host: &str, thread_id: &str, entries: &[Entry]) -> Result<()> {
-        let end = entries.last().map_or(-1, |e| e.seq as i64);
+    /// Replaces the cached entries after `after` (from the first, without it) up to the last of
+    /// `entries` with `entries`. Cached entries past that last one stay: they are pushes that
+    /// arrived before the reply.
+    pub fn set_entries(&mut self, host: &str, thread_id: &str, after: Option<u64>, entries: &[Entry]) -> Result<()> {
+        let (after, end) = (after.map_or(-1, |s| s as i64), entries.last().map_or(-1, |e| e.seq as i64));
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM transcript WHERE host = ?1 AND thread_id = ?2 AND seq <= ?3", params![host, thread_id, end])?;
+        tx.execute(
+            "DELETE FROM transcript WHERE host = ?1 AND thread_id = ?2 AND seq > ?3 AND seq <= ?4",
+            params![host, thread_id, after, end],
+        )?;
         for e in entries {
             tx.execute(
                 "INSERT INTO transcript (host, thread_id, seq, json) VALUES (?1,?2,?3,?4)",
@@ -638,11 +644,16 @@ mod tests {
         for seq in [0, 2, 3] {
             cache.add_entry("h", "t", &entry(seq)).unwrap();
         }
-        let seqs = |cache: &Cache| cache.entries("h", "t").unwrap().iter().map(|e| e.seq).collect::<Vec<_>>();
-        cache.set_entries_up_to("h", "t", &[entry(0), entry(1), entry(2)]).unwrap();
-        assert_eq!(seqs(&cache), [0, 1, 2, 3]);
+        let ids = |cache: &Cache| cache.entries("h", "t").unwrap().into_iter().map(|e| e.id).collect::<Vec<_>>();
+        cache.set_entries("h", "t", None, &[entry(0), entry(1), entry(2)]).unwrap();
+        assert_eq!(ids(&cache), ["e0", "e1", "e2", "e3"]);
         cache.remove_entries("h", "t", Some(2), 3).unwrap();
-        assert_eq!(seqs(&cache), [0, 1, 2]);
+        assert_eq!(ids(&cache), ["e0", "e1", "e2"]);
+        let host_s = |seq| Entry { id: format!("h{seq}"), ..entry(seq) };
+        cache.set_entries("h", "t", Some(0), &[host_s(1)]).unwrap();
+        assert_eq!(ids(&cache), ["e0", "h1", "e2"], "only those after `after`, up to the last");
+        cache.set_entries("h", "t", Some(2), &[]).unwrap();
+        assert_eq!(ids(&cache), ["e0", "h1", "e2"]);
     }
 
     #[test]

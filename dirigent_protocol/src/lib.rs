@@ -23,6 +23,13 @@ use transcript::{Entry, Event};
 /// from hosts that sent no number.
 pub const PROTOCOL: u32 = 2;
 
+/// One of a thread's entries, by its place in the thread and its id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryRef {
+    pub seq: u64,
+    pub id: String,
+}
+
 /// The largest message a host or a client reads. Each message goes out as one frame, so it
 /// is the largest frame too.
 pub const MAX_MESSAGE: usize = 64 << 20;
@@ -64,9 +71,15 @@ pub enum ClientMessage {
     ListThreads {
         id: u64,
     },
+    /// `after` is the last entry of the unbroken run the client holds from seq 0. When the
+    /// host's entry at `after.seq` has `after.id`, the reply has only the entries after it;
+    /// otherwise it has all of them. A thread's entries only grow and each has its own id, so a
+    /// matching entry means the client's run matches the host's.
     GetThread {
         id: u64,
         thread_id: String,
+        #[serde(default)]
+        after: Option<EntryRef>,
     },
     /// `workspace` starts the thread in an isolated git worktree / jj workspace of the
     /// project instead of its directory, checked out at `base` (anything git / jj resolve:
@@ -472,11 +485,15 @@ pub enum ServerMessage {
         reply_to: Option<u64>,
         threads: Vec<ThreadSummary>,
     },
-    /// Reply to `GetThread`: every entry of the thread, in `seq` order.
+    /// Reply to `GetThread`: the thread's entries in `seq` order. All of them when `after` is
+    /// `None`; with `after` (the request's `after.seq`, when that entry matched) only those
+    /// after it.
     Thread {
         reply_to: u64,
         thread_id: String,
         entries: Vec<Entry>,
+        #[serde(default)]
+        after: Option<u64>,
     },
     ThreadCreated {
         reply_to: u64,
@@ -1140,7 +1157,8 @@ mod tests {
         roundtrip(ClientMessage::ListDirs { id: 1, path: "~/".into() });
         roundtrip(ClientMessage::RemoveProject { id: 1, project_id: "p".into() });
         roundtrip(ClientMessage::ListThreads { id: 1 });
-        roundtrip(ClientMessage::GetThread { id: 2, thread_id: "t".into() });
+        roundtrip(ClientMessage::GetThread { id: 2, thread_id: "t".into(), after: None });
+        roundtrip(ClientMessage::GetThread { id: 2, thread_id: "t".into(), after: Some(EntryRef { seq: 4, id: "e".into() }) });
         roundtrip(ClientMessage::CreateThread {
             id: 3,
             thread_id: Some("01a182e2-9989-7681-9439-c15c752508f6".into()),
@@ -1281,6 +1299,8 @@ mod tests {
         assert_eq!(s, Settled::default());
         let s: ClientMessage = serde_json::from_value(json!({"type":"search_threads","id":1,"query":"x"})).unwrap();
         assert_eq!(s, ClientMessage::SearchThreads { id: 1, query: "x".into(), limit: 20 });
+        let g: ClientMessage = serde_json::from_value(json!({"type":"get_thread","id":1,"thread_id":"t"})).unwrap();
+        assert_eq!(g, ClientMessage::GetThread { id: 1, thread_id: "t".into(), after: None });
         let c: ClientMessage = serde_json::from_value(json!({"type":"cancel_queued","id":1,"thread_id":"t","text":"x"})).unwrap();
         assert_eq!(c, ClientMessage::CancelQueued { id: 1, thread_id: "t".into(), text: "x".into(), queued_id: None });
         let q: Event = serde_json::from_value(json!({"type":"queue","steering":["s"],"follow_up":[]})).unwrap();
@@ -1384,7 +1404,10 @@ mod tests {
         let old: ServerMessage = serde_json::from_value(json!({"type":"hello","host_name":"h","version":"0.0.10"})).unwrap();
         assert!(matches!(old, ServerMessage::Hello { protocol: 1, .. }));
         roundtrip(ServerMessage::Threads { reply_to: None, threads: vec![t.clone()] });
-        roundtrip(ServerMessage::Thread { reply_to: 1, thread_id: "t".into(), entries: vec![e.clone()] });
+        roundtrip(ServerMessage::Thread { reply_to: 1, thread_id: "t".into(), entries: vec![e.clone()], after: None });
+        roundtrip(ServerMessage::Thread { reply_to: 1, thread_id: "t".into(), entries: vec![e.clone()], after: Some(3) });
+        let old: ServerMessage = serde_json::from_value(json!({"type":"thread","reply_to":1,"thread_id":"t","entries":[]})).unwrap();
+        assert_eq!(old, ServerMessage::Thread { reply_to: 1, thread_id: "t".into(), entries: vec![], after: None });
         roundtrip(ServerMessage::ThreadCreated { reply_to: 2, thread: Box::new(t) });
         roundtrip(ServerMessage::Title {
             reply_to: 3,

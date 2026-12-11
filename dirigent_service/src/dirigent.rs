@@ -730,7 +730,9 @@ impl Hosts {
     async fn read(&mut self, id: &str) -> Result<(Found, Option<String>, String)> {
         let f = self.locate(id).await?;
         let thread_id = f.thread.id.clone();
-        let ServerMessage::Thread { entries, .. } = self.request(&f.host, |id| ClientMessage::GetThread { id, thread_id }).await? else {
+        let ServerMessage::Thread { entries, .. } =
+            self.request(&f.host, |id| ClientMessage::GetThread { id, thread_id, after: None }).await?
+        else {
             bail!("{} didn't hand over the thread", f.host.name)
         };
         let current = entries.last().map(|last| branch(&entries, &last.id)).unwrap_or_default();

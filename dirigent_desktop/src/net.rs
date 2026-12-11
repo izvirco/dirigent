@@ -297,7 +297,7 @@ fn update_cache(cache: &Mutex<Cache>, host: &str, msg: &ServerMessage) -> Result
         ServerMessage::Projects { projects, .. } => cache.set_projects(host, projects),
         ServerMessage::Models { models, .. } => cache.set_models(host, models),
         ServerMessage::Threads { threads, .. } => cache.set_threads(host, threads),
-        ServerMessage::Thread { thread_id, entries, .. } => cache.set_entries_up_to(host, thread_id, entries),
+        ServerMessage::Thread { thread_id, entries, after, .. } => cache.set_entries(host, thread_id, *after, entries),
         ServerMessage::Entry { thread_id, entry } => cache.add_entry(host, thread_id, entry),
         ServerMessage::Blob { blob_id, mime_type, data, .. } => {
             let bytes = base64::Engine::decode(&base64::prelude::BASE64_STANDARD, data)?;
