@@ -74,7 +74,8 @@ default (`stop`) stops the unit, the service and every agent's commands with it.
 service needs that line too. A service that starts with the machine can be up before tailscale has addresses,
 and then listens on loopback alone until it is restarted (`systemctl --user restart dirigent`): `ssh://`, the
 way in the script names, needs loopback only (Remote hosts, below). Uninstalling: `systemctl --user disable --now dirigent`, then the unit, the link and the directory.
-Needs glibc 2.35 or newer, and nothing of a desktop's; private screens for computer use need `Xvfb` (below).
+Needs glibc 2.35 or newer, and nothing of a desktop's; private screens for computer use need `sway`, `wtype` and the
+driver's X libraries (below).
 
 ## What an install is (macOS)
 
@@ -158,14 +159,17 @@ same version for the nix packages and the dev shell: bump both together. The dri
 fast and drops things on dated notices, so an update is a release to try, not a number to raise: `testing.md` has
 how. A private screen offers a named few of its tools and a guide of ours in the place of its own (`PRIVATE_TOOLS`,
 `private_guide` in `computer.rs`), and the thread's panel shows the screen from the driver's recording and screenshots
-(`Recorder`, `Recording`). All three are written against the pinned version: read them against a new one. The agent
-looks for the driver next to its own executable, then on PATH (macOS, a dev checkout: the dev shell has it); a
-machine without one that starts (`cua-driver --version`) has no computer use, and the agent that asks is told
-why. On macOS that is the user's own install
+(`Recorder`, `Recording`). All three are written against the pinned version and call the driver's tools by name
+(`click`, `type_text`, `start_recording`): read them against a new one. Since 0.77 the driver's `mcp` lists those
+tools only with `--legacy-mcp` (without it, packed `apps`, `computer`, `browser` and `recording` tools), a flag an
+older driver refuses. The agent looks for the driver next to its own executable, then on PATH (macOS, a dev checkout:
+the dev shell has it), and runs `cua-driver --version`: a machine without a driver that answers has no computer use,
+and the agent that asks is told why; a driver that answers 0.77 or newer gets the flag. On macOS that is the user's own install
 (`/bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"`): its `CuaDriver.app` holds the permissions.
 Untested by us, like the rest of the macOS build. Windows is untested too: the driver is what its release ships.
 Its telemetry, update check and on-screen cursor are off, and it keeps its state under `<data dir>/screens/`,
-which a service wipes as it starts. On Linux it needs `libX11`, `libXi` and `libxkbcommon`, which a desktop has.
+which a service wipes as it starts. On Linux it needs `libX11`, `libXi`, `libXtst` and `libxkbcommon`, which a
+desktop has and a headless host may not (`libxtst6` on Debian and Ubuntu).
 
 In a Wayland session (`WAYLAND_DISPLAY` set) the driver is started with its Wayland backend on
 (`CUA_DRIVER_RS_ENABLE_WAYLAND=1`): by itself it leaves that off and reaches X11 windows alone, through XWayland.
@@ -173,9 +177,11 @@ A value of that variable in the host's environment stays as it is, so `0` there 
 backend works with what the compositor offers: on sway, wlroots' protocols and `wtype` to type (looked for on
 PATH, so the driver's PATH gets the directory of the one we ship, where it isn't on it). On sway, input aimed at a window is
 refused in the background; in the foreground, a click at a window without the focus only brings it forward, and
-the next one lands. And while an X11 window is open there, the driver lists every window without pid or size, so
-nothing can be read or aimed at by window: screenshots and input by the screen's pixels still work, and `0` in
-that variable brings the X11 windows back. We ran it on sway alone: the driver's docs
+the next one lands. And while an X11 window or a split container is open there, the driver lists every window without
+pid or size, so nothing can be read or aimed at by window: screenshots and input by the screen's pixels still work, and
+`0` in that variable brings the X11 windows back. 0.84.0 and 0.84.1 refuse all input in that state, as if a password
+prompt were open, so we stay on 0.83.0: before you pin a newer one, open an X11 window on a sway desktop and click.
+We ran it on sway alone: the driver's docs
 (`concepts/platform-support`) say what it does on GNOME, KDE and Hyprland. In an X11 session it drives X11
 windows, as before.
 
