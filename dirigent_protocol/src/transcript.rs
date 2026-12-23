@@ -247,10 +247,12 @@ impl Notice {
     }
 }
 
+pub const DEFAULT_BASH_TIMEOUT_S: f64 = 600.;
 pub const DEFAULT_WAIT_TIMEOUT_S: f64 = 600.;
 
 pub fn known_timeout_secs(tool: &str, input: &Value) -> Option<f64> {
     let default = match (tool, input.get("action").and_then(Value::as_str)) {
+        ("bash", _) => Some(DEFAULT_BASH_TIMEOUT_S),
         ("async_bash", Some("wait")) => Some(DEFAULT_WAIT_TIMEOUT_S),
         _ => None,
     };

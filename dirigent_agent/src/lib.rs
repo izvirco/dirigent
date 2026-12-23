@@ -215,12 +215,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, agent) = agent(dir.path(), Script::new(vec![]), vec![]);
         let session = agent.load(thread(dir.path()));
-        let job = session.jobs.spawn(&session.env, "trap '' TERM; sleep 30", dir.path()).unwrap();
+        let job = session.jobs.spawn(&session.env, "trap '' TERM; sleep 30", dir.path(), None).unwrap();
         agent.shutdown().await;
         let ended = tokio::time::timeout(Duration::from_secs(1), job.exited()).await;
         assert_eq!(ended.expect("the job outlived the shutdown"), 128 + libc::SIGKILL);
         assert!(agent.session("thread").is_none());
-        assert!(session.jobs.spawn(&session.env, "true", dir.path()).is_err());
+        assert!(session.jobs.spawn(&session.env, "true", dir.path(), None).is_err());
     }
 
     #[tokio::test]

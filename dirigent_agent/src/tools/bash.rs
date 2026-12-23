@@ -5,7 +5,7 @@ use crate::tool::{Call, Tool, ToolOutput, ToolSpec};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use dirigent_protocol::Notify;
-use dirigent_protocol::transcript::{DEFAULT_WAIT_TIMEOUT_S, Notice};
+use dirigent_protocol::transcript::{DEFAULT_BASH_TIMEOUT_S, DEFAULT_WAIT_TIMEOUT_S, Notice};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{Read, Seek};
@@ -21,6 +21,16 @@ const SCRIPT_OUTPUT_BYTES: u64 = 1024 * 1024;
 
 fn session(weak: &Weak<Session>) -> Result<Arc<Session>> {
     weak.upgrade().ok_or_else(|| anyhow!("the thread was unloaded"))
+}
+
+fn valid_timeout(seconds: f64) -> Result<Duration> {
+    if !seconds.is_finite() || seconds <= 0. {
+        bail!("Invalid timeout: must be a finite number of seconds");
+    }
+    if seconds > MAX_TIMEOUT_S {
+        bail!("Invalid timeout: maximum is {MAX_TIMEOUT_S} seconds");
+    }
+    Ok(Duration::from_secs_f64(seconds))
 }
 
 pub struct Bash {
@@ -51,8 +61,8 @@ impl Tool for Bash {
                 "bash",
                 &format!(
                     "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last \
-                     {} lines or {}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide \
-                     a timeout in seconds.",
+                     {} lines or {}KB (whichever is hit first). If truncated, full output is saved to a temp file. A command still \
+                     running after `timeout` seconds is stopped: give a slow build or test a longer one than the default.",
                     truncate::MAX_LINES,
                     truncate::MAX_BYTES / 1024
                 ),
@@ -60,7 +70,7 @@ impl Tool for Bash {
                     "type": "object",
                     "properties": {
                         "command": { "type": "string", "description": "Shell command to execute" },
-                        "timeout": { "type": "number", "description": "Timeout in seconds (optional, no default timeout)" },
+                        "timeout": { "type": "number", "description": format!("Timeout in seconds (default {DEFAULT_BASH_TIMEOUT_S})") },
                     },
                     "required": ["command"],
                 }),
@@ -71,64 +81,37 @@ impl Tool for Bash {
     async fn call(&self, input: Value, call: &Call) -> Result<ToolOutput> {
         let input: BashInput = serde_json::from_value(input)?;
         let session = session(&self.session)?;
-        let timeout = match input.timeout {
-            Some(t) if !t.is_finite() || t <= 0. => bail!("Invalid timeout: must be a finite number of seconds"),
-            Some(t) if t > MAX_TIMEOUT_S => bail!("Invalid timeout: maximum is {MAX_TIMEOUT_S} seconds"),
-            t => t,
-        };
+        let timeout = valid_timeout(input.timeout.unwrap_or(DEFAULT_BASH_TIMEOUT_S))?;
         if call.cancel.is_cancelled() {
             bail!("Command aborted");
         }
-        let job = session.jobs.spawn(&session.env, &input.command, &session.env.cwd)?;
-        let deadline = async {
-            match timeout {
-                Some(t) => tokio::time::sleep(Duration::from_secs_f64(t)).await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::pin!(deadline);
-        let may_background = !call.script && session.is_on("async_bash") && session.is_on("bash_background");
+        let job = session.jobs.spawn(&session.env, &input.command, &session.env.cwd, Some(timeout))?;
+        let may_background = timeout > BASH_GRACE && !call.script && session.is_on("async_bash") && session.is_on("bash_background");
         let grace = async {
             match may_background {
                 true => tokio::time::sleep(BASH_GRACE).await,
                 false => std::future::pending().await,
             }
         };
-        let ended = tokio::select! {
-            code = job.exited() => if job.killed() { Ended::Aborted } else { Ended::Exit(code) },
+        tokio::select! {
+            _ = job.exited() => {}
             _ = call.cancel.cancelled() => {
                 job.kill();
                 job.exited().await;
-                Ended::Aborted
-            }
-            _ = &mut deadline => {
-                job.stop();
-                job.exited().await;
-                Ended::TimedOut(timeout.unwrap_or_default())
             }
             _ = grace => {
                 job.background(Tell::Asap);
                 session.report_jobs();
                 let text = format!(
                     "Still running after {}s, so it moved to the background as job {} (log: {}). You will be told when it ends, \
-                     with its output; `async_bash wait` if you have nothing else to do.",
-                    BASH_GRACE.as_secs(), job.id, job.log.display()
+                     with its output; `async_bash wait` if you have nothing else to do. Its timeout stops it {}s after its start. \
+                     A server or watcher you leave running belongs in async_bash with `notify: \"never\"`, which has none.",
+                    BASH_GRACE.as_secs(), job.id, job.log.display(), timeout.as_secs_f64()
                 );
-                let remaining = timeout.map(|t| Duration::from_secs_f64(t).saturating_sub(BASH_GRACE));
                 tokio::spawn(async move {
-                    let ended = match remaining {
-                        Some(left) => match tokio::time::timeout(left, job.exited()).await {
-                            Ok(code) => Ended::Exit(code),
-                            Err(_) => {
-                                job.stop();
-                                job.exited().await;
-                                Ended::TimedOut(timeout.unwrap_or_default())
-                            }
-                        },
-                        None => Ended::Exit(job.exited().await),
-                    };
+                    job.exited().await;
                     if !job.killed() {
-                        let output = match finish(&job, ended, false, true) {
+                        let output = match finish(&job, false, true) {
                             Ok(output) => output.as_text(),
                             Err(e) => e.to_string(),
                         };
@@ -138,19 +121,13 @@ impl Tool for Bash {
                 });
                 return Ok(ToolOutput::text(text));
             }
-        };
+        }
         session.jobs.forget(&job);
-        finish(&job, ended, call.script, false)
+        finish(&job, call.script, false)
     }
 }
 
-enum Ended {
-    Exit(i32),
-    Aborted,
-    TimedOut(f64),
-}
-
-fn finish(job: &Job, ended: Ended, script: bool, keep_log: bool) -> Result<ToolOutput> {
+fn finish(job: &Job, script: bool, keep_log: bool) -> Result<ToolOutput> {
     let output = Output::read(&job.log).with_context(|| format!("read {}", job.log.display()))?;
     let cut = &output.tail;
     let mut text = cut.text.clone();
@@ -184,20 +161,21 @@ fn finish(job: &Job, ended: Ended, script: bool, keep_log: bool) -> Result<ToolO
         }
         Ok(Some(value))
     };
-    let result = match ended {
-        Ended::Exit(0) => {
-            Ok(ToolOutput { value: value(0)?, ..ToolOutput::text(if text.is_empty() { "(no output)".into() } else { text }) })
+    let with_note = |said: String| match job.note() {
+        Some(note) => format!("{said}\n{note}"),
+        None => said,
+    };
+    let result = match job.exit().unwrap_or(-1) {
+        _ if job.killed() => Err(anyhow!(status(text, "Command aborted".into()))),
+        _ if job.timed_out() => {
+            let after = job.timeout.unwrap_or_default().as_secs_f64();
+            Err(anyhow!(status(text, with_note(format!("Command timed out after {after} seconds")))))
         }
-        Ended::Exit(code) => {
+        0 => Ok(ToolOutput { value: value(0)?, ..ToolOutput::text(if text.is_empty() { "(no output)".into() } else { text }) }),
+        code => {
             let text = if text.is_empty() { "(no output)".into() } else { text };
-            let exited = match job.cgroup_oom_note() {
-                Some(why) => format!("Command exited with code {code}\n{why}"),
-                None => format!("Command exited with code {code}"),
-            };
-            Ok(ToolOutput { value: value(code)?, ..ToolOutput::error(status(text, exited)) })
+            Ok(ToolOutput { value: value(code)?, ..ToolOutput::error(status(text, with_note(format!("Command exited with code {code}")))) })
         }
-        Ended::Aborted => Err(anyhow!(status(text, "Command aborted".into()))),
-        Ended::TimedOut(secs) => Err(anyhow!(status(text, format!("Command timed out after {secs} seconds")))),
     };
     if cut.by.is_none() && !keep_log {
         let _ = std::fs::remove_file(&job.log);
@@ -309,9 +287,10 @@ impl Tool for AsyncBash {
             ],
             ..ToolSpec::new(
                 "async_bash",
-                "Run a command in the background and keep working; a message tells you when it ends. Start a server or watcher you \
-                 leave running with `notify: \"never\"`. Use `bash` when you'd only wait for the output. When you have nothing left \
-                 to do but wait for jobs or sub-agents, use `wait`; never `sleep` or poll `status`.",
+                "Run a command in the background and keep working; a message tells you when it ends. Every command needs a `timeout`, \
+                 but for a server or watcher you leave running: start that with `notify: \"never\"`. Use `bash` when you'd only wait \
+                 for the output. When you have nothing left to do but wait for jobs or sub-agents, use `wait`; never `sleep` or poll \
+                 `status`.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -331,7 +310,13 @@ impl Tool for AsyncBash {
                                             once your turn has ended, \"never\" for a server or watcher you leave running (nothing tells \
                                             you it ended, and your thread doesn't wait on it).",
                         },
-                        "timeout": { "type": "number", "description": format!("wait: give up after this many seconds (default {DEFAULT_WAIT_TIMEOUT_S}).") },
+                        "timeout": {
+                            "type": "number",
+                            "description": format!(
+                                "start: stop the command after this many seconds (required, unless `notify` is \"never\"): well over what \
+                                 it should take. wait: give up after this many seconds (default {DEFAULT_WAIT_TIMEOUT_S})."
+                            ),
+                        },
                     },
                 }),
             )
@@ -358,7 +343,14 @@ impl Tool for AsyncBash {
                     "never" => Tell::Never,
                     other => bail!("`notify` is \"asap\", \"when_idle\" or \"never\", not \"{other}\""),
                 };
-                start(&session, command, tell, &call.cancel).await?
+                if input.timeout.is_none() && tell != Tell::Never {
+                    bail!(
+                        "`timeout` is required to start a job: the seconds after which it is stopped, well over what it should take. \
+                         Only a server or watcher you leave running goes without: start it with `notify: \"never\"`."
+                    );
+                }
+                let timeout = input.timeout.map(valid_timeout).transpose()?;
+                start(&session, command, tell, timeout, &call.cancel).await?
             }
             "wait" => {
                 let seconds = input.timeout.unwrap_or(DEFAULT_WAIT_TIMEOUT_S).clamp(0., MAX_TIMEOUT_S);
@@ -386,11 +378,11 @@ impl Tool for AsyncBash {
     }
 }
 
-async fn start(session: &Arc<Session>, command: &str, tell: Tell, cancel: &CancellationToken) -> Result<String> {
+async fn start(session: &Arc<Session>, command: &str, tell: Tell, timeout: Option<Duration>, cancel: &CancellationToken) -> Result<String> {
     if cancel.is_cancelled() {
         bail!("Command aborted");
     }
-    let job = session.jobs.spawn(&session.env, command, &session.env.cwd)?;
+    let job = session.jobs.spawn(&session.env, command, &session.env.cwd, timeout)?;
     tokio::select! {
         _ = job.exited() => {}
         _ = cancel.cancelled() => {
@@ -405,9 +397,12 @@ async fn start(session: &Arc<Session>, command: &str, tell: Tell, cancel: &Cance
     }
     job.background(tell);
     session.report_jobs();
-    let then = match tell {
-        Tell::Never => "It runs on until killed; you won't be told when it ends.",
-        _ => "You will be told when it ends; `wait` if you have nothing else to do.",
+    let then = match (tell, timeout) {
+        (Tell::Never, None) => "It runs on until killed; you won't be told when it ends.".to_owned(),
+        (Tell::Never, Some(timeout)) => {
+            format!("Its timeout stops it {}s after its start; you won't be told when it ends.", timeout.as_secs_f64())
+        }
+        _ => "You will be told when it ends; `wait` if you have nothing else to do.".to_owned(),
     };
     let text = format!("job {} started: `{command}`\nlog: {}\n{then}", job.id, job.log.display());
     let session = session.clone();
@@ -583,6 +578,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_command_that_is_slow_to_stop_at_its_timeout_does_not_move_to_the_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, session) = session(dir.path(), Script::new(vec![]));
+        session.state.lock().unwrap().switches = vec!["async_bash".into(), "bash_background".into()];
+        let input = json!({"command": "trap '' TERM; echo first; sleep 30", "timeout": BASH_GRACE.as_secs_f64()});
+        let ended = bash(&session, input, CancellationToken::new()).await;
+        assert_eq!(ended.unwrap_err().to_string(), "first\n\n\nCommand timed out after 0.3 seconds");
+    }
+
+    #[tokio::test]
     async fn a_job_just_started_ends_with_the_run_that_is_stopped() {
         let dir = tempfile::tempdir().unwrap();
         let script = Script::new(vec![Step::Say(vec![call("c1", "async_bash", json!({"command": "sleep 30", "notify": "never"}))])]);
@@ -611,15 +616,54 @@ mod tests {
         host.settled(2).await;
         let transcript = host.transcript();
         let log = transcript[2].split_once("(log: ").and_then(|(_, rest)| rest.split_once(')')).expect("no log named").0;
+        assert!(transcript[2].contains("timeout stops it 600s after its start"), "{}", transcript[2]);
         assert!(transcript[4].starts_with("notice: job ") && transcript[4].ends_with("\nlate\n"), "{transcript:#?}");
         assert_eq!(std::fs::read_to_string(log).unwrap(), "late\n");
+    }
+
+    #[tokio::test]
+    async fn a_command_in_the_background_ends_at_its_timeout_and_the_model_hears_of_it() {
+        let moved = call("c1", "bash", json!({"command": "echo first; sleep 30", "timeout": 1}));
+        let started = call("c1", "async_bash", json!({"command": "echo first; sleep 30", "timeout": 2.5}));
+        for call in [moved, started] {
+            let dir = tempfile::tempdir().unwrap();
+            let script = Script::new(vec![Step::Say(vec![call]), Step::Say(vec![text("waiting")]), Step::Say(vec![text("done")])]);
+            let (host, session) = session(dir.path(), script);
+            let tools = Some(vec!["async_bash".into(), "bash_background".into()]);
+            session.prompt(crate::session::Prompt { tools, ..prompt("go") }).await.unwrap();
+            host.settled(2).await;
+            let transcript = host.transcript();
+            let notice = &transcript[4];
+            assert!(notice.starts_with("notice: job ") && notice.contains(" timed out after "), "{transcript:#?}");
+            assert!(notice.contains("\nfirst"), "{notice}");
+            assert!(!session.busy());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_job_left_running_starts_without_a_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, session) = session(dir.path(), Script::new(vec![]));
+        let start = |input: Value| {
+            let tool = AsyncBash::new(Arc::downgrade(&session));
+            async move { tool.call(input, &Call { id: "c".into(), cancel: CancellationToken::new(), script: false }).await }
+        };
+        let refused = start(json!({"command": "touch ran; sleep 30"})).await.unwrap_err().to_string();
+        assert!(refused.starts_with("`timeout` is required"), "{refused}");
+        assert!(!dir.path().join("ran").exists());
+        let left_running = start(json!({"command": "sleep 30", "notify": "never"})).await.unwrap().as_text();
+        assert!(left_running.contains("It runs on until killed"), "{left_running}");
+        assert_eq!(session.jobs.running(), (0, 1));
+        let limited = start(json!({"command": "sleep 30", "notify": "never", "timeout": 60})).await.unwrap().as_text();
+        assert!(limited.contains("Its timeout stops it 60s after its start"), "{limited}");
+        session.jobs.kill_now();
     }
 
     #[tokio::test]
     async fn a_background_job_tells_of_its_end() {
         let dir = tempfile::tempdir().unwrap();
         let script = Script::new(vec![
-            Step::Say(vec![call("c1", "async_bash", json!({"command": "sleep 2.3; echo late"}))]),
+            Step::Say(vec![call("c1", "async_bash", json!({"command": "sleep 2.3; echo late", "timeout": 60}))]),
             Step::Say(vec![call("c2", "async_bash", json!({"action": "wait"}))]),
             Step::Say(vec![text("done")]),
         ]);
