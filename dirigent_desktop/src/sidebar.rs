@@ -1,9 +1,8 @@
 use crate::ambient::Reach;
-use crate::app::{ArchiveAt, Dirigent, DragProject, Menu, PANE_MIN, Pane, Renaming, Resize, Section, Target};
+use crate::app::{Dirigent, DragProject, Menu, PANE_MIN, Pane, Renaming, Resize, Section, Target, ThreadAt};
 use crate::hosts;
 use crate::icons::icon;
 use crate::island::Part;
-use crate::link_menu;
 use crate::menu::{self, Side};
 use crate::projects::{self, Group};
 use crate::proxy;
@@ -94,9 +93,14 @@ pub fn docked(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
 pub fn peek(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
     let sidebar_menu = matches!(
         this.menu,
-        Some(Menu::ThreadActions { .. } | Menu::Toasts | Menu::Update | Menu::ConfirmArchive { at: ArchiveAt::Sidebar, .. })
+        Some(
+            Menu::Toasts
+                | Menu::Update
+                | Menu::ThreadActions { at: ThreadAt::Sidebar, .. }
+                | Menu::ConfirmArchive { at: ThreadAt::Sidebar, .. }
+        )
     );
-    let renaming = matches!(this.renaming, Some(Renaming::Thread { .. }));
+    let renaming = matches!(this.renaming, Some(Renaming::Thread { at: ThreadAt::Sidebar, .. }));
     let open = this.sidebar_peek || sidebar_menu || renaming;
     div()
         .id("sidebar-peek")
@@ -431,7 +435,7 @@ fn cards(
 fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
     let (h, id) = (host.to_owned(), t.id.clone());
     let selected = this.open().is_some_and(|o| o.host == host && o.id == t.id);
-    let renaming = this.renaming == Some(Renaming::Thread { host: h.clone(), id: id.clone() });
+    let renaming = this.renaming == Some(Renaming::Thread { host: h.clone(), id: id.clone(), at: ThreadAt::Sidebar });
     let hovered = this.menu.is_none() && !renaming && this.hovered_card.as_ref().is_some_and(|(hh, i)| hh == host && *i == t.id);
     let unread = this.unread(host, t);
     let place = this.project_name(host, t);
@@ -441,7 +445,7 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
         server.into_iter().chain(t.model.as_deref().map(|m| icon(lab_logo(m), theme::t().fg_2).size(u(12.))))
     };
     let small = |text: String, color: u32| div().min_w_0().truncate().text_size(text::xs()).text_color(rgba(color)).child(text);
-    let archive_confirm = thread::archive_confirm(host, &t.id, ArchiveAt::Sidebar, Side::Below { trigger_h: 20. }, this, cx);
+    let archive_confirm = thread::archive_confirm(host, &t.id, ThreadAt::Sidebar, Side::Below { trigger_h: 20. }, this, cx);
     let asking = archive_confirm.is_some();
     type Action = Box<dyn Fn(&mut Dirigent, &mut Context<Dirigent>)>;
     let button = |id: String, name: &'static str, on_click: Action| {
@@ -477,7 +481,7 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
                     button(
                         format!("archive/{h}/{id}"),
                         "archive",
-                        Box::new(move |this, cx| this.set_archived(&h2, &id2, true, ArchiveAt::Sidebar, cx)),
+                        Box::new(move |this, cx| this.set_archived(&h2, &id2, true, ThreadAt::Sidebar, cx)),
                     )
                     .relative()
                     .when(asking, |d| d.bg(rgba(theme::t().line)))
@@ -504,7 +508,7 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
         .on_click(cx.listener(move |this, _, _, cx| this.select_thread(&h, &id, cx)))
         .on_mouse_down(
             MouseButton::Right,
-            cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.show_thread_menu(&h2, &id2, ev.position, cx)),
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.show_thread_menu(&h2, &id2, ThreadAt::Sidebar, ev.position, cx)),
         )
         .on_hover(cx.listener(move |this, over, _, cx| {
             let me = (h1.clone(), id1.clone());
@@ -543,37 +547,17 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
                 .min_w_0()
                 .text_color(rgba(this.title_color(host, t)))
                 .when(unread || t.asking(), |d| d.font_weight(FontWeight::MEDIUM))
-                .child(title_line(host, t, this).flex_1().min_w_0())
+                .child(title_line(host, t, ThreadAt::Sidebar, this).flex_1().min_w_0())
                 .when(vcs.is_empty(), |d| d.children(marks().map(|m| m.ml_0p5()))),
         )
         .when(!vcs.is_empty(), |d| {
             d.child(div().flex().flex_row().items_center().gap_1p5().child(small(vcs.clone(), theme::t().fg_2).flex_1()).children(marks()))
         })
         .children(hovered.then(|| menu::popup(Side::Right, specs(host, t, vcs, elapsed, this), cx)))
-        .children(thread_menu(host, t, this, cx))
 }
 
-fn thread_menu(host: &str, t: &ThreadSummary, this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
-    let Some(Menu::ThreadActions { host: mh, id: mid, at }) = &this.menu else { return None };
-    if mh != host || *mid != t.id {
-        return None;
-    }
-    let mut items = if this.retitling(host, &t.id) {
-        vec![menu::header("Regenerating the title…")]
-    } else {
-        let (h1, id1, h2, id2) = (host.to_owned(), t.id.clone(), host.to_owned(), t.id.clone());
-        vec![
-            menu::item("rename", "Rename thread", "", false, move |this, cx| this.start_thread_rename(&h1, &id1, cx), cx),
-            menu::item("retitle", "Regenerate title", "", false, move |this, cx| this.retitle(&h2, &id2, cx), cx),
-        ]
-    };
-    items.push(menu::separator());
-    items.extend(link_menu::items(&link_menu::Target::Thread(t.id.clone()), cx));
-    Some(menu::popup(Side::At(*at), items, cx))
-}
-
-fn title_line(host: &str, t: &ThreadSummary, this: &Dirigent) -> Div {
-    if this.renaming == Some(Renaming::Thread { host: host.to_owned(), id: t.id.clone() }) {
+pub fn title_line(host: &str, t: &ThreadSummary, at: ThreadAt, this: &Dirigent) -> Div {
+    if this.renaming == Some(Renaming::Thread { host: host.to_owned(), id: t.id.clone(), at }) {
         return div()
             .mx(u(-4.) - px(1.))
             .my(px(-1.))
@@ -659,17 +643,18 @@ fn pinned_thread_row(host: &str, t: &ThreadSummary, this: &Dirigent, cx: &mut Co
                 .pr_2()
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.show_thread_menu(&h2, &id2, ev.position, cx)),
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        this.show_thread_menu(&h2, &id2, ThreadAt::Sidebar, ev.position, cx)
+                    }),
                 )
                 .child(div().flex_shrink_0().w(u(Status::GLYPH_W)).flex().justify_center().child(this.status(host, t).glyph()))
                 .child(
-                    title_line(host, t, this)
+                    title_line(host, t, ThreadAt::Sidebar, this)
                         .flex_1()
                         .min_w_0()
                         .text_color(rgba(color))
                         .when(unread || t.asking(), |d| d.font_weight(FontWeight::MEDIUM)),
-                )
-                .children(thread_menu(host, t, this, cx)),
+                ),
         )
         .into_any()
 }

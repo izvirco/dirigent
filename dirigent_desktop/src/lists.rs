@@ -1,4 +1,4 @@
-use crate::app::{ArchiveAt, Dirigent, DragProject, Menu, Pane, Renaming, Target};
+use crate::app::{Dirigent, DragProject, Menu, Pane, Renaming, Target, ThreadAt};
 use crate::icons::icon;
 use crate::menu::{self, Side};
 use crate::projects::Group;
@@ -6,8 +6,8 @@ use crate::theme::{self, Status, text, u};
 use crate::{projects, sidebar, thread, titlebar};
 use dirigent_protocol::ThreadSummary;
 use gpui::{
-    AnyElement, Context, Div, DragMoveEvent, ElementId, FontWeight, SharedString, Stateful, UniformList, Window, div, prelude::*, rgba,
-    uniform_list,
+    AnyElement, Context, Div, DragMoveEvent, ElementId, FontWeight, MouseButton, MouseDownEvent, SharedString, Stateful, UniformList,
+    Window, div, prelude::*, rgba, uniform_list,
 };
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -240,7 +240,7 @@ fn project_entry(g: &Group, dragged: bool, this: &Dirigent, window: &Window, cx:
             .rounded_md()
             .border_1()
             .border_color(rgba(theme::t().accent_line))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(this.rename_input.clone())
     } else {
         div().truncate().child(g.name.clone())
@@ -554,16 +554,16 @@ fn thread_list(id: impl Into<ElementId>, items: Vec<Item>, show_project: bool, c
 
 fn thread_row(host: &str, t: &ThreadSummary, cols: Columns, now: i64, this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
     let (h, id) = (host.to_owned(), t.id.clone());
-    let title = t.name.clone().unwrap_or_else(|| "Untitled".into());
     let status = this.status(host, t);
     let project = if cols.project { this.project_name(host, t) } else { String::new() };
     let model = t.model.as_deref().map(theme::short_model).unwrap_or("").to_owned();
     let unread = this.unread(host, t);
     let (h2, id2, archived) = (h.clone(), id.clone(), t.archived);
     let (h3, id3, snoozed) = (h.clone(), id.clone(), status == Status::Snoozed);
+    let (h4, id4) = (h.clone(), id.clone());
     let pinned = t.pinned;
     let archive_icon = if archived { "archive-restore" } else { "archive" };
-    let archive_confirm = thread::archive_confirm(host, &t.id, ArchiveAt::List, Side::BelowRight { trigger_h: 24. }, this, cx);
+    let archive_confirm = thread::archive_confirm(host, &t.id, ThreadAt::List, Side::BelowRight { trigger_h: 24. }, this, cx);
 
     div()
         .id(SharedString::from(format!("row/{h}/{id}")))
@@ -580,15 +580,18 @@ fn thread_row(host: &str, t: &ThreadSummary, cols: Columns, now: i64, this: &Dir
         .cursor_pointer()
         .hover(|d| d.bg(rgba(theme::t().raised)))
         .on_click(cx.listener(move |this, _, _, cx| this.select_thread(&h, &id, cx)))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.show_thread_menu(&h4, &id4, ThreadAt::List, ev.position, cx)),
+        )
         .child(status.glyph())
         .child(
             div().flex_1().min_w_0().flex().flex_row().items_center().gap_2().children(pinned.then(theme::pin_mark)).child(
-                div()
+                sidebar::title_line(host, t, ThreadAt::List, this)
+                    .flex_1()
                     .min_w_0()
-                    .truncate()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgba(if archived && !unread { theme::t().fg_1 } else { this.title_color(host, t) }))
-                    .child(title),
+                    .text_color(rgba(if archived && !unread { theme::t().fg_1 } else { this.title_color(host, t) })),
             ),
         )
         .when(cols.host, |d| d.child(column(HOST_W).text_size(text::sm()).text_color(rgba(theme::t().fg_2)).child(host.to_owned())))
@@ -606,7 +609,7 @@ fn thread_row(host: &str, t: &ThreadSummary, cols: Columns, now: i64, this: &Dir
         })
         .child(if archived || this.at_rest(host, t) {
             row_action(format!("arch/{h2}/{id2}"), archive_icon, theme::t().fg_1, archive_confirm.is_some(), cx, move |this, cx| {
-                this.set_archived(&h2, &id2, !archived, ArchiveAt::List, cx)
+                this.set_archived(&h2, &id2, !archived, ThreadAt::List, cx)
             })
             .relative()
             .children(archive_confirm)
