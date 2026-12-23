@@ -441,7 +441,7 @@ impl Service {
                 self.live.begin_run(&thread_id);
                 self.push_threads();
                 let sent = match self.ensure_loaded(&thread_id).await {
-                    Ok(session) => session.answer(ask, answers).await,
+                    Ok(session) => session.answer(ask, answers),
                     Err(e) => Err(e),
                 };
                 if sent.is_err() && self.live.settle(&thread_id).is_some() {
@@ -801,7 +801,7 @@ impl Service {
 
     async fn notify_thread(&self, thread_id: &str, notice: Notice, when: Notify) -> Result<()> {
         let sent = match self.ensure_loaded(thread_id).await {
-            Ok(session) => session.notify(notice, when).await,
+            Ok(session) => session.notify(notice, when),
             Err(e) => Err(e),
         };
         if sent.is_err() && self.live.settle(thread_id).is_some() {

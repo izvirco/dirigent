@@ -76,6 +76,14 @@ where
 
 impl Session {
     async fn turns(self: &Arc<Self>, cancel: &CancellationToken) -> Result<()> {
+        tokio::select! {
+            biased;
+            _ = self.shell_ready() => {}
+            _ = cancel.cancelled() => {
+                self.end_aborted_run();
+                return Ok(());
+            }
+        }
         loop {
             self.take_steers();
             let reply = self.turn(cancel).await?;
@@ -104,8 +112,7 @@ impl Session {
                 }
             }
             if cancel.is_cancelled() {
-                self.append_stand_in_reply(None);
-                self.end_run_keeping_notices();
+                self.end_aborted_run();
                 return Ok(());
             }
         }
@@ -142,6 +149,11 @@ impl Session {
         state.run = None;
         self.emit(Out::Event(Event::RunEnd));
         true
+    }
+
+    fn end_aborted_run(&self) {
+        self.append_stand_in_reply(None);
+        self.end_run_keeping_notices();
     }
 
     fn end_run_keeping_notices(&self) {

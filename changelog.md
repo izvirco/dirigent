@@ -17,6 +17,7 @@
 - Settings › Notifications: while Dirigent isn't in focus, it can flash its taskbar icon or send a system notification when an agent asks you something, a thread finishes, or something goes wrong. A click on the notification opens the thread, and a finished one can be archived, snoozed or pinned from there (not on macOS). Only the icon, for questions, is on by default. On Wayland there are notifications but no flashing icon ([#288])
 - Fixed: a running tool call lost its timer and timeout when you switched to another thread and back. A call on its tool's default timeout shows that too ([#292])
 - Every command an agent runs has a timeout, so one that hangs no longer keeps its thread in the workpool for good: 10 minutes for `bash` unless the agent sets another, and one the agent must set for `async_bash`. Only the servers and watchers it leaves running have none ([#293])
+- Fixed: in a project with a `flake.nix`, a thread an agent started showed no message until its nix dev shell was active ([#294])
 
 [#267]: https://forge.sebba.dev/izvir/dirigent/changes/267
 [#271]: https://forge.sebba.dev/izvir/dirigent/changes/271
@@ -34,6 +35,7 @@
 [#289]: https://forge.sebba.dev/izvir/dirigent/changes/289
 [#292]: https://forge.sebba.dev/izvir/dirigent/changes/292
 [#293]: https://forge.sebba.dev/izvir/dirigent/changes/293
+[#294]: https://forge.sebba.dev/izvir/dirigent/changes/294
 
 ## 0.0.12
 
