@@ -9,6 +9,7 @@
 - Claude keeps a thread's prompt cache for an hour whatever account your proxy uses. Behind an API key it was five minutes, and a thread that went on after a longer wait wrote its whole context again. There, writing to the cache now costs twice the input price, not 1.25 times ([#283])
 - Switching to a thread no longer downloads its whole transcript: the host sends only the entries the desktop lacks, usually none. On a long thread that was 8 MB per switch ([#284])
 - Fixed: switching to a long thread showed its queued messages a second or more late ([#284])
+- Fixed: with several linked directories on one host, a click in a new thread's host menu worked only on the first ([#286])
 - Copying a link, a path or a thread ID from a menu no longer shows a notification ([#289])
 - Windows and Linux installs ship Cua Driver 0.83.0. On Windows, typing over a selection no longer types the text twice, and Chrome and Electron windows scroll in the background. On Linux the driver also needs `libXtst`. A desktop has it, and a headless remote host may need it installed for computer use (`libxtst6` on Debian and Ubuntu) ([#285])
 
@@ -21,6 +22,7 @@
 [#283]: https://forge.sebba.dev/izvir/dirigent/changes/283
 [#284]: https://forge.sebba.dev/izvir/dirigent/changes/284
 [#285]: https://forge.sebba.dev/izvir/dirigent/changes/285
+[#286]: https://forge.sebba.dev/izvir/dirigent/changes/286
 [#289]: https://forge.sebba.dev/izvir/dirigent/changes/289
 
 ## 0.0.12

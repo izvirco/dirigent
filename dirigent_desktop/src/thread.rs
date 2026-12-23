@@ -474,7 +474,7 @@ fn draft_page(pane: Div, target: Option<Target>, this: &Dirigent, window: &Windo
                     let mt: Target = m.into();
                     let selected = *t == mt;
                     menu::item(
-                        format!("h/{}", m.host),
+                        format!("h/{}/{}", m.host, m.project.id),
                         this.host_label(&m.host),
                         m.project.path.clone(),
                         selected,
