@@ -5,7 +5,9 @@
 - Fixed: when Dirigent stopped while a thread worked (killed, quit or updated), your next message there showed twice and joined the stopped work as a steer ([#274])
 - A thread that waits over an hour on a sub-agent, a job or a tool call no longer pays to write its whole context to Claude's prompt cache again when it goes on. It reads the cache every 55 minutes while it waits, at a twentieth of the price or less ([#275])
 - Fixed: a thread opened in the middle of a reply, such as a sub-agent you switch back to, showed none of the reasoning or text streamed before ([#271])
-- Fixed: on a Linux remote host, one command that ran out of memory stopped the service, and every agent's work with it. Now that command fails, its agent is told why, and the others go on. A systemd unit you wrote yourself needs `OOMPolicy=continue` ([#276])
+- Fixed: on a Linux remote host, one command that ran out of memory stopped the service, and every agent's work with it. Now the kernel kills that command alone, its agent is told how much memory it used, and the others go on. All commands together get 90% of the memory and no swap. A systemd unit you wrote yourself needs `OOMPolicy=continue` and `Delegate=yes`, and the app needs systemd 253 ([#276], [#297])
+- Agents that were working when Dirigent stopped go on by themselves when it is back: after a crash, a reboot, an update or quitting the app. An agent whose run hits a bug is started again too. After three times in an hour it stays stopped ([#297])
+- Fixed: a desktop open on a machine that also runs the service took its port while it restarted, and the service then failed every 5 seconds ([#297])
 - Claude keeps a thread's prompt cache for an hour whatever account your proxy uses. Behind an API key it was five minutes, and a thread that went on after a longer wait wrote its whole context again. There, writing to the cache now costs twice the input price, not 1.25 times ([#283])
 - Switching to a thread no longer downloads its whole transcript: the host sends only the entries the desktop lacks, usually none. On a long thread that was 8 MB per switch ([#284])
 - Fixed: switching to a long thread showed its queued messages a second or more late ([#284])
@@ -40,6 +42,7 @@
 [#293]: https://forge.sebba.dev/izvir/dirigent/changes/293
 [#294]: https://forge.sebba.dev/izvir/dirigent/changes/294
 [#296]: https://forge.sebba.dev/izvir/dirigent/changes/296
+[#297]: https://forge.sebba.dev/izvir/dirigent/changes/297
 
 ## 0.0.12
 

@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS remote_children (
 CREATE INDEX IF NOT EXISTS remote_children_parent ON remote_children (parent_id);
 ";
 
-const COLUMNS: &[(&str, &str, &str)] = &[("threads", "parent_service", "TEXT")];
+const COLUMNS: &[(&str, &str, &str)] = &[("threads", "parent_service", "TEXT"), ("threads", "resumes", "INTEGER")];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteChild {
@@ -364,6 +364,36 @@ impl Storage {
 
     pub fn set_last_run(&self, id: &str, ms: i64) -> Result<()> {
         self.conn.execute("UPDATE threads SET last_run_ms = ?2 WHERE id = ?1", params![id, ms])?;
+        Ok(())
+    }
+
+    pub fn set_working(&self, id: &str, working: bool) -> Result<bool> {
+        let sql = if working {
+            "UPDATE threads SET resumes = 0 WHERE id = ?1 AND resumes IS NULL"
+        } else {
+            "UPDATE threads SET resumes = NULL WHERE id = ?1 AND resumes IS NOT NULL"
+        };
+        Ok(self.conn.execute(sql, [id])? == 1)
+    }
+
+    pub fn cut_off_unless_copied(&self, data: &Path) -> Result<Vec<String>> {
+        let data = data.to_string_lossy();
+        let owner: Option<String> = self.conn.query_row("SELECT value FROM meta WHERE key = 'data_dir'", [], |r| r.get(0)).optional()?;
+        if owner.as_deref() != Some(&*data) {
+            self.conn.execute("UPDATE threads SET resumes = NULL", [])?;
+            self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('data_dir', ?1)", [data])?;
+        }
+        let mut stmt = self.conn.prepare("SELECT id FROM threads WHERE resumes IS NOT NULL")?;
+        Ok(stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn count_resume(&self, id: &str) -> Result<Option<u32>> {
+        let sql = "UPDATE threads SET resumes = resumes + 1 WHERE id = ?1 AND resumes IS NOT NULL RETURNING resumes";
+        Ok(self.conn.query_row(sql, [id], |r| r.get(0)).optional()?)
+    }
+
+    pub fn forget_resumes(&self) -> Result<()> {
+        self.conn.execute("UPDATE threads SET resumes = 0 WHERE resumes IS NOT NULL", [])?;
         Ok(())
     }
 

@@ -19,7 +19,7 @@ async fn main() -> anyhow::Result<()> {
     dirigent_service::init_logging("service");
     dirigent_service::update::enable();
     tokio::select! {
-        ran = dirigent_service::run(dirigent_service::port()) => {
+        ran = dirigent_service::run(dirigent_service::port(), dirigent_service::RunAs::Standalone) => {
             if let Err(e) = ran {
                 tracing::error!("{e:#}");
                 std::process::exit(1);

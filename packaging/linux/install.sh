@@ -7,7 +7,8 @@
 #                                   the desktop again with ARGS
 #   install.sh --update-service     the service updating itself: install over what is there, a
 #                                   headless install staying one, and no more (but adding
-#                                   OOMPolicy to an older unit). The service restarts itself.
+#                                   OOMPolicy and Delegate to an older unit). The service
+#                                   restarts itself.
 set -eu
 
 src=$(cd "$(dirname "$0")" && pwd)
@@ -55,7 +56,8 @@ start="exec '$dest/dirigent_service'"
 shell=${SHELL:-/bin/sh}
 
 # OOMPolicy: by systemd's default (stop), a process the kernel kills for lack of memory stops
-# the whole unit, the service and every agent's commands.
+# the whole unit, the service and every agent's commands. Delegate: only then does systemd leave
+# the unit's cgroups to the service, which makes one per command.
 write_unit() {
   mkdir -p "$(dirname "$unit")"
   cat >"$unit" <<EOF
@@ -67,6 +69,7 @@ ExecStart=$shell -l -c "$start"
 Restart=on-failure
 RestartSec=5
 OOMPolicy=continue
+Delegate=yes
 
 [Install]
 WantedBy=default.target
@@ -179,10 +182,11 @@ case $mode in
     echo "To use this machine from a desktop, add it there in Settings › Hosts, as ssh://$(id -un)@$(uname -n)."
     ;;
   --update-service)
-    if [ -z "$mac" ] && [ -f "$unit" ] && [ ! -L "$unit" ] && [ -w "$unit" ] && ! grep -q '^OOMPolicy=' "$unit"; then
-      if sed -i 's/^\[Service\]$/&\nOOMPolicy=continue/' "$unit" 2>/dev/null; then
-        systemctl --user daemon-reload 2>/dev/null || true
-      fi
+    if [ -z "$mac" ] && [ -f "$unit" ] && [ ! -L "$unit" ] && [ -w "$unit" ]; then
+      for line in OOMPolicy=continue Delegate=yes; do
+        grep -q "^${line%%=*}=" "$unit" || sed -i "s/^\[Service\]\$/&\n$line/" "$unit" 2>/dev/null || true
+      done
+      systemctl --user daemon-reload 2>/dev/null || true
     fi
     ;;
   "")

@@ -151,7 +151,8 @@ fn finish(job: &Job, script: bool, keep_log: bool) -> Result<ToolOutput> {
         if !script {
             return Ok(None);
         }
-        let (full, truncated) = output.for_script(&job.log)?;
+        let (mut full, truncated) = output.for_script(&job.log)?;
+        full.extend(job.note().map(|note| format!("\n\n{note}")));
         let mut value = json!({
             "output": full, "truncated": truncated, "exit_code": code,
             "wall_time_seconds": (job.duration_ms() as f64 / 100.).round() / 10.,

@@ -116,6 +116,8 @@ in
         # By systemd's default (stop), a process the kernel kills for lack of memory stops the
         # whole unit.
         OOMPolicy = "continue";
+        # Only then does systemd leave the unit's cgroups to the service, which makes one per command.
+        Delegate = true;
       };
     };
   };

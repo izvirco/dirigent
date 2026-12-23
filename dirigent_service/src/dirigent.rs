@@ -740,7 +740,10 @@ impl Hosts {
             .iter()
             .filter_map(|e| match &e.body {
                 Body::User { content } => Some(("user", text_of(content))),
-                Body::Assistant(a) if a.stop != Stop::ToolUse => Some(("assistant", text_of(&a.content))),
+                Body::Assistant(a) if a.stop != Stop::ToolUse => Some(match &a.error {
+                    Some(error) => ("assistant", format!("(no final reply: the run failed: {error})")),
+                    None => ("assistant", text_of(&a.content)),
+                }),
                 _ => None,
             })
             .collect();
