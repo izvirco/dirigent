@@ -379,7 +379,7 @@ pub enum Menu {
     Link { group_key: String },
     NewProjectHost,
     ConfirmDelete,
-    ConfirmArchive { host: String, id: String, at: ArchiveAt },
+    ConfirmArchive { host: String, id: String, at: ThreadAt },
     Workspace,
     Base,
     UsageGroup,
@@ -394,7 +394,7 @@ pub enum Menu {
     McpExposure,
     Update,
     Toasts,
-    ThreadActions { host: String, id: String, at: Point<Pixels> },
+    ThreadActions { host: String, id: String, at: ThreadAt, pointer: Point<Pixels> },
     LinkActions { target: link_menu::Target, at: Point<Pixels> },
 }
 
@@ -407,7 +407,7 @@ pub struct DragProject {
 #[derive(Clone, PartialEq)]
 pub enum Renaming {
     Project(String),
-    Thread { host: String, id: String },
+    Thread { host: String, id: String, at: ThreadAt },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -418,7 +418,7 @@ pub enum Modal {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ArchiveAt {
+pub enum ThreadAt {
     Header,
     Sidebar,
     List,
@@ -567,7 +567,11 @@ impl Dirigent {
         .detach();
         // A focused input the frame no longer draws (an edited message scrolled out of the list) takes keys out of
         // every context; the root takes the focus back.
-        cx.on_focus_lost(window, |this, _, cx| this.focus_root(cx)).detach();
+        cx.on_focus_lost(window, |this, _, cx| {
+            this.finish_rename(false, cx);
+            this.focus_root(cx)
+        })
+        .detach();
 
         let composer = cx.new(|cx| TextInput::new(cx, "Break - Another Life", false));
         let path_input = cx.new(|cx| TextInput::new(cx, "~/path/to/project", true));
@@ -928,23 +932,31 @@ impl Dirigent {
         self.threads_where(|s| s.busy())
     }
 
-    fn on_sidebar(&self, host: &str, id: &str) -> bool {
+    fn shows_thread(&self, at: ThreadAt, host: &str, id: &str) -> bool {
         let listed = |rows: Vec<(&str, &ThreadSummary)>| rows.iter().any(|(h, t)| *h == host && t.id == id);
-        let shown = |section: Section, rows| !self.collapsed.contains(&section) && listed(rows);
-        listed(self.pinned_threads()) || shown(Section::Inbox, self.inbox_cards()) || shown(Section::Workpool, self.workpool_cards())
+        let unfolded = |section: Section, rows| !self.collapsed.contains(&section) && listed(rows);
+        match (at, &self.pane) {
+            (ThreadAt::Sidebar, _) => {
+                listed(self.pinned_threads())
+                    || unfolded(Section::Inbox, self.inbox_cards())
+                    || unfolded(Section::Workpool, self.workpool_cards())
+            }
+            (ThreadAt::List, Pane::Inbox) => listed(self.inbox_all()),
+            (ThreadAt::List, Pane::Workpool) => listed(self.busy_threads()),
+            _ => self.summary(host, id).is_some(),
+        }
     }
 
-    fn drop_gone_card(&mut self, cx: &mut Context<Self>) {
-        if let Some(Menu::ThreadActions { host, id, .. } | Menu::ConfirmArchive { host, id, at: ArchiveAt::Sidebar }) = &self.menu
-            && !self.on_sidebar(host, id)
+    fn drop_gone_thread(&mut self, cx: &mut Context<Self>) {
+        if let Some(Menu::ThreadActions { host, id, at, .. } | Menu::ConfirmArchive { host, id, at }) = &self.menu
+            && !self.shows_thread(*at, host, id)
         {
             self.menu = None;
         }
-        if let Some(Renaming::Thread { host, id }) = &self.renaming
-            && !self.on_sidebar(host, id)
+        if let Some(Renaming::Thread { host, id, at }) = &self.renaming
+            && !self.shows_thread(*at, host, id)
         {
-            self.renaming = None;
-            self.focus(self.focus_handle.clone(), cx);
+            self.finish_rename(true, cx);
         }
     }
 
@@ -1242,7 +1254,7 @@ impl Dirigent {
                         self.show(Pane::Inbox, cx);
                     }
                 }
-                self.drop_gone_card(cx);
+                self.drop_gone_thread(cx);
             }
             ServerMessage::Thread { reply_to, thread_id, entries, after } => {
                 if let Pane::Thread(t) = &mut self.pane
@@ -1516,7 +1528,7 @@ impl Dirigent {
     }
 
     fn set_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
-        self.renaming.take_if(|r| matches!(r, Renaming::Project(_)));
+        self.renaming.take_if(|r| matches!(r, Renaming::Project(_) | Renaming::Thread { at: ThreadAt::List, .. }));
         self.add_project = None;
         let (from, to) = (composer_key(&self.pane), composer_key(&pane));
         let (leaving, entering) = (from != to && from.is_some(), from != to && to.is_some());
@@ -1776,7 +1788,7 @@ impl Dirigent {
         if let Some(t) = self.host_mut(host).and_then(|h| h.threads.iter_mut().find(|t| t.id == thread_id)) {
             t.workspace = None;
         }
-        self.set_archived(host, thread_id, true, ArchiveAt::Header, cx);
+        self.set_archived(host, thread_id, true, ThreadAt::Header, cx);
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -1940,7 +1952,7 @@ impl Dirigent {
         }
     }
 
-    pub fn set_archived(&mut self, host: &str, thread_id: &str, archived: bool, at: ArchiveAt, cx: &mut Context<Self>) {
+    pub fn set_archived(&mut self, host: &str, thread_id: &str, archived: bool, at: ThreadAt, cx: &mut Context<Self>) {
         if archived && !self.summary(host, thread_id).is_some_and(|t| self.at_rest(host, t)) {
             return;
         }
@@ -2954,9 +2966,9 @@ impl Dirigent {
         self.begin_rename(Renaming::Project(group_key.to_owned()), name, cx);
     }
 
-    pub fn start_thread_rename(&mut self, host: &str, id: &str, cx: &mut Context<Self>) {
+    pub fn start_thread_rename(&mut self, host: &str, id: &str, at: ThreadAt, cx: &mut Context<Self>) {
         let name = self.summary(host, id).and_then(|t| t.name.clone()).unwrap_or_default();
-        self.begin_rename(Renaming::Thread { host: host.to_owned(), id: id.to_owned() }, name, cx);
+        self.begin_rename(Renaming::Thread { host: host.to_owned(), id: id.to_owned(), at }, name, cx);
     }
 
     fn begin_rename(&mut self, target: Renaming, name: String, cx: &mut Context<Self>) {
@@ -2979,7 +2991,7 @@ impl Dirigent {
                 let name = Some(name).filter(|n| !n.is_empty() && Some(n) != dir_name.as_ref());
                 self.set_name(&key, name);
             }
-            Renaming::Thread { host, id } => self.rename_thread(&host, &id, name),
+            Renaming::Thread { host, id, .. } => self.rename_thread(&host, &id, name),
         }
         if refocus {
             self.focus(self.focus_handle.clone(), cx);
@@ -2995,9 +3007,9 @@ impl Dirigent {
         self.change(host, Change::Rename { thread_id: thread_id.to_owned(), name });
     }
 
-    pub fn show_thread_menu(&mut self, host: &str, id: &str, at: Point<Pixels>, cx: &mut Context<Self>) {
+    pub fn show_thread_menu(&mut self, host: &str, id: &str, at: ThreadAt, pointer: Point<Pixels>, cx: &mut Context<Self>) {
         self.finish_rename(false, cx);
-        self.menu = Some(Menu::ThreadActions { host: host.to_owned(), id: id.to_owned(), at });
+        self.menu = Some(Menu::ThreadActions { host: host.to_owned(), id: id.to_owned(), at, pointer });
         cx.notify();
     }
 
@@ -4604,6 +4616,7 @@ impl Render for Dirigent {
             .children(self.preview.clone().map(|image| thread::preview(image, cx)))
             .children(crate::screen::preview(self, window.viewport_size(), cx))
             .children(link_menu::render(self, cx))
+            .children(thread::context_menu(self, cx))
             .children(toasts::corner(self, cx))
             .children(self.performance_overlay.then(|| div().absolute().inset_0().child(self.island(Part::Perf))))
             .when(titlebar::CUSTOM, |d| d.child(titlebar::controls(window)))

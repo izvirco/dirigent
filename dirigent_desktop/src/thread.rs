@@ -1,4 +1,4 @@
-use crate::app::{ArchiveAt, AskForm, Blob, Dirigent, Menu, OpenThread, Pane, PanelPart, QueuedAction, Resize, Target};
+use crate::app::{AskForm, Blob, Dirigent, Menu, OpenThread, Pane, PanelPart, QueuedAction, Resize, Target, ThreadAt};
 use crate::icons::icon;
 use crate::link_menu;
 use crate::lists::{Via, breadcrumb, header};
@@ -150,7 +150,7 @@ fn header_actions(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElem
             cx,
         )
     });
-    let archive_confirm = archive_confirm(&host, &id, ArchiveAt::Header, Side::BelowRight { trigger_h: 26. }, this, cx);
+    let archive_confirm = archive_confirm(&host, &id, ThreadAt::Header, Side::BelowRight { trigger_h: 26. }, this, cx);
     let archive_open = archive_confirm.is_some();
     let fork_source = summary.and_then(|s| s.forked_from.clone()).and_then(|from| {
         let name = this.summary(&host, &from.thread_id)?.name.clone().unwrap_or_else(|| "Untitled".into());
@@ -188,7 +188,7 @@ fn header_actions(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElem
         .when(archived || summary.is_some_and(|s| this.at_rest(&host, s)), |d| {
             d.child(
                 theme::icon_button("hdr-archive", if archived { "archive-restore" } else { "archive" }, cx, move |this, cx| {
-                    this.set_archived(&h1, &i1, !archived, ArchiveAt::Header, cx)
+                    this.set_archived(&h1, &i1, !archived, ThreadAt::Header, cx)
                 })
                 .when(archive_open, |d| d.bg(rgba(theme::t().hover)))
                 .children(archive_confirm),
@@ -349,7 +349,7 @@ pub fn side_panel(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
         .child(handle)
 }
 
-pub fn archive_confirm(host: &str, id: &str, at: ArchiveAt, side: Side, this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
+pub fn archive_confirm(host: &str, id: &str, at: ThreadAt, side: Side, this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
     if this.menu.as_ref() != Some(&Menu::ConfirmArchive { host: host.to_owned(), id: id.to_owned(), at }) {
         return None;
     }
@@ -374,6 +374,22 @@ pub fn archive_confirm(host: &str, id: &str, at: ArchiveAt, side: Side, this: &D
         ],
         cx,
     ))
+}
+
+pub fn context_menu(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
+    let Some(Menu::ThreadActions { host, id, at, pointer }) = &this.menu else { return None };
+    let mut items = if this.retitling(host, id) {
+        vec![menu::header("Regenerating the title…")]
+    } else {
+        let (h1, id1, at, h2, id2) = (host.clone(), id.clone(), *at, host.clone(), id.clone());
+        vec![
+            menu::item("rename", "Rename thread", "", false, move |this, cx| this.start_thread_rename(&h1, &id1, at, cx), cx),
+            menu::item("retitle", "Regenerate title", "", false, move |this, cx| this.retitle(&h2, &id2, cx), cx),
+        ]
+    };
+    items.push(menu::separator());
+    items.extend(link_menu::items(&link_menu::Target::Thread(id.clone()), cx));
+    Some(menu::popup(Side::At(*pointer), items, cx))
 }
 
 fn workspace_name(dir: &str) -> String {

@@ -1,4 +1,4 @@
-use crate::app::{ArchiveAt, Dirigent};
+use crate::app::{Dirigent, ThreadAt};
 use crate::icons::icon;
 use crate::menu::Side;
 use crate::projects::Threads;
@@ -166,7 +166,7 @@ fn thread_row(
         (None, Some(ms)) => duration(ms),
         (None, None) => String::new(),
     };
-    let archive_confirm = thread::archive_confirm(host, &t.id, ArchiveAt::Tree, Side::BelowRight { trigger_h: 20. }, this, cx);
+    let archive_confirm = thread::archive_confirm(host, &t.id, ThreadAt::Tree, Side::BelowRight { trigger_h: 20. }, this, cx);
     let asking = archive_confirm.is_some();
     let action = (archived || this.at_rest(host, t)).then(|| {
         let (h, tid) = (h.clone(), tid.clone());
@@ -186,7 +186,7 @@ fn thread_row(
             .hover(|d| d.bg(rgba(theme::t().line)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.set_archived(&h, &tid, !archived, ArchiveAt::Tree, cx)
+                this.set_archived(&h, &tid, !archived, ThreadAt::Tree, cx)
             }))
             .child(icon(if archived { "archive-restore" } else { "archive" }, theme::t().fg_1))
             .children(archive_confirm)
