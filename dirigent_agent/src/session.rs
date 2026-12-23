@@ -243,8 +243,8 @@ impl Session {
     pub(crate) fn emit(&self, out: Out) {
         if !self.unloaded.load(Ordering::Relaxed) {
             *self.active.lock().unwrap() = std::time::Instant::now();
-            // Held over the send, as `resend` replays under it: a replay then goes out between
-            // two deltas, never holding one that is also sent after it.
+            // Held over the send, as `resend_stream` replays under it: a replay then goes out
+            // between two deltas, never holding one that is also sent after it.
             let mut streaming = self.streaming.lock().unwrap();
             streaming.follow(&out);
             let _ = self.env.out.send((self.env.thread_id.clone(), out));
@@ -466,16 +466,20 @@ impl Session {
         true
     }
 
-    /// Sends again, for a client that opens the thread, the events it would hold had it
-    /// watched: the queue, when a message of the user's waits in it, then the reply streaming
-    /// so far, as a `MessageStart` and each of its blocks whole.
-    pub fn resend(&self) {
-        {
-            let state = self.state.lock().unwrap();
-            if state.steering.iter().chain(&state.follow_up).any(|q| matches!(q, Queued::User { .. })) {
-                self.emit_queue(&state);
-            }
+    /// Sends the queue of the run in progress again, for a client that opens the thread. An
+    /// empty one too: a client may hold one it kept from before, whose last change it missed.
+    /// Call it before reading the thread's entries, so that it doesn't wait on a long thread.
+    pub fn resend_queue(&self) {
+        let state = self.state.lock().unwrap();
+        if state.run.is_some() {
+            self.emit_queue(&state);
         }
+    }
+
+    /// Sends the reply streaming so far again, for a client that opens the thread: a
+    /// `MessageStart`, then each of its blocks whole. Call it after reading the thread's
+    /// entries: a client takes a reply it lacked for the end of what streamed.
+    pub fn resend_stream(&self) {
         let streaming = self.streaming.lock().unwrap();
         if !self.unloaded.load(Ordering::Relaxed) {
             for event in streaming.replay() {

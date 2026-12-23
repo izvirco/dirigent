@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use dirigent_protocol::transcript::{self, Body, Entry, Stop, Usage, text_of};
 use dirigent_protocol::{
-    Ask, ForkedFrom, Notify, Project, ProxySample, Report, SearchHit, Spend, ThreadSummary, UsageBucket, prompt_title,
+    Ask, EntryRef, ForkedFrom, Notify, Project, ProxySample, Report, SearchHit, Spend, ThreadSummary, UsageBucket, prompt_title,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -661,8 +661,26 @@ impl Storage {
         if self.thread_cwd(id)?.is_none() {
             return Ok(None);
         }
-        let mut stmt = self.conn.prepare("SELECT seq, id, parent_id, at, json FROM entries WHERE thread_id = ?1 ORDER BY seq")?;
-        let entries = stmt.query_map([id], |r| {
+        Ok(Some(self.entries_past(id, -1)?))
+    }
+
+    /// The thread's entries after `after`, when its entry at `after.seq` has `after.id`;
+    /// `None` when it doesn't, or there is no such thread.
+    pub fn entries_after(&self, thread_id: &str, after: &EntryRef) -> Result<Option<Vec<Entry>>> {
+        let at: Option<String> = self
+            .conn
+            .query_row("SELECT id FROM entries WHERE thread_id = ?1 AND seq = ?2", params![thread_id, after.seq as i64], |r| r.get(0))
+            .optional()?;
+        if at.as_deref() != Some(after.id.as_str()) {
+            return Ok(None);
+        }
+        Ok(Some(self.entries_past(thread_id, after.seq as i64)?))
+    }
+
+    fn entries_past(&self, thread_id: &str, seq: i64) -> Result<Vec<Entry>> {
+        let mut stmt =
+            self.conn.prepare("SELECT seq, id, parent_id, at, json FROM entries WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq")?;
+        let entries = stmt.query_map(params![thread_id, seq], |r| {
             Ok(Entry {
                 seq: r.get::<_, i64>(0)? as u64,
                 id: r.get(1)?,
@@ -671,7 +689,7 @@ impl Storage {
                 body: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or(Body::Unknown),
             })
         })?;
-        Ok(Some(entries.collect::<rusqlite::Result<_>>()?))
+        Ok(entries.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn append_entry(&self, thread_id: &str, mut entry: Entry, now: i64) -> Result<Entry> {
@@ -1016,6 +1034,15 @@ mod tests {
         assert_eq!(threads[0].project_id.as_deref(), Some("p1"));
         assert_eq!((threads[0].entry_count, threads[0].updated_at, threads[0].locked), (4, 12, false));
         assert!(s.get_thread("nope").unwrap().is_none());
+        let after = |seq, id: &str| {
+            let newer = s.entries_after("t1", &EntryRef { seq, id: id.into() }).unwrap();
+            newer.map(|entries| entries.into_iter().map(|e| e.id).collect::<Vec<_>>())
+        };
+        assert_eq!(after(1, "b"), Some(vec!["c".to_owned(), "d".into()]));
+        assert_eq!(after(3, "d"), Some(vec![]));
+        assert_eq!(after(1, "a"), None, "another entry at that seq");
+        assert_eq!(after(4, "e"), None, "no entry at that seq");
+        assert_eq!(s.entries_after("nope", &EntryRef { seq: 0, id: "a".into() }).unwrap(), None);
         s.set_title_unless_renamed("t1", "Greeting").unwrap();
         assert_eq!(s.list_threads().unwrap()[0].name.as_deref(), Some("Greeting"));
         s.append_entry("t1", entry("w", Some("d"), 21, Body::Store { values: [("k".to_owned(), json!(1))].into() }), 21).unwrap();

@@ -279,12 +279,26 @@ impl Service {
                 ServerMessage::Ok { reply_to: id }
             }
             ClientMessage::ListThreads { id } => ServerMessage::Threads { reply_to: Some(id), threads: self.threads()? },
-            ClientMessage::GetThread { id, thread_id } => {
-                let entries = self.storage.lock().unwrap().get_thread(&thread_id)?.ok_or_else(|| anyhow!("no such thread"))?;
-                if let Some(session) = self.agent.session(&thread_id) {
-                    session.resend();
+            ClientMessage::GetThread { id, thread_id, after } => {
+                let session = self.agent.session(&thread_id);
+                if let Some(session) = &session {
+                    session.resend_queue();
                 }
-                ServerMessage::Thread { reply_to: id, thread_id, entries }
+                let (entries, after) = {
+                    let storage = self.storage.lock().unwrap();
+                    let newer = match &after {
+                        Some(after) => storage.entries_after(&thread_id, after)?,
+                        None => None,
+                    };
+                    match newer {
+                        Some(entries) => (entries, after.map(|after| after.seq)),
+                        None => (storage.get_thread(&thread_id)?.ok_or_else(|| anyhow!("no such thread"))?, None),
+                    }
+                };
+                if let Some(session) = session {
+                    session.resend_stream();
+                }
+                ServerMessage::Thread { reply_to: id, thread_id, entries, after }
             }
             ClientMessage::CreateThread {
                 id,

@@ -64,7 +64,7 @@ Host (service)                          dirigent_agent
   and hands the entry over in the same step. What a session puts out goes through one
   channel, so the host gets it in order, and no session lock is held while it does.
 - A client keeps a reply's deltas only while it has the thread open. For one that opens it,
-  `Session::resend` sends the reply streaming so far again: a `MessageStart`, then each
+  `Session::resend_stream` sends the reply streaming so far again: a `MessageStart`, then each
   block whole. The session folds what it emits into that copy (`Streaming`) under the lock
   it sends with, so a resend never holds a delta that also goes out after it.
 - A request is built from the branch every turn (`context`): notices become user messages,

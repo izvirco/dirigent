@@ -605,10 +605,14 @@ impl Streaming {
                 self.running_tools.remove(id);
             }
             Event::Queue { steering, follow_up, ids } => {
-                self.echo.retain(|e| e.mode == PromptMode::Prompt && !follow_up.iter().any(|f| split_image_refs(f).0 == e.text));
+                let mut echo = self.echo.clone();
+                echo.retain(|e| e.mode == PromptMode::Prompt && !follow_up.iter().any(|f| split_image_refs(f).0 == e.text));
                 let queued = steering.iter().map(|t| (t, PromptMode::Steer)).chain(follow_up.iter().map(|t| (t, PromptMode::FollowUp)));
                 let mut ids = ids.iter().cloned();
-                self.echo.extend(queued.map(|(text, mode)| Echo { text: text.clone(), mode, queued: ids.next() }));
+                echo.extend(queued.map(|(text, mode)| Echo { text: text.clone(), mode, queued: ids.next() }));
+                let changed = echo != self.echo;
+                self.echo = echo;
+                return changed;
             }
             Event::RunEnd => self.settle(),
             _ => return false,
@@ -942,13 +946,16 @@ mod tests {
         s.apply(&queue(&[], &["see [image-1]\n\n[image-1]: /a.png"]), 0);
         assert_eq!(s.echo, vec![sent("see [image-1]\n\n[image-1]: /a.png", PromptMode::FollowUp)]);
         let ids = vec!["q1".into(), "q2".into()];
-        s.apply(&Event::Queue { steering: vec!["s".into()], follow_up: vec!["f".into()], ids }, 0);
+        let with_ids = Event::Queue { steering: vec!["s".into()], follow_up: vec!["f".into()], ids };
+        assert!(s.apply(&with_ids, 0));
+        assert!(!s.apply(&with_ids, 0), "the host sends the queue again as the thread opens: nothing new");
         let queued = |text: &str, mode, id: &str| Echo { queued: Some(id.into()), ..sent(text, mode) };
         assert_eq!(s.echo, vec![queued("s", PromptMode::Steer, "q1"), queued("f", PromptMode::FollowUp, "q2")]);
         s.confirm_prompt("f");
         assert_eq!(s.echo.len(), 2, "a message with the same text came in, but the host still has this one");
         s.apply(&Event::RunEnd, 0);
         assert!(s.echo.is_empty());
+        assert!(!s.apply(&queue(&[], &[]), 0));
     }
 
     #[test]

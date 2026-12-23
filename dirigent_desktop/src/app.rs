@@ -18,8 +18,8 @@ use crate::{changelog, config, hosts, images, instance, link_menu, perf, setting
 use base64::Engine;
 use dirigent_protocol::transcript::{Body, Entry, Event, Notice, text_of};
 use dirigent_protocol::{
-    Ask, ClientMessage, FirstPrompt, ForkedFrom, ImageAttachment, ModelInfo, PromptMode, ServerMessage, Setup, ThreadSummary, TitleGen,
-    Vcs, prompt_title,
+    Ask, ClientMessage, EntryRef, FirstPrompt, ForkedFrom, ImageAttachment, ModelInfo, PromptMode, ServerMessage, Setup, ThreadSummary,
+    TitleGen, Vcs, prompt_title,
 };
 use futures::StreamExt;
 use gpui::EntityInputHandler;
@@ -457,6 +457,7 @@ pub struct Dirigent {
     pub log_on: bool,
     pub panel_hidden: Option<PanelPart>,
     logs: HashMap<String, LogMemory>,
+    last_queue: HashMap<(String, String), Event>,
     scrolls: HashMap<String, ListState>,
     resizing: Option<Resize>,
     pub composer: Entity<TextInput>,
@@ -640,6 +641,7 @@ impl Dirigent {
             log_on: false,
             panel_hidden,
             logs: HashMap::new(),
+            last_queue: HashMap::new(),
             scrolls: HashMap::new(),
             resizing: None,
             composer,
@@ -1033,6 +1035,7 @@ impl Dirigent {
                 }
                 if status == HostStatus::Disconnected {
                     self.blob_requests.remove(&host);
+                    self.last_queue.retain(|(h, _), _| *h != host);
                     self.forks.retain(|_, (h, _)| *h != host);
                     self.leaderboard.drop_uploads(&host);
                     if let Some(h) = self.host_mut(&host) {
@@ -1241,29 +1244,29 @@ impl Dirigent {
                 }
                 self.drop_gone_card(cx);
             }
-            ServerMessage::Thread { reply_to, thread_id, entries, .. } => {
+            ServerMessage::Thread { reply_to, thread_id, entries, after } => {
                 if let Pane::Thread(t) = &mut self.pane
                     && t.host == host
                     && t.id == thread_id
                 {
-                    let end = entries.last().map(|e| e.seq);
-                    let stale = t
-                        .fetching
-                        .take_if(|f| f.request == reply_to)
-                        .and_then(|f| f.last_held)
-                        .filter(|held| end.is_none_or(|end| *held > end));
-                    if let Some(to) = stale
-                        && let Err(e) = self.cache.lock().unwrap().remove_entries(&host, &thread_id, end, to)
-                    {
-                        tracing::error!("cache: {e:#}");
+                    let held = t.fetching.take_if(|f| f.request == reply_to).and_then(|f| f.last_held);
+                    let up_to_date = after.is_some() && held == after && entries.is_empty();
+                    if !up_to_date {
+                        let end = entries.last().map(|e| e.seq).or(after);
+                        let stale = held.filter(|held| end.is_none_or(|end| *held > end));
+                        if let Some(to) = stale
+                            && let Err(e) = self.cache.lock().unwrap().remove_entries(&host, &thread_id, end, to)
+                        {
+                            tracing::error!("cache: {e:#}");
+                        }
+                        let (kept, fresh) = merge_reply(after, entries, std::mem::take(&mut t.entries), stale);
+                        t.timeline = timeline_of(&kept);
+                        t.entries = kept;
+                        for e in fresh {
+                            t.fold(e);
+                        }
+                        t.reset_keeping_scroll();
                     }
-                    let (kept, fresh) = merge_snapshot(entries, std::mem::take(&mut t.entries), stale);
-                    t.timeline = timeline_of(&kept);
-                    t.entries = kept;
-                    for e in fresh {
-                        t.fold(e);
-                    }
-                    t.reset_keeping_scroll();
                     self.end_stale_edit(cx);
                     let Pane::Thread(t) = &mut self.pane else { return };
                     if let Some(ix) = t.jump_entry.take().and_then(|e| t.item_at(&e)) {
@@ -1438,6 +1441,12 @@ impl Dirigent {
                         cx.notify();
                     }
                     Event::Screen { .. } => return self.on_screen_event(&host, &thread_id, &event, cx),
+                    Event::Queue { .. } => {
+                        self.last_queue.insert((host.clone(), thread_id.clone()), event.clone());
+                    }
+                    Event::RunStart | Event::RunEnd => {
+                        self.last_queue.remove(&(host.clone(), thread_id.clone()));
+                    }
                     _ => {}
                 }
                 if let Pane::Thread(t) = &mut self.pane
@@ -1605,6 +1614,11 @@ impl Dirigent {
         }
         let list = self.scrolls.entry(id.to_owned()).or_insert_with(transcript_list).clone();
         let mut thread = OpenThread::new(host, id, entries, list);
+        if let Some(queue) =
+            self.last_queue.get(&(host.to_owned(), id.to_owned())).filter(|_| self.summary(host, id).is_some_and(|s| s.running()))
+        {
+            thread.streaming.apply(queue, now_ms());
+        }
         if let Some(m) = self.logs.get(id) {
             thread.expanded = m.expanded.clone();
             thread.new_output |= m.new_output;
@@ -1636,7 +1650,7 @@ impl Dirigent {
         let rid = self.next_id();
         let Pane::Thread(t) = &mut self.pane else { return };
         t.fetching = Some(Fetch { request: rid, last_held: t.entries.last().map(|e| e.seq) });
-        self.net.send(&host, ClientMessage::GetThread { id: rid, thread_id: t.id.clone() });
+        self.net.send(&host, ClientMessage::GetThread { id: rid, thread_id: t.id.clone(), after: end_of_readable_run(&t.entries) });
     }
 
     pub fn request_vcs(&mut self, host: &str, path: &str) {
@@ -4237,12 +4251,20 @@ fn composer_key(pane: &Pane) -> Option<(&str, &str)> {
     }
 }
 
-fn merge_snapshot(mut snapshot: Vec<Entry>, have: Vec<Entry>, stale: Option<u64>) -> (Vec<Entry>, Vec<Entry>) {
+fn end_of_readable_run(entries: &[Entry]) -> Option<EntryRef> {
+    let run = entries.iter().zip(0..).take_while(|(e, seq)| e.seq == *seq && e.body != Body::Unknown);
+    run.last().map(|(e, _)| EntryRef { seq: e.seq, id: e.id.clone() })
+}
+
+fn merge_reply(after: Option<u64>, sent: Vec<Entry>, mut have: Vec<Entry>, stale: Option<u64>) -> (Vec<Entry>, Vec<Entry>) {
     let end = have.last().map(|e| e.seq);
+    let rest = have.split_off(have.partition_point(|e| after.is_some_and(|after| e.seq <= after)));
+    let mut snapshot = have;
+    snapshot.extend(sent);
     let fresh = snapshot.split_off(snapshot.partition_point(|e| end.is_some_and(|end| e.seq <= end)));
     let snapshot_end = snapshot.last().map(|e| e.seq);
     let past = |e: &Entry| snapshot_end.is_none_or(|s| e.seq > s) && stale.is_none_or(|s| e.seq > s);
-    snapshot.extend(have.into_iter().filter(past));
+    snapshot.extend(rest.into_iter().filter(past));
     (snapshot, fresh)
 }
 
@@ -4639,17 +4661,37 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_merges_with_pushes_either_way() {
+    fn a_fetch_asks_for_what_follows_the_unbroken_run_it_can_read() {
+        let asks_after = |entries: &[Entry]| end_of_readable_run(entries).map(|e| (e.seq, e.id));
+        let e1 = Some((1, "e1".to_owned()));
+        assert_eq!(asks_after(&[]), None);
+        assert_eq!(asks_after(&[entry(1)]), None, "the first is missing");
+        assert_eq!(asks_after(&[entry(0), entry(1)]), e1);
+        assert_eq!(asks_after(&[entry(0), entry(1), entry(3)]), e1);
+        let from_newer_host = at(2, "e2", None, Body::Unknown);
+        assert_eq!(asks_after(&[entry(0), entry(1), from_newer_host, entry(3)]), e1, "an updated desktop can read it");
+    }
+
+    #[test]
+    fn a_reply_merges_with_pushes_either_way() {
         let range = |a: u64, b: u64| (a..b).map(entry).collect::<Vec<_>>();
-        let merge = |snapshot, have, stale| {
-            let (kept, fresh) = merge_snapshot(snapshot, have, stale);
+        let merge_after = |after, sent, have, stale| {
+            let (kept, fresh) = merge_reply(after, sent, have, stale);
             (seqs(&kept), seqs(&fresh))
         };
+        let merge = |sent, have, stale| merge_after(None, sent, have, stale);
         assert_eq!(merge(range(0, 4), range(0, 2), None), (vec![0, 1], vec![2, 3]));
         assert_eq!(merge(range(0, 2), vec![], None), (vec![], vec![0, 1]));
         assert_eq!(merge(range(0, 2), range(0, 4), None), (vec![0, 1, 2, 3], vec![]));
         assert_eq!(merge(range(0, 2), range(0, 4), Some(2)), (vec![0, 1, 3], vec![]));
         assert_eq!(merge(range(0, 4), vec![entry(0), entry(3)], None), (vec![0, 1, 2, 3], vec![]));
+
+        assert_eq!(merge_after(Some(1), range(2, 4), range(0, 2), None), (vec![0, 1], vec![2, 3]));
+        let overtaken_by_a_push = vec![entry(0), entry(1), entry(4)];
+        assert_eq!(merge_after(Some(1), range(2, 4), overtaken_by_a_push, None), (vec![0, 1, 2, 3, 4], vec![]));
+        let with_a_gap = vec![entry(0), entry(2)];
+        assert_eq!(merge_after(Some(0), range(1, 3), with_a_gap, None), (vec![0, 1, 2], vec![]));
+        assert_eq!(merge_after(Some(1), vec![], range(0, 4), Some(2)), (vec![0, 1, 3], vec![]));
     }
 
     #[test]
