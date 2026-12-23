@@ -65,20 +65,19 @@ fn thread_link(id: &str) -> String {
 
 pub fn items(target: &Target, cx: &mut Context<Dirigent>) -> Vec<AnyElement> {
     match target {
-        Target::Url(url) => vec![copy("copy-link", "Copy link", url.clone(), "Link copied", cx)],
+        Target::Url(url) => vec![copy("copy-link", "Copy link", url.clone(), cx)],
         Target::Thread(id) => vec![
-            copy("copy-thread-link", "Copy thread link", thread_link(id), "Link copied", cx),
-            copy("copy-thread-id", "Copy thread ID", id.clone(), "Thread ID copied", cx),
+            copy("copy-thread-link", "Copy thread link", thread_link(id), cx),
+            copy("copy-thread-id", "Copy thread ID", id.clone(), cx),
         ],
-        Target::Path(path) => vec![copy("copy-path", "Copy path", path.clone(), "Path copied", cx)],
+        Target::Path(path) => vec![copy("copy-path", "Copy path", path.clone(), cx)],
     }
 }
 
-fn copy(id: &'static str, label: &'static str, text: String, done: &'static str, cx: &mut Context<Dirigent>) -> AnyElement {
+pub fn copy(id: &'static str, label: &'static str, text: String, cx: &mut Context<Dirigent>) -> AnyElement {
     let action = move |this: &mut Dirigent, cx: &mut Context<Dirigent>| {
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-        this.menu = None;
-        this.toast(done, cx);
+        this.close_menu(cx);
     };
     menu::item(id, label, "", false, action, cx)
 }

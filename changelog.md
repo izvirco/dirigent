@@ -9,6 +9,7 @@
 - Claude keeps a thread's prompt cache for an hour whatever account your proxy uses. Behind an API key it was five minutes, and a thread that went on after a longer wait wrote its whole context again. There, writing to the cache now costs twice the input price, not 1.25 times ([#283])
 - Switching to a thread no longer downloads its whole transcript: the host sends only the entries the desktop lacks, usually none. On a long thread that was 8 MB per switch ([#284])
 - Fixed: switching to a long thread showed its queued messages a second or more late ([#284])
+- Copying a link, a path or a thread ID from a menu no longer shows a notification ([#289])
 
 [#267]: https://forge.sebba.dev/izvir/dirigent/changes/267
 [#271]: https://forge.sebba.dev/izvir/dirigent/changes/271
@@ -18,6 +19,7 @@
 [#276]: https://forge.sebba.dev/izvir/dirigent/changes/276
 [#283]: https://forge.sebba.dev/izvir/dirigent/changes/283
 [#284]: https://forge.sebba.dev/izvir/dirigent/changes/284
+[#289]: https://forge.sebba.dev/izvir/dirigent/changes/289
 
 ## 0.0.12
 
