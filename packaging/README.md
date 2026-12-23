@@ -182,7 +182,7 @@ PATH, so the driver's PATH gets the directory of the one we ship, where it isn't
 refused in the background; in the foreground, a click at a window without the focus only brings it forward, and
 the next one lands. And while an X11 window or a split container is open there, the driver lists every window without
 pid or size, so nothing can be read or aimed at by window: screenshots and input by the screen's pixels still work, and
-`0` in that variable brings the X11 windows back. 0.84.0 and 0.84.1 refuse all input in that state, as if a password
+`0` in that variable brings the X11 windows back. 0.84.0 to 0.85.0 refuse all input in that state, as if a password
 prompt were open, so we stay on 0.83.0: before you pin a newer one, open an X11 window on a sway desktop and click.
 We ran it on sway alone: the driver's docs
 (`concepts/platform-support`) say what it does on GNOME, KDE and Hyprland. In an X11 session it drives X11

@@ -59,7 +59,8 @@ pub fn run(bucket: &Bucket, args: Args) -> Result<()> {
 }
 
 pub fn keygen(path: &Path) -> Result<()> {
-    let pair = minisign::KeyPair::generate_unencrypted_keypair()?;
+    // Not minisign's default, SLH-DSA: installs out there verify Ed25519 alone.
+    let pair = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

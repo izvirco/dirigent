@@ -4,9 +4,9 @@
 //! for resource servers: check `client_id` as well as `iss`, `aud`, `exp` and `sub`, since
 //! any app a user let in can ask for a token naming any resource.
 
+use aws_lc_rs::signature::RsaPublicKeyComponents;
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
-use ring::signature::RsaPublicKeyComponents;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -150,7 +150,8 @@ impl Keys {
         let key = self.state.lock().unwrap().key(&header.kid, &self.fetch)?;
         let signature = BASE64_URL_SAFE_NO_PAD.decode(signature).map_err(|_| Rejected::Malformed)?;
         let signing_input = &token[..token.rfind('.').unwrap_or(0)];
-        key.verify(&ring::signature::RSA_PKCS1_2048_8192_SHA256, signing_input.as_bytes(), &signature).map_err(|_| Rejected::Signature)?;
+        key.verify(&aws_lc_rs::signature::RSA_PKCS1_2048_8192_SHA256, signing_input.as_bytes(), &signature)
+            .map_err(|_| Rejected::Signature)?;
         let claims: Claims = decode_json(payload)?;
         if claims.iss.trim_end_matches('/') != expect.issuer.trim_end_matches('/') {
             return Err(Rejected::Issuer);

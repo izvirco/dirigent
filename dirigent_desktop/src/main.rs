@@ -55,7 +55,7 @@ use app::{
 use cache::Cache;
 use dirigent_protocol::release;
 use dirigent_service::hosts;
-use gpui::{App, AppContext, Focusable, Keystroke, QuitMode, TitlebarOptions, WindowOptions};
+use gpui::{App, AppContext, Context, Focusable, Keystroke, QuitMode, TitlebarOptions, Window, WindowOptions};
 use gpui_platform::application;
 
 fn main() {
@@ -144,32 +144,32 @@ fn start(open: Option<String>, launches: Option<futures::channel::mpsc::Unbounde
     // A translucent theme needs the window created see-through; `Dirigent` toasts a bad theme.
     let window_background = theme::load(&config.theme).map(|t| theme::background(&t)).unwrap_or_default();
     let window_bounds = placement::initial(&cache, cx);
-    let window = cx
-        .open_window(
-            WindowOptions {
-                window_bounds: Some(window_bounds),
-                window_background,
-                app_id: Some(release::app().into()),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(release::title().into()),
-                    appears_transparent: titlebar::CUSTOM,
-                    ..Default::default()
-                }),
+    let window = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(window_bounds),
+            window_background,
+            app_id: Some(release::app().into()),
+            titlebar: Some(TitlebarOptions {
+                title: Some(release::title().into()),
+                appears_transparent: titlebar::CUSTOM,
                 ..Default::default()
-            },
-            |window, cx| cx.new(|cx| Dirigent::new(cache, config, window, cx)),
-        )
-        .unwrap();
-    window
-        .update(cx, |view, window, cx| {
+            }),
+            ..Default::default()
+        },
+        |window, cx| cx.new(|cx| Dirigent::new(cache, config, window, cx)),
+    );
+    cx.spawn(async move |cx| {
+        let show = |view: &mut Dirigent, window: &mut Window, cx: &mut Context<Dirigent>| {
             if window.focused(cx).is_none() {
                 window.focus(&view.focus_handle(cx), cx);
             }
             placement::remember(window, cx);
             view.serve_launches(open, launches, cx);
-        })
-        .unwrap();
-    cx.activate(true);
+            cx.activate(true);
+        };
+        window.await.expect("open the window").update(cx, show).expect("the window is open");
+    })
+    .detach();
 }
 
 /// gpui's Wayland client repeats a held key as the keystroke of its press, whatever modifiers

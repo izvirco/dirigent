@@ -24,9 +24,9 @@ use dirigent_protocol::{
 use futures::StreamExt;
 use gpui::EntityInputHandler;
 use gpui::{
-    AnyElement, AnyWindowHandle, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable, FollowMode, FontFeatures,
-    ListAlignment, ListOffset, ListState, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Window, actions, div,
-    prelude::*, px, rgba,
+    AnyElement, AnyWindowHandle, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable, FollowMode, FontFeatureTag,
+    FontFeatures, ListAlignment, ListOffset, ListState, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Window,
+    actions, div, prelude::*, px, rgba,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -4624,7 +4624,7 @@ impl Render for Dirigent {
             .text_color(rgba(theme::t().fg))
             .font_family(self.fonts.ui.clone())
             // No ligatures, anywhere: `calt` is what Lilex uses for them, `liga` for good measure.
-            .font_features(FontFeatures(Arc::new(vec![("calt".into(), 0), ("liga".into(), 0)])))
+            .font_features(FontFeatures::new([(FontFeatureTag::CALT, 0), (FontFeatureTag::expect_valid(*b"liga"), 0)]))
             .text_size(text::base())
             .children(field)
             .children(app)

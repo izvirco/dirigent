@@ -1,13 +1,15 @@
 use crate::theme::{self, Fonts, Theme};
+use anyrender::recording::RenderCommand;
+use anyrender::{Paint, Scene, pattern_raster_size};
 use anyrender_vello_cpu::VelloCpuImageRenderer;
 use blitz_dom::{DocumentConfig, FontContext, LocalName, Node, QualName, UserAgentStylesheet, ns};
 use blitz_html::HtmlDocument;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use dirigent_protocol::visuals::WIDTH;
 use gpui::{RenderImage, SharedString};
-use parley::GenericFamily;
+use kurbo::{Affine, Shape};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
@@ -15,6 +17,8 @@ const MAX_HEIGHT: f32 = 4096.;
 const MAX_SOURCE: usize = 64 << 10;
 const MAX_DEPTH: usize = 256;
 const MAX_EXTENT: f32 = 16384.;
+const MAX_DASHES: f64 = 1e5;
+const MAX_TILE_PIXELS: f64 = 16e6;
 const STACK: usize = 32 << 20;
 
 #[derive(Clone, PartialEq)]
@@ -68,15 +72,13 @@ impl Spec {
         if luma(self.theme.fg) > luma(self.theme.canvas) { ColorScheme::Dark } else { ColorScheme::Light }
     }
 
-    /// Blitz hands every inline `<svg>` to usvg as a document of its own. usvg loads what an
-    /// `href` names: a file (an `<image>` of `/dev/zero`, or of a share on another machine) or a
-    /// `data:` image, which it decodes whatever its size. It knows no CSS variables, fills black
-    /// what has no `fill`, and drops text whose font it can't find among the system's: its
-    /// fallback is Times New Roman, and the app's own font is not a system one.
+    /// Blitz hands every inline `<svg>` to usvg as a document of its own. usvg knows no CSS
+    /// variables and fills black what has no `fill`. Blitz decodes the `data:` image an `href`
+    /// holds, into as much as 512 MB, and sets text whose font it can't find in a serif one.
     fn prepare_svg(&self, doc: &mut HtmlDocument) {
         let named = |name: &str| QualName::new(None, ns!(), LocalName::from(name));
         let (fill, font_family) = (named("fill"), named("font-family"));
-        let fonts = FONTS.sans.as_ref().map(|sans| format!("'{}', '{sans}'", self.prose));
+        let fonts = format!("'{}', sans-serif", self.prose);
         let colors = self.colors();
         let mut changes = vec![];
         let nested = doc.query_selector_all("svg svg").unwrap_or_default();
@@ -84,7 +86,7 @@ impl Spec {
             let Some(node) = doc.get_node(id) else { continue };
             let root = node.data.is_element_with_tag_name(&LocalName::from("svg")) && !nested.contains(&id);
             for attr in node.attrs().unwrap_or_default() {
-                if &*attr.name.local == "href" && !fragment(&attr.value) {
+                if &*attr.name.local == "href" && !attr.value.starts_with('#') {
                     changes.push((id, attr.name.clone(), String::new()));
                 } else if attr.value.contains("var(--") {
                     let value =
@@ -95,10 +97,10 @@ impl Spec {
             if root && node.attr(fill.local.clone()).is_none() {
                 changes.push((id, fill.clone(), "currentColor".to_owned()));
             }
-            match (node.attr(font_family.local.clone()), &fonts) {
-                (Some(own), Some(fonts)) => changes.push((id, font_family.clone(), format!("{own}, {fonts}"))),
-                (None, Some(fonts)) if root => changes.push((id, font_family.clone(), fonts.clone())),
-                _ => {}
+            match node.attr(font_family.local.clone()) {
+                Some(own) => changes.push((id, font_family.clone(), format!("{own}, {fonts}"))),
+                None if root => changes.push((id, font_family.clone(), fonts.clone())),
+                None => {}
             }
         }
         let mut mutator = doc.mutate();
@@ -108,22 +110,16 @@ impl Spec {
     }
 }
 
-/// usvg takes the `href` of an `<image>` for the path of a file, one that starts with `#` too
-/// (`#/../x`), and its XML parser makes a `/` of an `&#47;`.
-fn fragment(href: &str) -> bool {
-    href.strip_prefix('#').is_some_and(|id| !id.contains(['/', '\\', '&']))
-}
-
 /// usvg parses the text Blitz writes an `<svg>` out as, and that text can hold an `href` the
 /// document has not: Blitz writes the text of a `<plaintext>` in a `<title>` unescaped, markup
-/// included, and an attribute `x:href` is an `href` to usvg when the source declares `x` as xlink.
-fn svg_loads(doc: &HtmlDocument) -> bool {
+/// included.
+fn svg_has_data(doc: &HtmlDocument) -> bool {
     let kept = |value: &str| {
         let quote = value.chars().next().filter(|quote| ['"', '\''].contains(quote));
         let href = quote.and_then(|quote| value[1..].split(quote).next());
-        href.is_some_and(|href| href.is_empty() || fragment(href))
+        href.is_some_and(|href| href.is_empty() || href.starts_with('#'))
     };
-    let loads = |svg: &str| {
+    let has_data = |svg: &str| {
         svg.match_indices("href").any(|(at, _)| {
             let attribute = svg[..at].ends_with(|before: char| before.is_whitespace() || before == ':');
             let value = svg[at + 4..].trim_start().strip_prefix('=').map(str::trim_start);
@@ -131,22 +127,15 @@ fn svg_loads(doc: &HtmlDocument) -> bool {
         })
     };
     let svgs = doc.query_selector_all("svg").unwrap_or_default();
-    svgs.into_iter().filter_map(|id| doc.get_node(id)).any(|svg| loads(&svg.outer_html()))
+    svgs.into_iter().filter_map(|id| doc.get_node(id)).any(|svg| has_data(&svg.svg_source()))
 }
 
-struct SystemFonts {
-    context: Mutex<FontContext>,
-    sans: Option<String>,
-}
-
-static FONTS: LazyLock<SystemFonts> = LazyLock::new(|| {
+static FONTS: LazyLock<Mutex<FontContext>> = LazyLock::new(|| {
     let mut context = FontContext::new();
     for face in crate::config::LILEX.iter().copied().chain([blitz_dom::BULLET_FONT]) {
         context.collection.register_fonts(face.to_vec().into(), None);
     }
-    let sans = context.collection.generic_families(GenericFamily::SansSerif).next();
-    let sans = sans.and_then(|id| context.collection.family_name(id).map(str::to_owned));
-    SystemFonts { context: Mutex::new(context), sans }
+    Mutex::new(context)
 });
 
 #[derive(Clone)]
@@ -174,10 +163,7 @@ fn paint(html: &str, spec: &Spec) -> Option<Picture> {
     let config = DocumentConfig {
         viewport: Some(Viewport::new(width, 0, spec.scale, spec.scheme())),
         ua_stylesheets: vec![UserAgentStylesheet::default_sheet(), UserAgentStylesheet::parse(&spec.stylesheet())],
-        font_ctx: Some(FONTS.context.lock().unwrap().clone()),
-        // Blitz panics on a URL it can't resolve, and no relative one (`<img src="logo.png">`)
-        // resolves against its default base, a `data:` URL.
-        base_url: Some("http://visual.invalid/".to_owned()),
+        font_ctx: Some(FONTS.lock().unwrap().clone()),
         ..Default::default()
     };
     let mut doc = HtmlDocument::from_html(html, config);
@@ -186,16 +172,16 @@ fn paint(html: &str, spec: &Spec) -> Option<Picture> {
         return None;
     }
     spec.prepare_svg(&mut doc);
-    if svg_loads(&doc) {
+    if svg_has_data(&doc) {
         return None;
     }
-    doc.resolve(0.);
+    doc.resolve_at_time_origin();
     // Blitz draws a dashed, dotted or wavy line along its whole length, on the canvas or not: the
     // dotted border of a box 1e6 px wide takes 325 MB.
     let extents = |node: &Node| {
         let layout = node.final_layout();
         let reach = layout.scrollable_overflow_rect;
-        [layout.size.width, layout.size.height, reach.right - reach.left, reach.bottom - reach.top]
+        [layout.size.width, layout.size.height, reach.right() - reach.left(), reach.bottom() - reach.top()]
     };
     let boxes = doc.tree().iter().filter(|(_, node)| node.element_data().is_some());
     if boxes.flat_map(|(_, node)| extents(node)).any(|extent| extent > MAX_EXTENT) {
@@ -205,17 +191,58 @@ fn paint(html: &str, spec: &Spec) -> Option<Picture> {
     if height == 0 {
         return None;
     }
-    let scale = f64::from(spec.scale);
-    let mut pixels = anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(
-        |scene| blitz_paint::paint_scene(scene, &mut doc, scale, width, height, 0, 0),
-        width,
-        height,
-    );
+    let mut scene = Scene::new();
+    blitz_paint::paint_scene(&mut scene, &mut doc, 1., width, height, 0, 0);
+    let mut cost = Cost::default();
+    cost.add(&scene, Affine::IDENTITY);
+    if !cost.affordable() {
+        return None;
+    }
+    let mut pixels =
+        anyrender::render_to_buffer::<VelloCpuImageRenderer, _>(|painter| scene.replay(painter, Affine::IDENTITY), width, height);
     for px in pixels.as_chunks_mut::<4>().0 {
         gpui::swap_rgba_pa_to_bgra(px);
     }
     let frame = image::Frame::new(image::RgbaImage::from_raw(width, height, pixels)?);
     Some(Picture { image: Arc::new(RenderImage::new([frame])), aspect: width as f32 / height as f32 })
+}
+
+/// What an `<svg>` takes to draw beyond the picture. The renderer lays out every dash of a line, on
+/// the canvas or not, and keeps a tile of up to 64 MB for each pattern until the picture is done.
+#[derive(Default)]
+struct Cost {
+    dashes: f64,
+    tile_pixels: f64,
+    tiles: HashSet<(u64, u32, u32)>,
+}
+
+impl Cost {
+    fn add(&mut self, scene: &Scene, outer: Affine) {
+        for command in &scene.commands {
+            let (brush, transform, brush_transform) = match command {
+                RenderCommand::Stroke(stroke) => {
+                    let pattern = &stroke.style.dash_pattern;
+                    if !pattern.is_empty() {
+                        self.dashes += stroke.shape.perimeter(1.) / pattern.iter().sum::<f64>() * pattern.len() as f64;
+                    }
+                    (&stroke.brush, stroke.transform, stroke.brush_transform)
+                }
+                RenderCommand::Fill(fill) => (&fill.brush, fill.transform, fill.brush_transform),
+                _ => continue,
+            };
+            let Paint::Pattern(pattern) = brush else { continue };
+            let transform = outer * transform * brush_transform.unwrap_or_default();
+            let Some((width, height)) = pattern_raster_size(pattern.tile(), transform) else { continue };
+            if self.affordable() && self.tiles.insert((pattern.id(), width, height)) {
+                self.tile_pixels += f64::from(width) * f64::from(height);
+                self.add(pattern.scene(), transform);
+            }
+        }
+    }
+
+    fn affordable(&self) -> bool {
+        self.dashes <= MAX_DASHES && self.tile_pixels <= MAX_TILE_PIXELS
+    }
 }
 
 #[must_use]
@@ -260,6 +287,7 @@ impl Visuals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::prelude::{BASE64_STANDARD, Engine};
 
     fn spec(scale: f32) -> Spec {
         Spec { scale, theme: theme::t(), prose: "Lilex".into(), mono: "Lilex".into() }
@@ -278,11 +306,12 @@ mod tests {
 
     #[test]
     fn a_picture_is_the_canvas_wide_and_as_tall_as_its_content() {
-        let picture = draw("<div style='height: 30px; background: #ff8000'></div>", &spec(2.)).unwrap();
+        let picture = draw("<div style='width: 100px; height: 30px; background: #ff8000'></div>", &spec(2.)).unwrap();
         let size = picture.image.size(0);
         assert_eq!((size.width.0, size.height.0), (WIDTH as i32 * 2, 60));
         assert_eq!(picture.aspect, WIDTH as f32 / 30.);
-        assert_eq!(pixel(&picture, 700, 30), [0x00, 0x80, 0xff, 0xff]);
+        assert_eq!(pixel(&picture, 199, 59), [0x00, 0x80, 0xff, 0xff]);
+        assert_eq!(pixel(&picture, 200, 0)[3], 0);
         assert!(draw("", &spec(1.)).is_none());
         assert!(draw(&"<p>a</p>".repeat(MAX_SOURCE / 8 + 1), &spec(1.)).is_none());
     }
@@ -334,6 +363,27 @@ mod tests {
                 .is_none()
         );
         assert!(draw("<p style='position: absolute; left: -9999px'>a</p>b", &spec(1.)).is_some());
+        let time_axis = |x1: u32| {
+            format!("<svg viewBox='1700000000 0 86400 100'><line x1='{x1}' x2='1700086400' stroke='red' stroke-dasharray='400 400'/></svg>")
+        };
+        assert!(draw(&time_axis(1_700_000_000), &spec(1.)).is_some());
+        assert!(draw(&time_axis(0), &spec(1.)).is_none());
+    }
+
+    #[test]
+    fn patterns_are_drawn_up_to_a_size() {
+        let filled = |count: usize, side: u32| {
+            let shapes = (0..count).map(|i| {
+                format!(
+                    "<pattern id='p{i}' width='{side}' height='{side}' patternUnits='userSpaceOnUse'><path d='M0 0h4v8h-4' fill='#ff8000'/></pattern>
+                    <rect width='100' height='40' fill='url(#p{i})'/>"
+                )
+            });
+            format!("<svg width='100' height='40' style='display: block'>{}</svg>", shapes.collect::<String>())
+        };
+        let hatch = draw(&filled(1, 8), &spec(1.)).unwrap();
+        assert_eq!((pixel(&hatch, 18, 20), pixel(&hatch, 22, 20)[3]), ([0x00, 0x80, 0xff, 0xff], 0));
+        assert!(draw(&filled(20, 9999), &spec(1.)).is_none());
     }
 
     #[cfg(unix)]
@@ -344,22 +394,34 @@ mod tests {
         let file = fifo.display();
         let image = format!("<image href='{file}' width='10' height='10'/>");
         let sources = [
-            format!(
-                "<svg width='20' height='10'>{image}<rect data-href='x' width='10' height='10'/><filter><feImage xlink:href=' {file}'/></filter></svg>"
-            ),
+            format!("<svg width='20' height='10'>{image}<filter><feImage xlink:href=' {file}'/></filter></svg>"),
             format!(
                 "<svg xmlns:x='http://www.w3.org/1999/xlink' width='20' height='10'><image x:href='{file}' width='10' height='10'/></svg>"
             ),
             format!("<svg width='20' height='10'><title><plaintext></plaintext></title>{image}<title><plaintext>"),
-            "<svg width='20' height='10'><title><plaintext></plaintext></title><image href='#/../x'/><title><plaintext>".to_owned(),
+            format!("<img src='file://{file}'><p>a</p>"),
         ];
-        let drawn = sources.map(|html| {
+        let returned = sources.map(|html| {
             let (drawn, picture) = std::sync::mpsc::channel();
             std::thread::spawn(move || drawn.send(draw(&html, &spec(1.)).is_some()));
-            picture.recv_timeout(std::time::Duration::from_secs(10)).ok()
+            picture.recv_timeout(std::time::Duration::from_secs(10)).is_ok()
         });
         std::fs::remove_file(&fifo).unwrap();
-        assert_eq!(drawn, [Some(true), Some(false), Some(false), Some(false)]);
+        assert_eq!(returned, [true; 4]);
+    }
+
+    #[test]
+    fn an_svg_decodes_no_image() {
+        let mut png = std::io::Cursor::new(vec![]);
+        image::RgbaImage::from_pixel(10, 10, image::Rgba([0xff, 0, 0, 0xff])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let image = format!("<image href='data:image/png;base64,{}' width='10' height='10'/>", BASE64_STANDARD.encode(png.into_inner()));
+        let shown = "<rect data-href='x' x='10' width='10' height='10' fill='#ff8000'/>";
+
+        let picture = draw(&format!("<svg width='20' height='10' style='display: block'>{image}{shown}</svg>"), &spec(1.)).unwrap();
+        assert_eq!(pixel(&picture, 5, 5)[3], 0);
+        assert_eq!(pixel(&picture, 15, 5), [0x00, 0x80, 0xff, 0xff]);
+        let unescaped = format!("<svg width='20' height='10'><title><plaintext></plaintext></title>{image}<title><plaintext>");
+        assert!(draw(&unescaped, &spec(1.)).is_none());
     }
 
     #[test]

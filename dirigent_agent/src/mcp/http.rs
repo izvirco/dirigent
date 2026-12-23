@@ -19,11 +19,7 @@ const MAX_RECONNECTS: u32 = 5;
 
 pub(crate) fn http() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    let build = || {
-        let agent = format!("dirigent/{}", dirigent_protocol::release::VERSION);
-        reqwest::Client::builder().user_agent(agent).connect_timeout(Duration::from_secs(30)).build().expect("an HTTP client")
-    };
-    CLIENT.get_or_init(build).clone()
+    CLIENT.get_or_init(|| crate::http_client(Duration::from_secs(30))).clone()
 }
 
 pub(crate) fn network(e: reqwest::Error) -> Error {

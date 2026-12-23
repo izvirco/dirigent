@@ -252,6 +252,7 @@ impl Dirigent {
             self.leaderboard.range = range;
             self.leaderboard.board = None;
             self.usage.hover = None;
+            cx.notify();
         }
         self.fetch_board(cx);
     }

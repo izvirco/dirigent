@@ -13,15 +13,13 @@ tokio.workspace = true
 async-trait = "0.1"
 tokio-util = "0.7"
 toml = "1"
-reqwest = { version = "0.12", default-features = false, features = [
-  "rustls-tls-webpki-roots",
-  "gzip",
-] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip"] }
+webpki-root-certs = "1"
 url = "2"
 sha2 = "0.11"
 getrandom = "0.4"
 base64 = "0.23"
-rquickjs = "0.14"
+rquickjs = "0.15"
 futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
 image = { version = "0.25", default-features = false, features = [
