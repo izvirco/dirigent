@@ -421,7 +421,7 @@ fn tool_call(id: &str, name: &str, input: &Value) -> ToolCall {
         name: name.to_owned(),
         primary,
         args: args_multiline(Some(input)),
-        timeout_secs: input.get("timeout").and_then(Value::as_f64),
+        timeout_secs: transcript::known_timeout_secs(name, input),
         spawned: (name == "dirigent" && arg("action") == Some("spawn")).then(|| arg("name").unwrap_or("untitled").to_owned()),
         ..Default::default()
     }
@@ -553,7 +553,7 @@ impl Echo {
 #[derive(Debug, Default, Clone)]
 pub struct Streaming {
     pub steps: Vec<Step>,
-    pub running_tools: std::collections::HashMap<String, i64>,
+    pub ended_calls: HashSet<String>,
     pub echo: Vec<Echo>,
     pub answers: Vec<(String, String)>,
 }
@@ -592,17 +592,18 @@ impl Streaming {
         streamed.chain(pending)
     }
 
-    pub fn apply(&mut self, event: &Event, now: i64) -> bool {
+    pub fn apply(&mut self, event: &Event) -> bool {
         match event {
-            Event::MessageStart => self.steps.clear(),
+            Event::MessageStart => {
+                self.steps.clear();
+                self.ended_calls.clear();
+            }
             Event::Text { index, delta } => return self.append(*index, delta, Step::Text),
             Event::Thinking { index, delta } => return self.append(*index, delta, Step::Thinking),
             Event::ToolCall { index, id, name, input } => self.set(*index, Step::Tool(tool_call(id, name, input))),
-            Event::ToolStart { id } => {
-                self.running_tools.insert(id.clone(), now);
-            }
             Event::ToolEnd { id } => {
-                self.running_tools.remove(id);
+                self.ended_calls.insert(id.clone());
+                return false;
             }
             Event::Queue { steering, follow_up, ids } => {
                 let mut echo = self.echo.clone();
@@ -622,13 +623,14 @@ impl Streaming {
 
     pub fn settle(&mut self) {
         self.steps.clear();
-        self.running_tools.clear();
+        self.ended_calls.clear();
         self.echo.clear();
         self.answers.clear();
     }
 
-    pub fn running_since(&self, id: &str) -> Option<i64> {
-        self.running_tools.get(id).copied()
+    pub fn running_since(&self, call: &ToolCall, run_began: Option<i64>) -> Option<i64> {
+        let of_this_run = call.started.filter(|at| run_began.is_some_and(|began| *at >= began));
+        of_this_run.filter(|_| call.ended.is_none() && !self.ended_calls.contains(&call.id))
     }
 
     fn append(&mut self, idx: usize, delta: &str, make: impl FnOnce(String) -> Step) -> bool {
@@ -933,29 +935,29 @@ mod tests {
         let sent = |text: &str, mode| Echo::sent(text.into(), mode);
         let echo = vec![sent("p", PromptMode::Prompt), sent("s1", PromptMode::Steer), sent("s2", PromptMode::Steer)];
         let mut s = Streaming { echo, ..Streaming::default() };
-        assert!(s.apply(&queue(&["s2"], &["f"]), 0));
+        assert!(s.apply(&queue(&["s2"], &["f"])));
         assert_eq!(s.echo, vec![sent("p", PromptMode::Prompt), sent("s2", PromptMode::Steer), sent("f", PromptMode::FollowUp)]);
         s.confirm_prompt("p");
         assert_eq!(s.echo.len(), 2);
         s.confirm_prompt("s2\n\n[image-1]: /a.png");
         assert_eq!(s.echo, vec![sent("f", PromptMode::FollowUp)]);
         s.echo.push(sent("late", PromptMode::Prompt));
-        s.apply(&queue(&[], &["late"]), 0);
+        s.apply(&queue(&[], &["late"]));
         assert_eq!(s.echo, vec![sent("late", PromptMode::FollowUp)]);
         s.echo = vec![sent("see [image-1]", PromptMode::Prompt)];
-        s.apply(&queue(&[], &["see [image-1]\n\n[image-1]: /a.png"]), 0);
+        s.apply(&queue(&[], &["see [image-1]\n\n[image-1]: /a.png"]));
         assert_eq!(s.echo, vec![sent("see [image-1]\n\n[image-1]: /a.png", PromptMode::FollowUp)]);
         let ids = vec!["q1".into(), "q2".into()];
         let with_ids = Event::Queue { steering: vec!["s".into()], follow_up: vec!["f".into()], ids };
-        assert!(s.apply(&with_ids, 0));
-        assert!(!s.apply(&with_ids, 0), "the host sends the queue again as the thread opens: nothing new");
+        assert!(s.apply(&with_ids));
+        assert!(!s.apply(&with_ids), "the host sends the queue again as the thread opens: nothing new");
         let queued = |text: &str, mode, id: &str| Echo { queued: Some(id.into()), ..sent(text, mode) };
         assert_eq!(s.echo, vec![queued("s", PromptMode::Steer, "q1"), queued("f", PromptMode::FollowUp, "q2")]);
         s.confirm_prompt("f");
         assert_eq!(s.echo.len(), 2, "a message with the same text came in, but the host still has this one");
-        s.apply(&Event::RunEnd, 0);
+        s.apply(&Event::RunEnd);
         assert!(s.echo.is_empty());
-        assert!(!s.apply(&queue(&[], &[]), 0));
+        assert!(!s.apply(&queue(&[], &[])));
     }
 
     #[test]
@@ -1177,23 +1179,35 @@ mod tests {
     #[test]
     fn streaming_accumulates_deltas() {
         let mut s = Streaming::default();
-        assert!(s.apply(&Event::MessageStart, 0));
+        assert!(s.apply(&Event::MessageStart));
         let delta = |d: &str| Event::Text { index: 0, delta: d.into() };
-        assert!(!s.apply(&delta("he"), 0));
-        assert!(s.apply(&delta("llo\n"), 0));
-        assert!(!s.apply(&delta(""), 0));
+        assert!(!s.apply(&delta("he")));
+        assert!(s.apply(&delta("llo\n")));
+        assert!(!s.apply(&delta("")));
         s.steps.clear();
-        s.apply(&delta("he"), 0);
-        s.apply(&delta("llo"), 0);
-        s.apply(&Event::Thinking { index: 1, delta: "t".into() }, 0);
-        assert!(s.apply(&Event::ToolCall { index: 2, id: "c".into(), name: "bash".into(), input: json!({"command":"ls"}) }, 0));
+        s.apply(&delta("he"));
+        s.apply(&delta("llo"));
+        s.apply(&Event::Thinking { index: 1, delta: "t".into() });
+        assert!(s.apply(&Event::ToolCall { index: 2, id: "c".into(), name: "bash".into(), input: json!({"command":"ls"}) }));
         assert_eq!(s.steps[..2], [Step::Text("hello".into()), Step::Thinking("t".into())]);
         assert!(matches!(&s.steps[2], Step::Tool(c) if c.primary == "ls"));
-        s.apply(&Event::ToolStart { id: "c".into() }, 42);
-        assert_eq!(s.running_since("c"), Some(42));
-        s.apply(&Event::ToolEnd { id: "c".into() }, 50);
-        assert!(s.running_tools.is_empty());
-        s.apply(&Event::RunEnd, 0);
+        s.apply(&Event::RunEnd);
         assert!(s.steps.is_empty());
+    }
+
+    #[test]
+    fn calls_that_run_keep_their_time_when_the_thread_is_opened_again() {
+        let calls = vec![call("c1", "bash", json!({})), call("c2", "async_bash", json!({"action": "wait"}))];
+        let t = Timeline::from_entries(&[user(1, "go"), assistant(20, Stop::ToolUse, calls)]);
+        let Item::Work(w) = &t.items[1] else { panic!("{:?}", t.items) };
+        let mut opened = Streaming::default();
+        let running = |s: &Streaming, run_began| -> Vec<_> {
+            w.steps.iter().map(|step| if let Step::Tool(c) = step { s.running_since(c, run_began) } else { panic!("{step:?}") }).collect()
+        };
+        assert_eq!(running(&opened, Some(2)), [Some(20), Some(20)]);
+        assert!(!opened.apply(&Event::ToolEnd { id: "c1".into() }), "no new output");
+        assert_eq!(running(&opened, Some(2)), [None, Some(20)]);
+        assert_eq!(running(&opened, None), [None, None], "the run died");
+        assert_eq!(running(&opened, Some(500)), [None, None], "the run died, and the next one began");
     }
 }

@@ -1918,7 +1918,10 @@ pub fn render_step(this: &mut Dirigent, work: &Work, live: bool, six: usize, cx:
             );
             div().py_0p5().text_color(rgba(theme::t().fg)).child(body).into_any()
         }
-        Step::Tool(call) => render_tool(call, (key, six), t, blobs, this.clock, keys, cx),
+        Step::Tool(call) => {
+            let run_began = this.summary(&t.host, &t.id).and_then(|thread| thread.running_since);
+            render_tool(call, (key, six), run_began, t, blobs, this.clock, keys, cx)
+        }
         Step::Steer { text, pending, .. } => steer_row((key, six), text, pending.as_ref(), keys, cx).into_any(),
         Step::Child { thread_id, text } => child_line(format!("log-child/{key}/{six}"), &t.host, thread_id, text, cx),
         Step::CacheMiss(text) => div()
@@ -1949,9 +1952,11 @@ pub fn render_step(this: &mut Dirigent, work: &Work, live: bool, six: usize, cx:
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_tool(
     call: &ToolCall,
     key: (usize, usize),
+    run_began: Option<i64>,
     t: &OpenThread,
     blobs: &HashMap<String, Blob>,
     now: i64,
@@ -1960,7 +1965,7 @@ fn render_tool(
 ) -> AnyElement {
     let expanded = t.expanded.contains(&key);
     let failed = call.result.as_ref().is_some_and(|r| r.is_error);
-    let (time, color) = match (t.streaming.running_since(&call.id), call.started.zip(call.ended)) {
+    let (time, color) = match (t.streaming.running_since(call, run_began), call.started.zip(call.ended)) {
         (Some(since), _) => {
             let so_far = elapsed(now - since);
             (Some(call.timeout_secs.map(|s| format!("{so_far} / {}", duration((s * 1000.) as i64))).unwrap_or(so_far)), theme::t().working)

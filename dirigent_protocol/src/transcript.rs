@@ -247,9 +247,19 @@ impl Notice {
     }
 }
 
+pub const DEFAULT_WAIT_TIMEOUT_S: f64 = 600.;
+
+pub fn known_timeout_secs(tool: &str, input: &Value) -> Option<f64> {
+    let default = match (tool, input.get("action").and_then(Value::as_str)) {
+        ("async_bash", Some("wait")) => Some(DEFAULT_WAIT_TIMEOUT_S),
+        _ => None,
+    };
+    input.get("timeout").and_then(Value::as_f64).or(default)
+}
+
 /// What happens in a thread between entries (`ServerMessage::Event`), never stored. A client
-/// that opens a thread (`GetThread`) gets the reply streaming so far and the queue again;
-/// anything else it missed is gone.
+/// that opens a thread (`GetThread`) gets the reply streaming so far, the end of each tool call
+/// whose result is not an entry yet, and the queue again; anything else it missed is gone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
