@@ -188,7 +188,7 @@ fn agent() -> ureq::Agent {
 /// `n` random bytes, base64url: a PKCE verifier, a sign-in's state.
 pub fn random(n: usize) -> String {
     let mut bytes = vec![0u8; n];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).expect("system randomness");
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut bytes).expect("system randomness");
     BASE64_URL_SAFE_NO_PAD.encode(bytes)
 }
 
@@ -200,7 +200,7 @@ pub fn pkce() -> (String, String) {
 }
 
 fn challenge(verifier: &str) -> String {
-    BASE64_URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()))
+    BASE64_URL_SAFE_NO_PAD.encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, verifier.as_bytes()))
 }
 
 #[cfg(test)]

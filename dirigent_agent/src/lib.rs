@@ -195,6 +195,18 @@ pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
     panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str)).unwrap_or("no message")
 }
 
+/// reqwest by itself trusts the system's CAs, and on a Linux host that has none it can't build a
+/// client, not even one for `http://`.
+pub(crate) fn http_client(connect_timeout: Duration) -> reqwest::Client {
+    let roots = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|der| reqwest::Certificate::from_der(der));
+    reqwest::Client::builder()
+        .user_agent(format!("dirigent/{}", dirigent_protocol::release::VERSION))
+        .connect_timeout(connect_timeout)
+        .tls_certs_only(roots.map(|root| root.expect("a CA of Mozilla's")))
+        .build()
+        .expect("the HTTP client is built from constants")
+}
+
 pub(crate) fn unix_ms() -> i64 {
     std::time::UNIX_EPOCH.elapsed().map(|d| d.as_millis() as i64).unwrap_or(0)
 }

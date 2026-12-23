@@ -207,11 +207,7 @@ impl Proxy {
     }
 
     fn with_stall(dirs: Dirs, stall: Duration) -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(format!("dirigent/{}", dirigent_protocol::release::VERSION))
-            .connect_timeout(Duration::from_secs(15))
-            .build()
-            .expect("the HTTP client is built from constants");
+        let http = crate::http_client(Duration::from_secs(15));
         Self { inner: Arc::new(Inner { dirs, http, catalog: catalog::Cache::default(), stall }) }
     }
 

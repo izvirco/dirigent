@@ -12,16 +12,16 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 rusqlite.workspace = true
-gpui = { git = "https://forge.sebba.dev/sebba/gpui.git", rev = "75086b999db24b7dff565f03edd4c88ca271df8e", features = [
+gpui = { git = "https://forge.sebba.dev/sebba/gpui.git", rev = "7657dca6a2e5a0d645b06eef72a413b76aae164a", features = [
   "profiler",
 ] }
-# font-kit: macOS's text system (without it gpui_macos draws no text); the others, Linux's.
-gpui_platform = { git = "https://forge.sebba.dev/sebba/gpui.git", rev = "75086b999db24b7dff565f03edd4c88ca271df8e", features = [
+# font-kit: macOS's text system (without it gpui_platform_macos draws no text); the others, Linux's.
+gpui_platform = { git = "https://forge.sebba.dev/sebba/gpui.git", rev = "7657dca6a2e5a0d645b06eef72a413b76aae164a", features = [
   "font-kit",
   "wayland",
   "x11",
 ] }
-tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 futures = "0.3"
 base64 = "0.23"
 unicode-segmentation = "1"
@@ -38,19 +38,17 @@ chrono = "0.4"
 uuid = { version = "1", features = ["v4", "v7"] }
 ureq.workspace = true
 semver.workspace = true
-# floats: gpui builds the taffy both share with float layout, whose style fields blitz's
-# stylo_taffy only fills in with this.
-blitz-dom = { version = "=0.3.0-beta.4", default-features = false, features = [
+blitz-dom = { version = "=0.3.0-beta.8", default-features = false, features = [
   "svg",
   "system-fonts",
   "floats",
 ] }
-blitz-html = "=0.3.0-beta.4"
-blitz-paint = { version = "=0.3.0-beta.4", default-features = false, features = ["svg"] }
-blitz-traits = "=0.3.0-beta.4"
-anyrender = "0.14"
-anyrender_vello_cpu = "0.18"
-parley = { version = "0.12", default-features = false }
+blitz-html = "=0.3.0-beta.8"
+blitz-paint = { version = "=0.3.0-beta.8", default-features = false, features = ["svg"] }
+blitz-traits = "=0.3.0-beta.8"
+anyrender = "0.16"
+anyrender_vello_cpu = "0.20"
+kurbo = "0.13"
 ratex-font = "0.1.16"
 ratex-katex-fonts = "0.1.16"
 ratex-layout = { version = "0.1.16", default-features = false }

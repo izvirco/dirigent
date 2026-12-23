@@ -135,35 +135,51 @@ fn drive<'js>(
             return Ok(());
         }
     };
-    start.call::<_, ()>((main,))?;
-    loop {
-        while !interrupt.load(Ordering::Relaxed) && ctx.execute_pending_job() {}
-        if done.get() || interrupt.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        // An exception nobody was handed: the engine had no memory left to queue what follows
-        // a promise (the script's own, once it has awaited), and says so nowhere else. What
-        // waits for that promise never runs: the script would only look stalled.
-        if ctx.has_exception() {
-            let _ = events.send(Event::Done(Err(explain(ctx, rquickjs::Error::Exception))));
-            return Ok(());
-        }
-        if stalled.call::<_, bool>(())? {
-            return Ok(());
-        }
-        let Ok((id, settled)) = results.recv() else { return Ok(()) };
-        let (ok, payload) = match settled {
-            Settled::Call(Ok(json)) => (true, json),
-            Settled::Connect(Ok(Some((namespace, tools)))) => {
-                let added = entries(&tools);
-                catalog.borrow_mut().add(namespace, tools);
-                (true, added)
+    let script = || -> rquickjs::Result<()> {
+        start.call::<_, ()>((main,))?;
+        loop {
+            let mut uncaught = None;
+            while !interrupt.load(Ordering::Relaxed)
+                && let Err(failed) = ctx.drain_jobs()
+            {
+                let thrown = failed.into_value(ctx)?;
+                uncaught.get_or_insert(thrown);
             }
-            Settled::Connect(Ok(None)) => (true, "[]".into()),
-            Settled::Call(Err(message)) | Settled::Connect(Err(message)) => (false, message),
-        };
-        settle.call::<_, ()>((id, ok, payload))?;
+            if done.get() || interrupt.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if let Some(thrown) = uncaught {
+                return Err(ctx.throw(thrown));
+            }
+            // An exception nobody was handed: the engine had no memory left to queue what follows
+            // a promise, and says so nowhere else. What waits for that promise never runs: the
+            // script would only look stalled.
+            if ctx.has_exception() {
+                return Err(rquickjs::Error::Exception);
+            }
+            if stalled.call::<_, bool>(())? {
+                return Ok(());
+            }
+            let Ok((id, settled)) = results.recv() else { return Ok(()) };
+            let (ok, payload) = match settled {
+                Settled::Call(Ok(json)) => (true, json),
+                Settled::Connect(Ok(Some((namespace, tools)))) => {
+                    let added = entries(&tools);
+                    catalog.borrow_mut().add(namespace, tools);
+                    (true, added)
+                }
+                Settled::Connect(Ok(None)) => (true, "[]".into()),
+                Settled::Call(Err(message)) | Settled::Connect(Err(message)) => (false, message),
+            };
+            settle.call::<_, ()>((id, ok, payload))?;
+        }
+    };
+    // QuickJS's own errors, running out of memory among them, pass every `catch`, the prelude's
+    // included.
+    if let Err(error) = script() {
+        let _ = events.send(Event::Done(Err(explain(ctx, error))));
     }
+    Ok(())
 }
 
 fn host<'js>(

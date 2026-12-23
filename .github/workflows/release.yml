@@ -18,7 +18,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Version
         id: version
@@ -43,7 +43,7 @@ jobs:
       CARGO_TERM_COLOR: always
       DIRIGENT_BUILD_VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: Swatinem/rust-cache@v2
 
@@ -72,7 +72,7 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=${{ needs.version.outputs.version }}" "/DDist=$PWD\dist" packaging\windows\dirigent.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Dirigent-Setup-${{ needs.version.outputs.version }}
           path: dist/Dirigent-Setup-${{ needs.version.outputs.version }}.exe
@@ -101,7 +101,7 @@ jobs:
       CARGO_TERM_COLOR: always
       DIRIGENT_BUILD_VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: Swatinem/rust-cache@v2
 
@@ -133,7 +133,7 @@ jobs:
           echo "cc3bd94cf51f40137e353fc9ca0859d54ec07e59c2092270b64a0723f4b34011  dist/dirigent/licenses/Lilex-OFL.txt" | sha256sum -c
           tar -czf "dist/dirigent-$VERSION-linux-x86_64.tar.gz" -C dist dirigent
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dirigent-${{ needs.version.outputs.version }}-linux-x86_64
           path: dist/dirigent-${{ needs.version.outputs.version }}-linux-x86_64.tar.gz
@@ -160,7 +160,7 @@ jobs:
       CARGO_TERM_COLOR: always
       DIRIGENT_BUILD_VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: Swatinem/rust-cache@v2
 
@@ -192,7 +192,7 @@ jobs:
           # No AppleDouble (._*) files or extended attributes in the archive.
           COPYFILE_DISABLE=1 tar --no-xattrs -czf "dist/dirigent-$VERSION-macos-aarch64.tar.gz" -C dist dirigent
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dirigent-${{ needs.version.outputs.version }}-macos-aarch64
           path: dist/dirigent-${{ needs.version.outputs.version }}-macos-aarch64.tar.gz

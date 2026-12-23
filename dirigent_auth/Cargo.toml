@@ -10,7 +10,7 @@ serde_json.workspace = true
 ureq.workspace = true
 base64 = "0.23"
 form_urlencoded = "1"
-ring = "0.17"
+aws-lc-rs = "1"
 
 [features]
 testing = []

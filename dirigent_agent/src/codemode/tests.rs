@@ -416,13 +416,20 @@ async fn stopping_the_run_ends_the_script_and_its_calls() {
 }
 
 #[tokio::test]
+async fn an_exception_nobody_catches_ends_a_script_that_waits() {
+    let fixture = Fixture::new();
+    let throwing = "for (const name of ['first', 'second']) queueMicrotask(() => { throw new Error(name) });\n";
+    let failed = fixture.failure(&format!("{throwing}await tools.hang({{}});")).await;
+    assert!(failed.starts_with("Script error:\nError: first\n"), "{failed}");
+    assert_eq!(fixture.output(&format!("{throwing}return 1")).await, "1");
+}
+
+#[tokio::test]
 async fn a_vm_has_limited_memory_and_stack() {
     let fixture = Fixture::new();
-    let memory = fixture.failure("const kept = [];\nwhile (true) kept.push(new Uint8Array(16 << 20));").await;
-    assert!(memory.starts_with("Script error:\nInternalError: out of memory"), "{memory}");
-    // Filled to the last bit there is no memory left for that error, and what is thrown is
-    // null: to the script's promise, or, once it has awaited, to nobody at all.
     for awaited in ["", "await tools.echo({});\n"] {
+        let memory = fixture.failure(&format!("const kept = [];\n{awaited}while (true) kept.push(new Uint8Array(16 << 20));")).await;
+        assert!(memory.starts_with("Script error:\nInternalError: out of memory"), "{memory}");
         let code = format!("const kept = [new Uint8Array(240 << 20)];\n{awaited}while (true) kept.push({{ n: kept.length }});");
         let memory = fixture.failure(&code).await;
         assert!(
@@ -430,6 +437,9 @@ async fn a_vm_has_limited_memory_and_stack() {
             "{memory}"
         );
     }
+    let code = "const call = tools.echo('x'.repeat(40 << 20));\nconst kept = new Uint8Array(185 << 20);\ntext('waits');\nawait call;\nreturn kept.length;";
+    let memory = fixture.failure(code).await;
+    assert!(memory.starts_with("waits\nScript error:\nInternalError: out of memory"), "{memory}");
     let stack = fixture.failure("const down = () => down();\ndown();").await;
     assert!(stack.starts_with("Script error:\nRangeError: Maximum call stack size exceeded"), "{stack}");
     assert_eq!(fixture.output("const down = () => down();\ntry { down() } catch (error) { return error.name }").await, "RangeError");

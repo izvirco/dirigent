@@ -100,7 +100,11 @@
             pkgs.pkgsCross.mingwW64.stdenv.cc
             pkgs.python3 # stylo's build script runs it (blitz-dom)
           ];
-          env.DIRIGENT_LILEX_DIR = dirigent.lilexDir;
+          env = {
+            DIRIGENT_LILEX_DIR = dirigent.lilexDir;
+            # aws-lc-sys (rustls) includes pthread.h, which this gcc comes without.
+            CFLAGS_x86_64_pc_windows_gnu = "-I${pkgs.pkgsCross.mingwW64.windows.pthreads}/include";
+          };
         };
       };
     };

@@ -24,7 +24,7 @@ serde = { version = "1", features = ["derive"] }
 # (gpui turns it on for the desktop anyway; the service on a remote host is built without gpui.)
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 anyhow = "1"
 tracing = "0.1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
@@ -38,10 +38,3 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.zune-jpeg]
 opt-level = 3
-
-# gpui asks for taffy 0.15.0 by exact version. This is 0.15.x one commit before its 0.15.1
-# release, still versioned 0.15.0, with what 0.15.1 does for flexbox speed: above all, an item
-# stretched to a line of known size is no longer measured for its cross size, which had a
-# nested column lay its content out once per level. Drop it once gpui asks for 0.15.1 or later.
-[patch.crates-io]
-taffy = { git = "https://github.com/DioxusLabs/taffy", rev = "e4a7fc8fc3802b25583b44bf3703f96789ef38aa" }
