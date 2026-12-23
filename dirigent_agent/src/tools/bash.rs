@@ -5,7 +5,7 @@ use crate::tool::{Call, Tool, ToolOutput, ToolSpec};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use dirigent_protocol::Notify;
-use dirigent_protocol::transcript::Notice;
+use dirigent_protocol::transcript::{DEFAULT_WAIT_TIMEOUT_S, Notice};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{Read, Seek};
@@ -16,7 +16,6 @@ use tokio_util::sync::CancellationToken;
 
 const START_GRACE: Duration = Duration::from_secs(2);
 const BASH_GRACE: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
-const WAIT_S: f64 = 600.;
 const MAX_TIMEOUT_S: f64 = 2_147_483.647;
 const SCRIPT_OUTPUT_BYTES: u64 = 1024 * 1024;
 
@@ -332,7 +331,7 @@ impl Tool for AsyncBash {
                                             once your turn has ended, \"never\" for a server or watcher you leave running (nothing tells \
                                             you it ended, and your thread doesn't wait on it).",
                         },
-                        "timeout": { "type": "number", "description": format!("wait: give up after this many seconds (default {WAIT_S}).") },
+                        "timeout": { "type": "number", "description": format!("wait: give up after this many seconds (default {DEFAULT_WAIT_TIMEOUT_S}).") },
                     },
                 }),
             )
@@ -361,7 +360,10 @@ impl Tool for AsyncBash {
                 };
                 start(&session, command, tell, &call.cancel).await?
             }
-            "wait" => session.wait(Duration::from_secs_f64(input.timeout.unwrap_or(WAIT_S).clamp(0., MAX_TIMEOUT_S)), &call.cancel).await,
+            "wait" => {
+                let seconds = input.timeout.unwrap_or(DEFAULT_WAIT_TIMEOUT_S).clamp(0., MAX_TIMEOUT_S);
+                session.wait(Duration::from_secs_f64(seconds), &call.cancel).await
+            }
             "kill" => {
                 let job = job(&input.job_id)?;
                 match job.exit() {

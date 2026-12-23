@@ -90,13 +90,18 @@ impl Drop for Counted<'_> {
 }
 
 #[derive(Default)]
-struct Streaming(BTreeMap<usize, Event>);
+struct Streaming {
+    blocks: BTreeMap<usize, Event>,
+    ended_calls: Vec<String>,
+}
 
 impl Streaming {
     fn follow(&mut self, out: &Out) {
-        let blocks = &mut self.0;
+        let blocks = &mut self.blocks;
         match out {
-            Out::Event(Event::MessageStart | Event::RunEnd) | Out::Entry(Entry { body: Body::Assistant(_), .. }) => blocks.clear(),
+            Out::Event(Event::MessageStart | Event::RunEnd) => *self = Self::default(),
+            Out::Entry(Entry { body: Body::Assistant(_), .. }) => blocks.clear(),
+            Out::Event(Event::ToolEnd { id }) => self.ended_calls.push(id.clone()),
             Out::Event(event @ (Event::Text { index, .. } | Event::Thinking { index, .. } | Event::ToolCall { index, .. })) => {
                 match (blocks.get_mut(index), event) {
                     (
@@ -113,10 +118,9 @@ impl Streaming {
     }
 
     fn replay(&self) -> Vec<Event> {
-        if self.0.is_empty() {
-            return vec![];
-        }
-        std::iter::once(Event::MessageStart).chain(self.0.values().cloned()).collect()
+        let start = (!self.blocks.is_empty()).then_some(Event::MessageStart);
+        let ended = self.ended_calls.iter().map(|id| Event::ToolEnd { id: id.clone() });
+        start.into_iter().chain(self.blocks.values().cloned()).chain(ended).collect()
     }
 }
 
@@ -477,8 +481,9 @@ impl Session {
     }
 
     /// Sends the reply streaming so far again, for a client that opens the thread: a
-    /// `MessageStart`, then each of its blocks whole. Call it after reading the thread's
-    /// entries: a client takes a reply it lacked for the end of what streamed.
+    /// `MessageStart`, then each of its blocks whole. While its tool calls run, a `ToolEnd` for
+    /// each that is done. Call it after reading the thread's entries: a client takes a reply it
+    /// lacked for the end of what streamed.
     pub fn resend_stream(&self) {
         let streaming = self.streaming.lock().unwrap();
         if !self.unloaded.load(Ordering::Relaxed) {

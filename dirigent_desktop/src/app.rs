@@ -1468,7 +1468,7 @@ impl Dirigent {
                 if let Pane::Thread(t) = &mut self.pane
                     && t.host == host
                     && t.id == thread_id
-                    && t.streaming.apply(&event, now_ms())
+                    && t.streaming.apply(&event)
                 {
                     t.new_output |= !t.list.is_following_tail();
                     let tail = t.timeline.items.len();
@@ -1633,7 +1633,7 @@ impl Dirigent {
         if let Some(queue) =
             self.last_queue.get(&(host.to_owned(), id.to_owned())).filter(|_| self.summary(host, id).is_some_and(|s| s.running()))
         {
-            thread.streaming.apply(queue, now_ms());
+            thread.streaming.apply(queue);
         }
         if let Some(m) = self.logs.get(id) {
             thread.expanded = m.expanded.clone();

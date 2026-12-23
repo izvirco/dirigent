@@ -595,6 +595,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_client_that_opens_the_thread_while_tools_run_hears_which_are_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = Script::new(vec![Step::Say(vec![bash("c1", "true"), bash("c2", "sleep 1")]), Step::Say(vec![text("done")])]);
+        let (host, session) = session(dir.path(), script);
+        session.prompt(prompt("go")).await.unwrap();
+        let done = Out::Event(Event::ToolEnd { id: "c1".into() });
+        host.until(|outs| outs.contains(&done)).await;
+        let before = host.outs.lock().unwrap().len();
+        session.resend_stream();
+        host.until(|outs| outs.len() > before).await;
+        assert_eq!(host.outs.lock().unwrap()[before..], [done]);
+        host.settled(1).await;
+    }
+
+    #[tokio::test]
     async fn a_run_stopped_while_a_tool_runs_closes_its_turn() {
         let dir = tempfile::tempdir().unwrap();
         let script = Script::new(vec![Step::Say(vec![bash("c1", "sleep 30")]), Step::Say(vec![text("fresh")])]);
