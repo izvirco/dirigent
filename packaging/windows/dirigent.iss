@@ -11,6 +11,7 @@
   #define PathCommand "dirigent-nightly"
   #define DataDirName "dirigent-nightly"
   #define Icon "dirigent_nightly.ico"
+  #define AppUserModelId "dev.sebba.dirigent-nightly"
 #else
   #define Id "{{62E36A4A-63C4-495C-8340-00B3023A0729}"
   #define Name "Dirigent"
@@ -18,6 +19,7 @@
   #define PathCommand "dirigent"
   #define DataDirName "dirigent"
   #define Icon "dirigent.ico"
+  #define AppUserModelId "dev.sebba.dirigent"
 #endif
 
 [Setup]
@@ -84,6 +86,9 @@ Root: HKA; Subkey: "Software\Classes\Drive\shell\{#ShellKey}\command"; ValueType
 
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "{#Name} Service"; ValueData: """{app}\dirigent_service.exe"""; Flags: uninsdeletevalue; Tasks: service
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "{#Name} Service"; Flags: deletevalue; Tasks: not service
+
+; gpui writes this key, with the app's first notification.
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\{#AppUserModelId}"; ValueType: none; Flags: dontcreatekey uninsdeletekey
 
 [Run]
 ; MUST KILL: rearchitecture: StartsService's line must stay above the desktop's -> a desktop that yields to a service started after it

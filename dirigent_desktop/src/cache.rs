@@ -1,7 +1,7 @@
 use crate::input::Content;
 use crate::outbox::Change;
 use anyhow::Result;
-use dirigent_protocol::transcript::Entry;
+use dirigent_protocol::transcript::{Assistant, Body, Entry};
 use dirigent_protocol::{ModelInfo, Project, ThreadSummary};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -274,6 +274,17 @@ impl Cache {
         let mut stmt = self.conn.prepare("SELECT json FROM transcript WHERE host = ?1 AND thread_id = ?2 ORDER BY seq")?;
         let rows = stmt.query_map(params![host, thread_id], |r| r.get::<_, String>(0))?;
         Ok(rows.filter_map(|r| r.ok()).filter_map(|s| serde_json::from_str(&s).ok()).collect())
+    }
+
+    pub fn last_reply(&self, host: &str, thread_id: &str) -> Option<(i64, Assistant)> {
+        let last = "SELECT json FROM transcript WHERE host = ?1 AND thread_id = ?2 AND json_extract(json, '$.body.type') = 'assistant'
+                    ORDER BY seq DESC LIMIT 1";
+        let json: String = self.conn.query_row(last, params![host, thread_id], |r| r.get(0)).ok()?;
+        let entry: Entry = serde_json::from_str(&json).ok()?;
+        match entry.body {
+            Body::Assistant(reply) => Some((entry.at, reply)),
+            _ => None,
+        }
     }
 
     /// Replaces the cached entries after `after` (from the first, without it) up to the last of
@@ -654,6 +665,31 @@ mod tests {
         assert_eq!(ids(&cache), ["e0", "h1", "e2"], "only those after `after`, up to the last");
         cache.set_entries("h", "t", Some(2), &[]).unwrap();
         assert_eq!(ids(&cache), ["e0", "h1", "e2"]);
+    }
+
+    #[test]
+    fn last_reply_is_found_behind_what_came_after_it() {
+        use dirigent_protocol::transcript::{Api, Notice, Stop};
+        let cache = Cache::in_memory().unwrap();
+        let entry = |seq, body| Entry { seq, id: format!("e{seq}"), parent_id: None, at: 10 + seq as i64, body };
+        let reply = |stop| Assistant {
+            content: vec![],
+            model: "m".into(),
+            provider: String::new(),
+            api: Api::Anthropic,
+            effort: None,
+            usage: Default::default(),
+            stop,
+            error: None,
+            duration_ms: 0,
+        };
+        cache.add_entry("h", "t", &entry(0, Body::User { content: vec![] })).unwrap();
+        assert_eq!(cache.last_reply("h", "t"), None);
+        cache.add_entry("h", "t", &entry(1, Body::Assistant(reply(Stop::ToolUse)))).unwrap();
+        cache.add_entry("h", "t", &entry(2, Body::Assistant(reply(Stop::Aborted)))).unwrap();
+        cache.add_entry("h", "t", &entry(3, Body::Notice(Notice::Info { text: "a job ended".into() }))).unwrap();
+        assert_eq!(cache.last_reply("h", "t"), Some((12, reply(Stop::Aborted))));
+        assert_eq!(cache.last_reply("h", "other"), None);
     }
 
     #[test]

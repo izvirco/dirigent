@@ -1,8 +1,10 @@
 use crate::ambient::{Pattern, Reach};
+use crate::notifications::{Channel, Kind};
 use crate::theme::Fonts;
 use anyhow::{Context, Result};
 use dirigent_protocol::TitleGen;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
@@ -32,6 +34,7 @@ pub struct Config {
     pub theme: String,
     pub fonts: FontConfig,
     pub background: BackgroundConfig,
+    pub notifications: NotificationsConfig,
     pub title: TitleGen,
     pub tools: ToolsConfig,
     pub compaction: CompactionConfig,
@@ -42,6 +45,38 @@ pub struct Config {
 pub struct BackgroundConfig {
     pub pattern: Pattern,
     pub reach: Reach,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsConfig {
+    icon: BTreeSet<Kind>,
+    system: BTreeSet<Kind>,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self { icon: BTreeSet::from([Kind::Question]), system: BTreeSet::new() }
+    }
+}
+
+impl NotificationsConfig {
+    pub fn has(&self, channel: Channel, kind: Kind) -> bool {
+        match channel {
+            Channel::Icon => self.icon.contains(&kind),
+            Channel::System => self.system.contains(&kind),
+        }
+    }
+
+    pub fn toggle(&mut self, channel: Channel, kind: Kind) {
+        let kinds = match channel {
+            Channel::Icon => &mut self.icon,
+            Channel::System => &mut self.system,
+        };
+        if !kinds.remove(&kind) {
+            kinds.insert(kind);
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -113,6 +148,7 @@ impl Default for Config {
             theme: crate::theme::DEFAULT.to_owned(),
             fonts: FontConfig::default(),
             background: BackgroundConfig::default(),
+            notifications: NotificationsConfig::default(),
             title: TitleGen { model: "claude-haiku-5-5".into(), reasoning: "low".into(), prompt: DEFAULT_TITLE_PROMPT.into() },
             tools: ToolsConfig::default(),
             compaction: CompactionConfig::default(),
@@ -301,6 +337,17 @@ mod tests {
         assert!(c.background.pattern == Pattern::Halftone && c.background.reach == Reach::Full);
         let c: Config = toml::from_str("[background]\npattern = \"spring\"\nreach = \"edge\"\n").unwrap();
         assert!(c.background.pattern == Pattern::Spring && c.background.reach == Reach::Edge);
+        let on = |c: &Config| {
+            let all =
+                [Channel::Icon, Channel::System].into_iter().flat_map(|c| [Kind::Question, Kind::Finished, Kind::Message].map(|k| (c, k)));
+            all.filter(|(channel, kind)| c.notifications.has(*channel, *kind)).collect::<Vec<_>>()
+        };
+        assert_eq!(on(&c), [(Channel::Icon, Kind::Question)]);
+        let mut c: Config = toml::from_str("[notifications]\nicon = []\nsystem = [\"question\", \"finished\"]\n").unwrap();
+        assert_eq!(on(&c), [(Channel::System, Kind::Question), (Channel::System, Kind::Finished)]);
+        c.notifications.toggle(Channel::System, Kind::Question);
+        c.notifications.toggle(Channel::Icon, Kind::Message);
+        assert_eq!(on(&c), [(Channel::Icon, Kind::Message), (Channel::System, Kind::Finished)]);
         let c: Config = toml::from_str("[tools]\nask_user = false\nbash_background = false\ncomputer = false\n").unwrap();
         assert_eq!(c.switches(), ["async_bash", "dirigent", "codemode", "server_compaction"]);
         let c: Config = toml::from_str("[tools]\nasync_bash = false\ncodemode = false\n[compaction]\nserver = false\n").unwrap();

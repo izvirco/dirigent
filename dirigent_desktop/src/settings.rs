@@ -20,6 +20,7 @@ const NAV_W: f32 = 180.;
 pub enum Tab {
     #[default]
     General,
+    Notifications,
     Proxy,
     Titles,
     Agent,
@@ -29,11 +30,12 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 7] = [Tab::General, Tab::Proxy, Tab::Titles, Tab::Agent, Tab::Mcp, Tab::Hosts, Tab::Forge];
+    const ALL: [Tab; 8] = [Tab::General, Tab::Notifications, Tab::Proxy, Tab::Titles, Tab::Agent, Tab::Mcp, Tab::Hosts, Tab::Forge];
 
     fn label(self) -> &'static str {
         match self {
             Tab::General => "General",
+            Tab::Notifications => "Notifications",
             Tab::Proxy => "Proxy",
             Tab::Titles => "Thread titles",
             Tab::Agent => "Agent",
@@ -131,6 +133,7 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
         .children(Tab::ALL.map(|tab| nav_item(tab, tab == open, cx)));
     let sections = match open {
         Tab::General => vec![appearance(this, cx), saved_to(&config::path())],
+        Tab::Notifications => crate::notifications::render(this, cx),
         Tab::Proxy => crate::proxy::render(this, cx),
         Tab::Titles => vec![titles(this, cx), saved_to(&config::path())],
         Tab::Agent => vec![tools(this, cx), compaction(this, cx), saved_to(&config::path())],

@@ -138,6 +138,16 @@ scripts/ui.sh log 400 | grep 'bench scroll'
   The session's dirs and port are the script's either way. A nightly's own dirs (`packaging/README.md`) only show
   without `--data-dir`: start the binary by hand with `HOME`, `XDG_DATA_HOME` and `XDG_CONFIG_HOME` in a temp
   dir, and with `DIRIGENT_PORT=<a free port> DIRIGENT_BIND=127.0.0.1`: its default port, 7776, is Seb's nightly.
+- **Notifications** (Settings › Notifications): a private screen's apps are on the user's session bus, so its
+  notifications would show on the desktop. Give it a bus of its own (`nixpkgs#dbus`):
+  `dbus-daemon --session --fork --print-address`. Then `mako` (`nixpkgs#mako`) on the private screen and
+  `scripts/ui.sh start`, both with that address as `DBUS_SESSION_BUS_ADDRESS`. `makoctl list` has what was sent,
+  `makoctl invoke -n <id> <action>` presses a button.
+  - Dirigent must be out of focus: open `foot` and focus it. To test it in focus, hold a keyboard
+    (`scripts/ui.sh run wtype -s 60000 -k Shift_L &`): without one, no window of a private screen has the focus.
+  - The taskbar icon needs X11: `Xvfb`, `openbox` and the binary started by hand with the session's `--data-dir` and
+    `--config-dir`, without `WAYLAND_DISPLAY`. `xprop WM_HINTS` then says `urgency`.
+  - Windows and macOS are untried.
 - **The changelog modal**: lower `kv.last_version` in `data/desktop.db` and `start`. Esc closes it.
 - **Window placement** (`kv.window`, `placement.rs`): a tiled window fills the screen whatever it asks for, so
   float it, for as long as the screen lives: `scripts/ui.sh run swaymsg 'for_window [app_id="^dirigent"] floating enable'`.

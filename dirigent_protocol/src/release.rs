@@ -29,6 +29,10 @@ pub fn app() -> &'static str {
     if nightly() { "dirigent-nightly" } else { "dirigent" }
 }
 
+pub fn title() -> &'static str {
+    if nightly() { "Dirigent Nightly" } else { "Dirigent" }
+}
+
 /// A channel's current release for one platform. `dirigent_api publish` writes it to the
 /// bucket's `channels/{channel}/{platform}.json` and the api serves it as is.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
