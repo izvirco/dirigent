@@ -90,7 +90,9 @@ d=$(mktemp -d) && curl -fsSL https://dirigent.sebba.dev/api/v0/download/stable/m
 ```
 
 There's no `.app` yet: it starts from a terminal (`dirigent`), and quits with it. Nor a Cua Driver (computer use,
-below): macOS gives screen and accessibility access to a signed app, which nothing in the tarball is.
+below): macOS gives screen and accessibility access to a signed app, which nothing in the tarball is. Notifications go
+through `osascript`, since macOS takes them only from an app bundle: they have no buttons, and a click doesn't open the
+thread.
 
 `install.sh --headless` makes a Mac a remote host as it does a Linux machine, with launchd in systemd's place: the
 LaunchAgent `~/Library/LaunchAgents/dev.sebba.dirigent.plist` starts the service through the user's login shell
@@ -126,6 +128,7 @@ above holds for it with these names in the place of the stable ones:
 | systemd user unit        | `dirigent.service`                              | `dirigent-nightly.service`                     |
 | LaunchAgent              | `dev.sebba.dirigent`                            | `dev.sebba.dirigent-nightly`                   |
 | Windows `Run` value      | `Dirigent Service`                              | `Dirigent Nightly Service`                     |
+| Windows AppUserModelID   | `dev.sebba.dirigent`                            | `dev.sebba.dirigent-nightly`                   |
 | app menu entry           | `dirigent.desktop`, Dirigent                    | `dirigent-nightly.desktop`, Dirigent Nightly   |
 | window class and title   | `dirigent`, Dirigent                            | `dirigent-nightly`, Dirigent Nightly           |
 | install (Windows)        | `…\Programs\Dirigent`, its own `AppId`          | `…\Programs\Dirigent Nightly`, its own `AppId` |

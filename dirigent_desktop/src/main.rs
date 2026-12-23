@@ -25,6 +25,7 @@ mod mcp;
 mod menu;
 mod modal;
 mod net;
+mod notifications;
 mod onboarding;
 mod orchestra;
 mod outbox;
@@ -150,7 +151,7 @@ fn start(open: Option<String>, launches: Option<futures::channel::mpsc::Unbounde
                 window_background,
                 app_id: Some(release::app().into()),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(if release::nightly() { "Dirigent Nightly" } else { "Dirigent" }.into()),
+                    title: Some(release::title().into()),
                     appears_transparent: titlebar::CUSTOM,
                     ..Default::default()
                 }),

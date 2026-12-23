@@ -14,6 +14,7 @@
 - Windows and Linux installs ship Cua Driver 0.83.0. On Windows, typing over a selection no longer types the text twice, and Chrome and Electron windows scroll in the background. On Linux the driver also needs `libXtst`. A desktop has it, and a headless remote host may need it installed for computer use (`libxtst6` on Debian and Ubuntu) ([#285])
 - Right-click a thread in the inbox, the workpool or a project's list for the menu its sidebar card has: rename it, regenerate its title, copy its link or ID ([#287])
 - LaTeX formulas in messages show as math: `$…$` and `\(…\)` in the line, `$$…$$` and `\[…\]` on their own. Copying one gives its source ([#282])
+- Settings › Notifications: while Dirigent isn't in focus, it can flash its taskbar icon or send a system notification when an agent asks you something, a thread finishes, or something goes wrong. A click on the notification opens the thread, and a finished one can be archived, snoozed or pinned from there (not on macOS). Only the icon, for questions, is on by default. On Wayland there are notifications but no flashing icon ([#288])
 
 [#267]: https://forge.sebba.dev/izvir/dirigent/changes/267
 [#271]: https://forge.sebba.dev/izvir/dirigent/changes/271
@@ -27,6 +28,7 @@
 [#285]: https://forge.sebba.dev/izvir/dirigent/changes/285
 [#286]: https://forge.sebba.dev/izvir/dirigent/changes/286
 [#287]: https://forge.sebba.dev/izvir/dirigent/changes/287
+[#288]: https://forge.sebba.dev/izvir/dirigent/changes/288
 [#289]: https://forge.sebba.dev/izvir/dirigent/changes/289
 
 ## 0.0.12

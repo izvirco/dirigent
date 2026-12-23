@@ -14,7 +14,7 @@ use crate::select::{Doc, OpenAppLink, Selection};
 use crate::theme::{self, Status, text, u};
 use crate::view::{self, Echo, Item, Streaming, Timeline};
 use crate::{account, leaderboard, lists, menu, onboarding, ruler, sidebar, thread, titlebar, usage};
-use crate::{changelog, config, hosts, images, instance, link_menu, perf, settings, toasts, update, visual};
+use crate::{changelog, config, hosts, images, instance, link_menu, notifications, perf, settings, toasts, update, visual};
 use base64::Engine;
 use dirigent_protocol::transcript::{Body, Entry, Event, Notice, text_of};
 use dirigent_protocol::{
@@ -444,7 +444,7 @@ pub struct Dirigent {
     pub modal: Option<Modal>,
     pub onboarding: Option<onboarding::State>,
     pub menu: Option<Menu>,
-    menu_dismissed: bool,
+    pub(crate) menu_dismissed: bool,
     pub caption_press: bool,
     pub sidebar_width: f32,
     pub sidebar_hidden: bool,
@@ -478,6 +478,7 @@ pub struct Dirigent {
     pub effort: Option<String>,
     pub presets: Vec<Preset>,
     pub toasts: toasts::Toasts,
+    pub notified: HashSet<gpui::SharedString>,
     pub copied: Option<ElementId>,
     pub config: config::Config,
     pub fonts: theme::Fonts,
@@ -513,7 +514,7 @@ pub struct Dirigent {
     pub(crate) cache: Arc<Mutex<Cache>>,
     next_id: u64,
     focus_handle: FocusHandle,
-    window: AnyWindowHandle,
+    pub(crate) window: AnyWindowHandle,
 }
 
 impl Dirigent {
@@ -666,6 +667,7 @@ impl Dirigent {
             effort,
             presets,
             toasts: toasts::Toasts::default(),
+            notified: HashSet::new(),
             copied: None,
             config,
             fonts,
@@ -718,6 +720,7 @@ impl Dirigent {
             drive_bench(cx.weak_entity(), window);
         }
         update::start(cx);
+        notifications::listen(window, cx);
         if let Some(e) = hosts_error {
             this.toast(e, cx);
         }
@@ -1225,6 +1228,7 @@ impl Dirigent {
                     self.save_outbox(&host);
                     self.send_changes(&host);
                 }
+                self.announce_listing(&host, cx);
                 self.request_sidebar_vcs(&host, &ran);
                 if !was_running && self.is_running() && self.menu == Some(Menu::Base) {
                     self.close_menu(cx);
@@ -2001,7 +2005,7 @@ impl Dirigent {
     }
 
     fn on_launch(&mut self, launch: instance::Launch, cx: &mut Context<Self>) {
-        self.window.update(cx, |_, window, _| window.activate_window()).ok();
+        self.bring_forward(cx);
         if let Some(path) = launch.open {
             self.open_folder = Some(OpenFolder { path, request: None });
             self.resume_open_folder(cx);
@@ -2271,7 +2275,7 @@ impl Dirigent {
         }
     }
 
-    fn edit_config(&mut self, f: impl FnOnce(&mut config::Config), cx: &mut Context<Self>) {
+    pub(crate) fn edit_config(&mut self, f: impl FnOnce(&mut config::Config), cx: &mut Context<Self>) {
         let mut c = self.config.clone();
         f(&mut c);
         self.menu = None;
@@ -4341,6 +4345,7 @@ fn host_state(cache: &Cache, name: &str, host: &hosts::Host) -> HostState {
         outbox: Outbox::new(cache.outbox(name)),
         proxy_update: None,
         update: Default::default(),
+        last_listing: None,
     };
     state.outbox.apply(&mut state.projects, &mut state.threads);
     state

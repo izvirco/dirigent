@@ -1,6 +1,7 @@
 use crate::app::{Dirigent, Menu, now_ms};
 use crate::icons::icon;
 use crate::menu::{self, ROW_H, Side};
+use crate::notifications::Kind;
 use crate::theme::{self, text, u};
 use gpui::{AnyElement, Context, Div, ElementId, div, prelude::*, rgba};
 use std::time::Duration;
@@ -81,6 +82,7 @@ impl Dirigent {
 
     fn push_toast(&mut self, text: String, thread: Option<ThreadRef>, cx: &mut Context<Self>) {
         tracing::info!("toast: {text}");
+        self.announce(Kind::Message, thread.clone(), &text, cx);
         self.toasts.push(text, thread, now_ms());
         self.toasts.unseen = self.menu != Some(Menu::Toasts);
         cx.notify();
