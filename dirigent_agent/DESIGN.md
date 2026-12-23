@@ -50,7 +50,8 @@ either: `examples/run.rs` is a session with a printer for a host, the tests scri
 Host (service)                          dirigent_agent
   ensure_loaded ───────────────► Agent::load(thread: id, cwd, entries, model, effort, tools)
   prompt ──────────────────────► Session::prompt(text, images, mode, …)
-                                   run: loop {
+                                   the message in → Out::Entry
+                                   run: wait for the project's nix dev shell, then loop {
                                      steers / notices in  → Out::Entry
                                      compact if the context is near the window (Claude: as it answers)
                                      llm.stream(request) → Out::Event (deltas) → Out::Entry (the reply)

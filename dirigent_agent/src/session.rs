@@ -302,11 +302,9 @@ impl Session {
         self.specs(true).into_iter().filter(|spec| !(scripts && spec.deferred)).collect()
     }
 
-    async fn ready(&self) -> Result<()> {
+    pub(crate) async fn shell_ready(&self) {
         let mut ready = self.ready.subscribe();
         let _ = ready.wait_for(|ready| *ready).await;
-        ensure!(!self.unloaded.load(Ordering::Relaxed), "the thread was unloaded");
-        Ok(())
     }
 
     pub(crate) fn append(&self, state: &mut State, body: Body) -> Entry {
@@ -326,7 +324,6 @@ impl Session {
     /// isn't served, the thread runs and can't be edited), and why.
     pub async fn prompt(self: &Arc<Self>, prompt: Prompt) -> Result<()> {
         let _on_its_way = Counted::new(&self.prompts);
-        self.ready().await?;
         *self.active.lock().unwrap() = std::time::Instant::now();
         let model = prompt.model.clone().or_else(|| self.state.lock().unwrap().model.clone()).ok_or_else(|| anyhow!("no model picked"))?;
         self.llm.model(&model).await?;
@@ -377,8 +374,7 @@ impl Session {
 
     /// Tell the model something nobody typed: queued for the run in progress (after its
     /// current tool calls, or `WhenIdle` once it would stop), else it starts a run.
-    pub async fn notify(self: &Arc<Self>, notice: Notice, when: Notify) -> Result<()> {
-        self.ready().await?;
+    pub fn notify(self: &Arc<Self>, notice: Notice, when: Notify) -> Result<()> {
         ensure!(self.state.lock().unwrap().model.is_some(), "the thread has no model yet");
         ensure!(self.deliver(notice, when), "the thread was unloaded");
         Ok(())
@@ -406,7 +402,7 @@ impl Session {
 
     /// The user's answers to an `ask_user` call (one list per question, the picked options
     /// and / or typed text), or `None` when they dismissed it: tell the model.
-    pub async fn answer(self: &Arc<Self>, ask: Ask, answers: Option<Vec<Vec<String>>>) -> Result<()> {
+    pub fn answer(self: &Arc<Self>, ask: Ask, answers: Option<Vec<Vec<String>>>) -> Result<()> {
         let text = match &answers {
             Some(answers) => {
                 let lines: Vec<String> = ask
@@ -422,7 +418,7 @@ impl Session {
             }
             None => format!("The user dismissed ask {} without answering.", ask.id),
         };
-        self.notify(Notice::Answer { text, ask_id: ask.id, questions: ask.questions, answers }, Notify::Asap).await
+        self.notify(Notice::Answer { text, ask_id: ask.id, questions: ask.questions, answers }, Notify::Asap)
     }
 
     /// The user stopped the run. The jobs the model waits on go with it: left running, the
@@ -516,12 +512,7 @@ impl Session {
                 run.cancel();
             }
         }
-        if now {
-            self.jobs.kill_now()
-        } else {
-            self.jobs.kill(false)
-        }
-        self.ready.send_replace(true);
+        if now { self.jobs.kill_now() } else { self.jobs.kill(false) }
     }
 
     pub(crate) async fn close(&self) {
@@ -529,9 +520,8 @@ impl Session {
         self.computer.close_all(&self.mcp).await;
     }
 
-    /// Whether the session does anything that unloading would end: a run, jobs, or a
-    /// message on its way to the model (a prompt being taken in, or anything that waits
-    /// for the session to get ready).
+    /// Whether the session has to stay loaded: it has a run, jobs or a message on its way to
+    /// the model, or is still capturing the project's dev shell.
     pub fn busy(&self) -> bool {
         let taking_in = *self.prompts.borrow() > 0 || !*self.ready.borrow();
         taking_in || self.state.lock().unwrap().run.is_some() || self.jobs.running() != (0, 0)
@@ -915,6 +905,46 @@ mod tests {
             host.settled(1).await;
             assert_eq!(host.transcript(), ["user: again", "assistant: fresh"]);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_message_is_in_the_thread_before_the_dev_shell_its_run_waits_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = Script::new(vec![Step::Say(vec![text("done")])]);
+        let (host, session) = session(dir.path(), script.clone());
+        session.ready.send_replace(false);
+        session.prompt(prompt("go")).await.unwrap();
+        session.prompt(Prompt { mode: Some(PromptMode::Steer), ..prompt("this way") }).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(host.transcript(), ["user: go"]);
+        assert!(script.requests.lock().unwrap().is_empty());
+        session.ready.send_replace(true);
+        host.settled(1).await;
+        assert_eq!(host.transcript(), ["user: go", "user: this way", "assistant: done"]);
+    }
+
+    #[tokio::test]
+    async fn a_run_can_be_stopped_while_it_waits_for_the_dev_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, session) = session(dir.path(), Script::new(vec![]));
+        session.ready.send_replace(false);
+        session.prompt(prompt("go")).await.unwrap();
+        session.abort();
+        host.settled(1).await;
+        assert_eq!(host.transcript(), ["user: go", "assistant: [aborted]"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_waits_for_the_dev_shell_ends_with_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = Script::new(vec![Step::Say(vec![text("done")])]);
+        let (_, session) = session(dir.path(), script.clone());
+        session.ready.send_replace(false);
+        session.prompt(prompt("go")).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        session.unload();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(script.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
