@@ -10,7 +10,7 @@ pub enum Item {
     Work(Work),
     Assistant(String),
     Error(String),
-    Compaction,
+    Compaction { summary: String },
     Notice(String),
     Child { thread_id: String, text: String },
 }
@@ -234,7 +234,7 @@ impl Timeline {
             Body::Assistant(a) => Some(self.push_assistant(a, entry.at, miss)),
             Body::ToolResult(r) => self.push_result(r, entry.at),
             Body::Notice(notice) => Some(self.push_notice(notice, entry.at)),
-            Body::Compaction { .. } => Some(self.cut(Item::Compaction, entry.at)),
+            Body::Compaction { summary, .. } => Some(self.cut(Item::Compaction { summary: summary.clone() }, entry.at)),
             Body::CompactionFailed { error } => Some(self.cut(Item::Error(error.clone()), entry.at)),
             Body::Store { .. } => None,
             Body::Unknown => Some(self.add(Item::Notice("an entry this version of dirigent doesn't know".into()))),
@@ -373,6 +373,10 @@ impl Timeline {
         }
     }
 
+    pub fn latest_work(&self) -> Option<usize> {
+        self.items.iter().rposition(|i| matches!(i, Item::Work(_)))
+    }
+
     pub fn begins_work(&self, event: &Event) -> bool {
         self.open_work().is_none() && *event == Event::MessageStart
     }
@@ -381,7 +385,7 @@ impl Timeline {
         let prompted = self.items.iter().rev().find_map(|i| match i {
             Item::User { at, .. } => Some(Some(*at).filter(|a| *a > 0)),
             Item::Notice(_) | Item::Child { .. } => None,
-            Item::Work(_) | Item::Assistant(_) | Item::Error(_) | Item::Compaction => Some(None),
+            Item::Work(_) | Item::Assistant(_) | Item::Error(_) | Item::Compaction { .. } => Some(None),
         });
         prompted.flatten()
     }
@@ -701,7 +705,7 @@ mod tests {
         entry(
             0,
             Body::Compaction {
-                summary: "..".into(),
+                summary: "so far".into(),
                 first_kept: String::new(),
                 tokens_before: 0,
                 model: "m".into(),
@@ -901,7 +905,9 @@ mod tests {
             a.duration_ms = 10;
         }
         let failed = entry(0, Body::CompactionFailed { error: "Compaction failed: 529".into() });
-        for (cut, item) in [(compaction(), Item::Compaction), (failed, Item::Error("Compaction failed: 529".into()))] {
+        for (cut, item) in
+            [(compaction(), Item::Compaction { summary: "so far".into() }), (failed, Item::Error("Compaction failed: 529".into()))]
+        {
             let run = [user(1, "go"), assistant(20, Stop::ToolUse, vec![call("c", "bash", json!({}))]), result(25, "c", vec![], false)];
             let mut t = Timeline::from_entries(&run);
             assert_eq!(t.push(&Entry { at: 30, ..cut }), Some(1));
@@ -1161,7 +1167,7 @@ mod tests {
         ];
         let t = Timeline::from_entries(&entries);
         assert_eq!(t.items[1], Item::Assistant("yo".into()));
-        assert_eq!(t.items[2], Item::Compaction);
+        assert_eq!(t.items[2], Item::Compaction { summary: "so far".into() });
         assert_eq!(t.items[3], Item::Error("Compaction failed: 529".into()));
         assert!(matches!(&t.items[4], Item::Notice(_)));
         assert_eq!(t.items.len(), 5);

@@ -281,7 +281,7 @@ fn marks(t: &OpenThread) -> Vec<Mark> {
             let kind = match i {
                 Item::User { .. } => Kind::User,
                 Item::Assistant(_) => Kind::Assistant,
-                Item::Compaction => Kind::Compaction,
+                Item::Compaction { .. } => Kind::Compaction,
                 _ => return None,
             };
             Some(Mark { item, kind, pinned: t.is_pinned(item) })
