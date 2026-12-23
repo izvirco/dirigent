@@ -17,9 +17,8 @@ use dirigent_protocol::visuals::WIDTH;
 use dirigent_protocol::{PromptMode, Setup, ThreadSummary};
 use dirigent_service::vcs::default_base;
 use gpui::{
-    Anchor, Animation, AnimationExt, AnyElement, Bounds, ClipboardItem, Context, Div, ElementId, Focusable, FontWeight, MouseButton,
-    MouseDownEvent, ObjectFit, Pixels, SharedString, Stateful, Window, anchored, canvas, deferred, div, img, list, point, prelude::*, px,
-    relative, rgba,
+    Anchor, Animation, AnimationExt, AnyElement, Bounds, Context, Div, ElementId, Focusable, FontWeight, MouseButton, MouseDownEvent,
+    ObjectFit, Pixels, SharedString, Stateful, Window, anchored, canvas, deferred, div, img, list, point, prelude::*, px, relative, rgba,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -641,12 +640,6 @@ fn workspace_chip(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElem
                         let dirty = this.vcs_of(&host, w).is_some_and(|v| v.dirty);
                         let (h, i) = (host.clone(), id.clone());
                         let (h2, i2) = (host.clone(), id.clone());
-                        let path = w.clone();
-                        let copy_path = move |this: &mut Dirigent, cx: &mut Context<Dirigent>| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-                            this.menu = None;
-                            this.toast("Path copied", cx);
-                        };
                         let remove = format!("Back to project, remove the {kind}");
                         let detach = "Back to project, keep it on disk";
                         let header = match (running, dirty) {
@@ -655,7 +648,7 @@ fn workspace_chip(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElem
                             (false, false) => "The workspace is clean.",
                         };
                         let mut items =
-                            vec![menu::header(header), menu::item("ws-copy", "Copy path", "", false, copy_path, cx), menu::separator()];
+                            vec![menu::header(header), link_menu::copy("ws-copy", "Copy path", w.clone(), cx), menu::separator()];
                         match running {
                             true => items.extend([menu::disabled("ws-rm", remove), menu::disabled("ws-detach", detach)]),
                             false => items.extend([
