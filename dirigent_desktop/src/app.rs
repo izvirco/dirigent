@@ -210,6 +210,20 @@ impl OpenThread {
         self.timeline.push(&self.entries[self.entries.len() - 1])
     }
 
+    fn take(&mut self, entry: Entry) -> (Option<usize>, Option<usize>) {
+        let latest_before = self.timeline.latest_work();
+        let changed = self.fold(entry);
+        let latest = self.timeline.latest_work();
+        if latest == latest_before {
+            return (changed, None);
+        }
+        if self.log == Some(thread::TAIL) {
+            self.log = latest;
+        }
+        let log_moves_to = latest.filter(|_| self.log.is_some() && self.log == latest_before);
+        (changed, log_moves_to)
+    }
+
     pub fn typed_message(&self, ix: usize) -> Option<&Entry> {
         if !matches!(self.timeline.items.get(ix), Some(Item::User { .. })) {
             return None;
@@ -1500,11 +1514,8 @@ impl Dirigent {
             return;
         }
         let n = t.timeline.items.len();
-        let changed = t.fold(entry);
+        let (changed, log_moves_to) = t.take(entry);
         let m = t.timeline.items.len();
-        if t.log == Some(thread::TAIL) {
-            t.log = Some(t.timeline.open_work().unwrap_or(thread::TAIL));
-        }
         if m > n {
             t.list.splice(n..n, m - n);
         } else if m < n {
@@ -1517,6 +1528,9 @@ impl Dirigent {
         t.list.remeasure_items(m..m + 1);
         if t.log.is_some() {
             t.log_list.remeasure();
+        }
+        if let Some(key) = log_moves_to {
+            self.show_log(key);
         }
         self.end_stale_edit(cx);
         self.fetch_blobs();
@@ -2593,7 +2607,7 @@ impl Dirigent {
         match t.timeline.open_work() {
             Some(i) => Some(i),
             None if self.is_running() => Some(thread::TAIL),
-            None => t.timeline.items.iter().rposition(|i| matches!(i, Item::Work(_))),
+            None => t.timeline.latest_work(),
         }
     }
 
@@ -3582,6 +3596,9 @@ impl Dirigent {
         if t.log.is_some() {
             t.log_list.remeasure();
         }
+        if t.log == Some(thread::TAIL) {
+            self.show_latest_log();
+        }
     }
 
     fn clear_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4231,6 +4248,9 @@ impl Dirigent {
             }
             if t.log == Some(key.0) {
                 t.log_list.remeasure_items(key.1..key.1 + 1);
+            } else if matches!(t.timeline.items.get(key.0), Some(Item::Compaction { .. })) {
+                t.list.pause_following_tail();
+                t.list.remeasure_items(key.0..key.0 + 1);
             }
             self.fetch_blobs();
             self.focus_composer(cx);
@@ -4743,6 +4763,61 @@ mod tests {
         t.fold(user(5, "u3", None, "yo"));
         assert!(t.rewound.is_none());
         assert_eq!(texts(&t), ["yo"]);
+    }
+
+    #[test]
+    fn the_log_moves_past_a_compaction_unless_it_shows_an_older_work() {
+        let calls_a_tool = |seq, id: &str, parent| {
+            let mut e = reply(seq, id, parent, "");
+            if let Body::Assistant(a) = &mut e.body {
+                a.content = vec![Block::ToolCall { id: id.into(), name: "bash".into(), input: Default::default() }];
+                a.stop = Stop::ToolUse;
+            }
+            e
+        };
+        let compaction = Body::Compaction {
+            summary: "so far".into(),
+            first_kept: String::new(),
+            tokens_before: 0,
+            model: "m".into(),
+            usage: Default::default(),
+        };
+        let before = vec![
+            user(0, "u1", None, "hi"),
+            calls_a_tool(1, "r1", Some("u1")),
+            reply(2, "r2", Some("r1"), "hello"),
+            user(3, "u2", Some("r2"), "and?"),
+            calls_a_tool(4, "r3", Some("u2")),
+        ];
+        let (older_work, open_work, work_after) = (1, 4, 6);
+        for (shown, moves_to) in [(Some(open_work), Some(work_after)), (Some(older_work), None), (None, None)] {
+            let mut t = OpenThread::new("h", "t", before.clone(), transcript_list());
+            assert_eq!(t.timeline.open_work(), Some(open_work));
+            t.log = shown;
+            assert_eq!(t.take(at(5, "c1", Some("r3"), compaction.clone())).1, None, "no work to move to yet");
+            assert_eq!(t.take(calls_a_tool(6, "r4", Some("c1"))).1, moves_to, "shown: {shown:?}");
+            assert_eq!(t.log, shown);
+        }
+    }
+
+    #[test]
+    fn a_log_that_waits_for_a_reply_becomes_the_log_of_its_work() {
+        let waiting = || {
+            let mut t = OpenThread::new("h", "t", vec![user(0, "u1", None, "hi")], transcript_list());
+            t.log = Some(thread::TAIL);
+            t
+        };
+        let mut thought_first = reply(1, "r1", Some("u1"), "hello");
+        if let Body::Assistant(a) = &mut thought_first.body {
+            a.content.insert(0, Block::Thinking { text: "hm".into(), signature: None, redacted: false });
+        }
+        let mut t = waiting();
+        assert_eq!(t.take(thought_first).1, None, "the log on screen is already this one");
+        assert_eq!(t.log, Some(1));
+
+        let mut t = waiting();
+        assert_eq!(t.take(reply(1, "r1", Some("u1"), "hello")).1, None);
+        assert_eq!(t.log, Some(thread::TAIL), "a reply without steps has no log");
     }
 
     #[test]

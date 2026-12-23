@@ -1440,7 +1440,7 @@ fn render_timeline_item(
             .text_color(rgba(theme::t().error))
             .child(keys.plain(text.clone()))
             .into_any(),
-        Item::Compaction => notice_line(keys.plain("context compacted".to_owned())),
+        Item::Compaction { summary } => compaction_block(summary, ix, t, fonts, keys, cx),
         Item::Notice(text) => notice_line(keys.plain(text.clone())),
         Item::Child { thread_id, text } => child_line(format!("child/{ix}"), &t.host, thread_id, text, cx),
     }
@@ -1472,6 +1472,32 @@ fn child_line(id: String, host: &str, thread_id: &str, text: &str, cx: &mut Cont
         .child(icon("corner-down-right", theme::t().fg_2).size(u(12.)))
         .child(text.to_owned())
         .into_any()
+}
+
+fn compaction_block(summary: &str, ix: usize, t: &OpenThread, fonts: &Fonts, keys: &mut Keys, cx: &mut Context<Dirigent>) -> AnyElement {
+    let key = (ix, 0);
+    let expanded = t.expanded.contains(&key);
+    let line = row(step_id(key.0, key.1))
+        .gap_1()
+        .text_size(text::sm())
+        .text_color(rgba(theme::t().fg_2))
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_expanded(key, cx)))
+        .child("context compacted")
+        .child(icon(if expanded { "chevron-down" } else { "chevron-right" }, theme::t().fg_2).size(u(12.)));
+    let body = expanded.then(|| {
+        div()
+            .my_1()
+            .px_3()
+            .py_2()
+            .rounded_md()
+            .bg(rgba(theme::t().raised))
+            .font_family(fonts.prose.clone())
+            .text_size(text::sm())
+            .line_height(u(19.))
+            .text_color(rgba(theme::t().fg_1))
+            .child(markdown::render(summary, &fonts.mono, keys, None, None, Some(&copy_code(t.copied.as_ref(), cx)), &[]))
+    });
+    div().w_full().flex().flex_col().child(line).children(body).into_any()
 }
 
 fn notice_line(text: impl IntoElement) -> AnyElement {
