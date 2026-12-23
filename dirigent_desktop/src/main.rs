@@ -20,6 +20,7 @@ mod link_menu;
 mod lists;
 mod login;
 mod markdown;
+mod math;
 mod mcp;
 mod menu;
 mod modal;

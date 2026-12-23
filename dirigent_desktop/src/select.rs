@@ -1,3 +1,4 @@
+use crate::math::Formula;
 use gpui::{
     App, Bounds, CursorStyle, ElementId, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId, MouseButton,
     MouseDownEvent, MouseUpEvent, PathBuilder, Pixels, Point, SharedString, StyledText, TextLayout, Window, WrappedLineLayout, point,
@@ -42,13 +43,20 @@ pub struct Pos {
     pub offset: usize,
 }
 
+pub struct PlacedFormula {
+    pub char_index: usize,
+    pub formula: Rc<Formula>,
+}
+
+pub type Formulas = Rc<[PlacedFormula]>;
+
 #[derive(Default)]
 struct State {
     anchor: Option<Range<Pos>>,
     head: Option<Pos>,
     dragging: bool,
     laid: Vec<(Key, TextLayout)>,
-    texts: BTreeMap<Key, SharedString>,
+    texts: BTreeMap<Key, (SharedString, Formulas)>,
     link: Option<SharedString>,
 }
 
@@ -144,7 +152,7 @@ impl Selection {
 
     #[cfg(test)]
     pub fn texts(&self) -> Vec<String> {
-        self.0.borrow().texts.values().map(|t| t.to_string()).collect()
+        self.0.borrow().texts.values().map(|(text, formulas)| with_sources(text, 0..text.len(), formulas)).collect()
     }
 
     pub fn text(&self, construct: impl FnOnce(&Range<Pos>)) -> String {
@@ -153,13 +161,20 @@ impl Selection {
         construct(&range);
         let s = self.0.borrow();
         let mut out = vec![];
-        for (key, text) in s.texts.range(range.start.key..=range.end.key) {
+        for (key, (text, formulas)) in s.texts.range(range.start.key..=range.end.key) {
             let a = if *key == range.start.key { range.start.offset } else { 0 };
             let b = if *key == range.end.key { range.end.offset } else { text.len() };
-            out.push(text.get(a.min(b)..b).unwrap_or(""));
+            out.push(with_sources(text, a.min(b)..b, formulas));
         }
         out.join("\n")
     }
+}
+
+fn with_sources(text: &str, range: Range<usize>, formulas: &Formulas) -> String {
+    let start = range.start;
+    let formula_at = |ix: usize| formulas.iter().find(|placed| placed.char_index == ix).map(|placed| placed.formula.source());
+    let chars = text.get(range).unwrap_or("").char_indices();
+    chars.map(|(ix, c)| formula_at(start + ix).unwrap_or_else(|| c.to_string())).collect()
 }
 
 fn index_at(layout: &TextLayout, p: Point<Pixels>) -> usize {
@@ -200,16 +215,16 @@ impl Keys {
         Self { sel: sel.clone(), next: Key { doc, item, seq: 0 } }
     }
 
-    pub fn styled(&mut self, text: StyledText, plain: SharedString) -> Block {
+    pub fn styled(&mut self, text: StyledText, plain: SharedString, formulas: Formulas) -> Block {
         let key = self.next;
         self.next.seq += 1;
-        self.sel.0.borrow_mut().texts.insert(key, plain.clone());
-        Block { sel: self.sel.clone(), key, text, plain, links: vec![] }
+        self.sel.0.borrow_mut().texts.insert(key, (plain.clone(), formulas.clone()));
+        Block { sel: self.sel.clone(), key, text, plain, formulas, links: vec![] }
     }
 
     pub fn plain(&mut self, text: impl Into<SharedString>) -> Block {
         let text = text.into();
-        self.styled(StyledText::new(text.clone()), text)
+        self.styled(StyledText::new(text.clone()), text, Rc::default())
     }
 }
 
@@ -218,6 +233,7 @@ pub struct Block {
     key: Key,
     text: StyledText,
     plain: SharedString,
+    formulas: Formulas,
     links: Vec<(Range<usize>, SharedString)>,
 }
 
@@ -229,6 +245,18 @@ impl Block {
     pub fn links(mut self, links: Vec<(Range<usize>, SharedString)>) -> Self {
         self.links = links;
         self
+    }
+}
+
+fn paint_formula(PlacedFormula { char_index, formula }: &PlacedFormula, layout: &TextLayout, window: &mut Window, cx: &App) {
+    let (bounds, lh) = (layout.bounds(), layout.line_height());
+    let Some(line) = layout.line_layout_for_index(*char_index) else { return };
+    let baseline = (lh - line.ascent() - line.descent()) / 2. + line.ascent();
+    let lines = layout.line_layouts();
+    let spacer = *char_index..char_index + formula.spacer_char().len_utf8();
+    for row in range_rows(lines.iter().map(|l| &**l), bounds.origin, lh, spacer) {
+        let max_width = (row.x1 - row.x0).min(bounds.size.width);
+        formula.paint(point(row.x0, row.y + baseline), max_width, line.font_size(), window, cx);
     }
 }
 
@@ -364,6 +392,9 @@ impl Element for Block {
             paint_selection(&range_rows(lines.iter().map(|l| &**l), bounds.origin, lh, range), lh, window);
         }
         let _ = layout.paint_foreground(window, cx);
+        for formula in self.formulas.iter() {
+            paint_formula(formula, &layout, window, cx);
+        }
     }
 }
 

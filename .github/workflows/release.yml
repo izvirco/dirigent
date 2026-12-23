@@ -59,8 +59,9 @@ jobs:
           cp target/release/dirigent_desktop.exe target/release/dirigent.exe target/release/dirigent_service.exe dist/
           packaging/cua-driver.sh dist
           mv dist/cua-driver-LICENSE.md dist/licenses/
-          # Lilex (embedded in dirigent_desktop.exe by dirigent_desktop/build.rs) is under the OFL,
-          # which goes along with it.
+          # Lilex and KaTeX's fonts (embedded in dirigent_desktop.exe by dirigent_desktop/build.rs and
+          # the ratex-katex-fonts crate) are under the OFL, which goes along with them.
+          cp dirigent_desktop/assets/KaTeX-OFL.txt dist/licenses/
           curl -fsSL -o dist/licenses/Lilex-OFL.txt https://raw.githubusercontent.com/mishamyrt/Lilex/2.700/OFL.txt
           echo "cc3bd94cf51f40137e353fc9ca0859d54ec07e59c2092270b64a0723f4b34011  dist/licenses/Lilex-OFL.txt" | sha256sum -c
 
@@ -127,6 +128,7 @@ jobs:
             *-nightly.*) touch dist/dirigent/nightly; cp dirigent_desktop/assets/dirigent_nightly.png dist/dirigent/dirigent.png ;;
             *) cp dirigent_desktop/assets/dirigent.png dist/dirigent/ ;;
           esac
+          cp dirigent_desktop/assets/KaTeX-OFL.txt dist/dirigent/licenses/
           curl -fsSL -o dist/dirigent/licenses/Lilex-OFL.txt https://raw.githubusercontent.com/mishamyrt/Lilex/2.700/OFL.txt
           echo "cc3bd94cf51f40137e353fc9ca0859d54ec07e59c2092270b64a0723f4b34011  dist/dirigent/licenses/Lilex-OFL.txt" | sha256sum -c
           tar -czf "dist/dirigent-$VERSION-linux-x86_64.tar.gz" -C dist dirigent
@@ -184,6 +186,7 @@ jobs:
           codesign --verify --strict dist/dirigent/dirigent dist/dirigent/dirigent_desktop dist/dirigent/dirigent_service
           cp packaging/linux/install.sh dist/dirigent/
           case "$VERSION" in *-nightly.*) touch dist/dirigent/nightly ;; esac
+          cp dirigent_desktop/assets/KaTeX-OFL.txt dist/dirigent/licenses/
           curl -fsSL -o dist/dirigent/licenses/Lilex-OFL.txt https://raw.githubusercontent.com/mishamyrt/Lilex/2.700/OFL.txt
           echo "cc3bd94cf51f40137e353fc9ca0859d54ec07e59c2092270b64a0723f4b34011  dist/dirigent/licenses/Lilex-OFL.txt" | shasum -a 256 -c
           # No AppleDouble (._*) files or extended attributes in the archive.

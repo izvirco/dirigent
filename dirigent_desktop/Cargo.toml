@@ -51,6 +51,12 @@ blitz-traits = "=0.3.0-beta.4"
 anyrender = "0.14"
 anyrender_vello_cpu = "0.18"
 parley = { version = "0.12", default-features = false }
+ratex-font = "0.1.16"
+ratex-katex-fonts = "0.1.16"
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-types = "0.1.16"
+ttf-parser = "0.25"
 
 [build-dependencies]
 sha2 = "0.11"
