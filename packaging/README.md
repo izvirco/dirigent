@@ -6,11 +6,11 @@
 into `%LOCALAPPDATA%\Programs\Dirigent`:
 
 ```
-dirigent_desktop.exe         the app, with Lilex, the icon and version info built in (build.rs)
+dirigent_desktop.exe         the app, with Lilex, KaTeX's fonts, the icon and version info built in (build.rs)
 dirigent.exe                 the command line (below), put on the user's PATH (a ticked installer task, applied again on each update; uninstalling takes it off)
 dirigent_service.exe         the service on its own, for a PC that is a remote host (below)
 cua-driver.exe               Cua Driver, which computer use runs (below)
-licenses\                    Lilex-OFL.txt, cua-driver-LICENSE.md
+licenses\                    Lilex-OFL.txt, KaTeX-OFL.txt, cua-driver-LICENSE.md
 ```
 
 plus a Start menu entry, an uninstaller and, unless unticked, "Open in Dirigent" on folders (Windows 11:
@@ -31,13 +31,13 @@ the running service. Written without a Windows machine: the task and a service's
 `dirigent-<version>-linux-x86_64.tar.gz` holds one directory, `dirigent/`:
 
 ```
-dirigent_desktop      the app, with Lilex built in (build.rs)
+dirigent_desktop      the app, with Lilex (build.rs) and KaTeX's fonts built in
 dirigent              the command line (below)
 dirigent_service      the service on its own, for a remote host (below)
 cua-driver            Cua Driver, which computer use runs (below)
 install.sh            linux/install.sh
 dirigent.png          the icon
-licenses/             Lilex-OFL.txt, cua-driver-LICENSE.md
+licenses/             Lilex-OFL.txt, KaTeX-OFL.txt, cua-driver-LICENSE.md
 ```
 
 Installing, on any distro, per user and without root:

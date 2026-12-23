@@ -13,6 +13,7 @@
 - Copying a link, a path or a thread ID from a menu no longer shows a notification ([#289])
 - Windows and Linux installs ship Cua Driver 0.83.0. On Windows, typing over a selection no longer types the text twice, and Chrome and Electron windows scroll in the background. On Linux the driver also needs `libXtst`. A desktop has it, and a headless remote host may need it installed for computer use (`libxtst6` on Debian and Ubuntu) ([#285])
 - Right-click a thread in the inbox, the workpool or a project's list for the menu its sidebar card has: rename it, regenerate its title, copy its link or ID ([#287])
+- LaTeX formulas in messages show as math: `$…$` and `\(…\)` in the line, `$$…$$` and `\[…\]` on their own. Copying one gives its source ([#282])
 
 [#267]: https://forge.sebba.dev/izvir/dirigent/changes/267
 [#271]: https://forge.sebba.dev/izvir/dirigent/changes/271
@@ -20,6 +21,7 @@
 [#274]: https://forge.sebba.dev/izvir/dirigent/changes/274
 [#275]: https://forge.sebba.dev/izvir/dirigent/changes/275
 [#276]: https://forge.sebba.dev/izvir/dirigent/changes/276
+[#282]: https://forge.sebba.dev/izvir/dirigent/issues/282
 [#283]: https://forge.sebba.dev/izvir/dirigent/changes/283
 [#284]: https://forge.sebba.dev/izvir/dirigent/changes/284
 [#285]: https://forge.sebba.dev/izvir/dirigent/changes/285

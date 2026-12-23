@@ -218,6 +218,9 @@ pub fn add_bundled_fonts(cx: &gpui::App) {
     if let Err(e) = cx.text_system().add_fonts(LILEX.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect()) {
         tracing::warn!("add the bundled fonts: {e:#}");
     }
+    if let Err(e) = cx.text_system().add_fonts(vec![crate::math::SPACER_FONT.into()]) {
+        tracing::warn!("add the font formulas stand on: {e:#}");
+    }
 }
 
 /// What fontconfig resolves `pattern` to, if that is a real match: the family itself, or

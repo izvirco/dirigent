@@ -1,12 +1,14 @@
-use crate::select::{Block, Key, Keys};
+use crate::math;
+use crate::select::{Key, Keys, PlacedFormula};
 use crate::theme::{self, text, u};
 use dirigent_protocol::images::image_targets;
 use dirigent_protocol::visuals::FENCE;
 use gpui::{
     AnyElement, Div, ElementId, FontStyle, FontWeight, HighlightStyle, SharedString, StrikethroughStyle, StyledText, UnderlineStyle, div,
-    prelude::*, px, rgba,
+    prelude::*, px, relative, rgba,
 };
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd, TextMergeStream};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::iter::Peekable;
 use std::ops::Range;
@@ -33,10 +35,11 @@ pub fn render<'a>(
     tokens: Tokens,
 ) -> Div {
     let _span = crate::perf::span("markdown");
-    // Merged so a bare URL (or a token) the parser split into several text events is found whole.
-    let mut events = TextMergeStream::new(Parser::new_ext(text, OPTS)).peekable();
     let open_fence = visual.as_ref().and_then(|_| open_fence(text));
-    let mut r = Renderer { mono, keys, image, visual, open_fence, fences: 0, copy, tokens };
+    let text = formulas_in_dollars(text);
+    // Merged so a bare URL (or a token) the parser split into several text events is found whole.
+    let mut events = TextMergeStream::new(Parser::new_ext(&text, OPTS.union(Options::ENABLE_MATH))).peekable();
+    let mut r = Renderer { mono, keys, image, visual, open_fence, fences: 0, tall_line_heights: vec![], copy, tokens };
     div().flex().flex_col().gap_2().children(r.blocks(&mut events))
 }
 
@@ -80,6 +83,155 @@ fn open_fence(text: &str) -> Option<usize> {
     (!closed).then_some(ix)
 }
 
+/// To markdown LaTeX's own `\(` and `\[` are escaped brackets, and a formula's line that starts with
+/// a `-` or is a `=` makes a list or a heading.
+fn formulas_in_dollars(text: &str) -> Cow<'_, str> {
+    if !["$", r"\(", r"\["].iter().any(|mark| text.contains(mark)) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for source in verbatim(text) {
+        if source.start >= done {
+            prose_formulas_in_dollars(text, done..source.start, &mut out);
+            out.push_str(&text[source.clone()]);
+            done = source.end;
+        }
+    }
+    prose_formulas_in_dollars(text, done..text.len(), &mut out);
+    out.into()
+}
+
+fn verbatim(text: &str) -> Vec<Range<usize>> {
+    let parser = Parser::new_ext(text, OPTS);
+    let mut verbatim: Vec<_> = parser.reference_definitions().iter().map(|(_, definition)| definition.span.clone()).collect();
+    for (event, source) in parser.into_offset_iter() {
+        match event {
+            Event::Code(_) | Event::InlineHtml(_) | Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock) => verbatim.push(source),
+            Event::Start(Tag::Link { link_type: LinkType::Autolink | LinkType::Email, .. }) => verbatim.push(source),
+            Event::Start(Tag::Link { link_type: LinkType::Inline, .. } | Tag::Image { link_type: LinkType::Inline, .. }) => {
+                let target = text[source.clone()].rfind("](").unwrap_or(0);
+                verbatim.push(source.start + target..source.end);
+            }
+            _ => {}
+        }
+    }
+    verbatim.sort_by_key(|source| source.start);
+    verbatim
+}
+
+fn prose_formulas_in_dollars(text: &str, prose: Range<usize>, out: &mut String) {
+    let mut at = prose.start;
+    while let Some(next) = text[at..prose.end].find(['$', '\\']) {
+        out.push_str(&text[at..at + next]);
+        at += next;
+        let rest = &text[at..prose.end];
+        let dollars = rest.len() - rest.trim_start_matches('$').len();
+        at += if let Some(formula) = Marked::at(text, at, prose.end) {
+            out.push_str(&math::source(&formula.tex, formula.display));
+            formula.len
+        } else if dollars > 0 {
+            out.push_str(&r"\$".repeat(dollars));
+            dollars
+        } else {
+            let escape = 1 + rest[1..].chars().next().map_or(0, char::len_utf8);
+            out.push_str(&rest[..escape]);
+            escape
+        };
+    }
+    out.push_str(&text[at..prose.end]);
+}
+
+struct Marked {
+    tex: String,
+    display: bool,
+    len: usize,
+}
+
+impl Marked {
+    fn at(text: &str, at: usize, end: usize) -> Option<Self> {
+        const MARKS: [(&str, &str, bool); 4] = [("$$", "$$", true), ("$", "$", false), (r"\[", r"\]", true), (r"\(", r"\)", false)];
+        let (before, rest) = (&text[..at], &text[at..end]);
+        let (open, close, display) = MARKS.into_iter().find(|(open, ..)| rest.starts_with(open))?;
+        let tex = formula_until(open, close, &rest[open.len()..])?;
+        let len = open.len() + tex.len() + close.len();
+        let after = &text[at + len..];
+        let is_formula = match open {
+            "$$" => !is_cut_from_prose(tex) && !after.starts_with('$') && (!tex.contains('\n') || on_lines_of_its_own(before, tex, after)),
+            "$" => !is_cut_from_prose(tex) && dollars_are_math(before, tex, after),
+            r"\[" if tex.contains('\n') => on_lines_of_its_own(before, tex, after),
+            r"\[" => ends_its_line(after),
+            _ => true,
+        };
+        let tex = one_line(tex);
+        (is_formula && !tex.is_empty()).then_some(Self { tex, display, len })
+    }
+}
+
+const MAX_FORMULA: usize = 8 << 10;
+
+fn formula_until<'a>(open: &str, close: &str, rest: &'a str) -> Option<&'a str> {
+    let mut end = 0;
+    while !rest[end..].starts_with(close) {
+        let mut chars = rest[end..].chars();
+        let c = chars.next()?;
+        let opens_again = rest[end..].starts_with(open);
+        end += c.len_utf8() + if c == '\\' { chars.next()?.len_utf8() } else { 0 };
+        let blank_line = c == '\n' && rest[end..].lines().next().is_none_or(|line| line.trim().is_empty());
+        if opens_again || blank_line || end > MAX_FORMULA {
+            return None;
+        }
+    }
+    Some(&rest[..end])
+}
+
+fn is_cut_from_prose(tex: &str) -> bool {
+    tex.starts_with(['$', ')', ',', '\'', '/', '@']) || tex.ends_with('(')
+}
+
+fn dollars_are_math(before: &str, tex: &str, after: &str) -> bool {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let regex_or_word_before = before.ends_with(|c| word(c) || c == '^');
+    let shell_substitutions = tex.starts_with('(') && after.starts_with('(');
+    let variable_after = after.starts_with(|c| word(c) || c == '{' || c == '$');
+    tex.trim() == tex && !tex.contains(['\n', '"']) && !regex_or_word_before && !shell_substitutions && !variable_after
+}
+
+fn on_lines_of_its_own(before: &str, tex: &str, after: &str) -> bool {
+    let list_or_quote_mark = |c: char| c.is_ascii_digit() || " \t>-*+.)".contains(c);
+    let starts_its_line = before.chars().rev().take_while(|c| *c != '\n').all(list_or_quote_mark);
+    let close_starts_its_line = tex.chars().rev().take_while(|c| *c != '\n').all(|c| " \t>".contains(c));
+    close_starts_its_line || (starts_its_line && ends_its_line(after))
+}
+
+fn ends_its_line(after: &str) -> bool {
+    after.chars().take_while(|c| *c != '\n').all(|c| c.is_whitespace() || ".,;:!?)".contains(c))
+}
+
+fn one_line(tex: &str) -> String {
+    let in_quote = tex.lines().skip(1).all(|line| line.trim_start().starts_with('>'));
+    let count = tex.lines().count();
+    let lines = tex.lines().enumerate().map(|(ix, line)| {
+        let line = if in_quote && ix > 0 { line.trim_start_matches([' ', '>']) } else { line };
+        without_comment(line, ix + 1 == count).trim().to_owned()
+    });
+    lines.collect::<Vec<_>>().join(" ").trim().to_owned()
+}
+
+fn without_comment(line: &str, is_last: bool) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend([c].into_iter().chain(chars.next())),
+            '%' if is_last => out.push_str(r"\%"),
+            '%' => break,
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn starts_with_code(text: &str) -> bool {
     let container = |e: &Event| matches!(e, Event::Start(Tag::List(_) | Tag::Item | Tag::BlockQuote(_)));
     matches!(Parser::new_ext(text, OPTS).find(|e| !container(e)), Some(Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock)))
@@ -98,6 +250,7 @@ struct Renderer<'m, 'i> {
     visual: VisualFn<'i>,
     open_fence: Option<usize>,
     fences: usize,
+    tall_line_heights: Vec<Option<f32>>,
     copy: CopyFn<'m>,
     tokens: Tokens<'m>,
 }
@@ -189,12 +342,16 @@ impl<'m> Renderer<'m, '_> {
                 Event::Start(Tag::Item) => {
                     let marker = if start.is_some() { format!("{n}.") } else { "•".to_owned() };
                     n += 1;
+                    let first = self.tall_line_heights.len();
+                    let blocks = self.blocks(ev);
+                    let tall = self.tall_line_heights.get(first).copied().flatten();
+                    let marker = div().flex_shrink_0().min_w(u(16.)).text_color(rgba(theme::t().fg_1)).child(marker);
                     items.push(
                         div()
                             .flex()
                             .gap_2()
-                            .child(div().flex_shrink_0().min_w(u(16.)).text_color(rgba(theme::t().fg_1)).child(marker))
-                            .child(div().flex_1().min_w_0().flex().flex_col().gap_1().children(self.blocks(ev)))
+                            .child(marker.when_some(tall, |marker, height| marker.line_height(relative(height))))
+                            .child(div().flex_1().min_w_0().flex().flex_col().gap_1().children(blocks))
                             .into_any(),
                     );
                 }
@@ -243,14 +400,21 @@ impl<'m> Renderer<'m, '_> {
         self.finish(p)
     }
 
-    fn finish(&mut self, mut p: Inline<'m>) -> AnyElement {
-        let images = std::mem::take(&mut p.images);
-        if images.is_empty() {
-            return p.block(self.keys).into_any();
+    fn finish(&mut self, p: Inline<'m>) -> AnyElement {
+        let mut element = |lines: Lines| {
+            self.tall_line_heights.push(lines.tall());
+            lines.element(self.keys)
+        };
+        if p.finished.is_empty() && p.images.is_empty() {
+            return element(p.current);
         }
-        let text = (!p.text.is_empty()).then(|| p.block(self.keys));
-        let draw = self.image.as_deref_mut().expect("images are only collected with an ImageFn");
-        div().flex().flex_col().gap_2().children(text).children(images.iter().map(|id| draw(id))).into_any()
+        let texts = p.finished.into_iter().chain([p.current]).filter(|lines| !lines.text.is_empty());
+        let texts: Vec<_> = texts.map(element).collect();
+        let images = p.images.iter().map(|id| {
+            let draw = self.image.as_deref_mut().expect("images are only collected with an ImageFn");
+            draw(id)
+        });
+        div().flex().flex_col().gap_2().children(texts).children(images).into_any()
     }
 
     fn inline_until_block(&mut self, p: &mut Inline<'m>, ev: &mut Events, mut depth: usize) {
@@ -298,12 +462,19 @@ fn is_inline(t: &Tag) -> bool {
 }
 
 #[derive(Default)]
-struct Inline<'t> {
-    tokens: Tokens<'t>,
+struct Lines {
     text: String,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
-    code_ranges: Vec<(Range<usize>, SharedString)>,
+    families: Vec<(Range<usize>, SharedString)>,
     links: Vec<(Range<usize>, SharedString)>,
+    formulas: Vec<PlacedFormula>,
+}
+
+#[derive(Default)]
+struct Inline<'t> {
+    tokens: Tokens<'t>,
+    finished: Vec<Lines>,
+    current: Lines,
     open_links: Vec<(usize, Option<SharedString>)>,
     bold: u32,
     italic: u32,
@@ -329,7 +500,14 @@ impl<'t> Inline<'t> {
             Event::End(TagEnd::Image) if self.in_collected_image_alt > 0 => self.in_collected_image_alt -= 1,
             Event::Text(t) if self.link == 0 => self.text_with_links(&t),
             Event::Text(t) | Event::InlineHtml(t) | Event::Html(t) => self.push(&t, None),
-            Event::Code(t) | Event::InlineMath(t) | Event::DisplayMath(t) => self.push(&t, Some(mono)),
+            Event::Code(t) => self.push(&t, Some(mono)),
+            Event::InlineMath(_) | Event::DisplayMath(_) if self.in_collected_image_alt > 0 => {}
+            Event::InlineMath(tex) => self.formula(&tex, false, mono),
+            Event::DisplayMath(tex) => {
+                self.part();
+                self.formula(&tex, true, mono);
+                self.part();
+            }
             Event::SoftBreak => self.push(" ", None),
             Event::HardBreak => self.push("\n", None),
             Event::TaskListMarker(done) => self.push(if done { "☑ " } else { "☐ " }, None),
@@ -344,12 +522,12 @@ impl<'t> Inline<'t> {
                 self.link += 1;
                 // An email autolink's target is the bare address, which would pass for a path.
                 let points = !dest_url.is_empty() && !dest_url.starts_with('#') && link_type != LinkType::Email;
-                self.open_links.push((self.text.len(), points.then(|| dest_url.to_string().into())));
+                self.open_links.push((self.current.text.len(), points.then(|| dest_url.to_string().into())));
             }
             Event::End(TagEnd::Link | TagEnd::Image) => {
                 self.link -= 1;
                 if let Some((start, Some(url))) = self.open_links.pop() {
-                    self.links.push((start..self.text.len(), url));
+                    self.current.links.push((start..self.current.text.len(), url));
                 }
             }
             _ => {}
@@ -370,24 +548,43 @@ impl<'t> Inline<'t> {
         let mut at = 0;
         for (r, url, token) in spans {
             self.push(&t[at..r.start], None);
-            let start = self.text.len();
+            let start = self.current.text.len();
             self.link += 1;
             self.token = token;
             self.push(&t[r.clone()], None);
             self.link -= 1;
             self.token = false;
-            self.links.push((start..self.text.len(), url));
+            self.current.links.push((start..self.current.text.len(), url));
             at = r.end;
         }
         self.push(&t[at..], None);
     }
 
-    fn push(&mut self, s: &str, code: Option<&SharedString>) {
+    fn part(&mut self) {
+        for (start, url) in &mut self.open_links {
+            self.current.links.extend(url.clone().map(|url| (*start..self.current.text.len(), url)));
+            *start = 0;
+        }
+        self.finished.push(std::mem::take(&mut self.current));
+    }
+
+    fn formula(&mut self, tex: &str, display: bool, mono: &SharedString) {
+        let Some(formula) = math::formula(tex, display) else {
+            return self.push(&math::source(tex, display), Some(mono));
+        };
+        let char_index = self.current.text.len();
+        self.push(formula.spacer_char().encode_utf8(&mut [0; 4]), Some(&math::SPACER_FAMILY));
+        self.current.formulas.push(PlacedFormula { char_index, formula });
+    }
+
+    fn push(&mut self, s: &str, family: Option<&SharedString>) {
+        let follows_display_formula = self.current.text.is_empty() && !self.finished.is_empty();
+        let s = if follows_display_formula { s.trim_start() } else { s };
         if s.is_empty() || self.in_collected_image_alt > 0 {
             return;
         }
-        let range = self.text.len()..self.text.len() + s.len();
-        self.text.push_str(s);
+        let range = self.current.text.len()..self.current.text.len() + s.len();
+        self.current.text.push_str(s);
         let mut h = HighlightStyle::default();
         if self.bold > 0 {
             h.font_weight = Some(FontWeight::SEMIBOLD);
@@ -404,19 +601,36 @@ impl<'t> Inline<'t> {
                 h.underline = Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false });
             }
         }
-        if let Some(mono) = code {
+        if family.is_some_and(|family| *family != math::SPACER_FAMILY) {
             h.background_color = Some(rgba(theme::t().hover).into());
-            self.code_ranges.push((range.clone(), mono.clone()));
         }
-        if h != HighlightStyle::default() {
-            self.highlights.push((range, h));
+        // A family only applies to a range that is highlighted, with nothing if need be.
+        if family.is_some() || h != HighlightStyle::default() {
+            self.current.highlights.push((range.clone(), h));
         }
+        self.current.families.extend(family.map(|family| (range, family.clone())));
+    }
+}
+
+const USUAL_LINE_HEIGHT_EM: f32 = 1.5;
+
+impl Lines {
+    fn tall(&self) -> Option<f32> {
+        let height = self.formulas.iter().map(|placed| placed.formula.min_line_height_em()).fold(0., f32::max);
+        (height > USUAL_LINE_HEIGHT_EM).then_some(height)
     }
 
-    fn block(self, keys: &mut Keys) -> Block {
+    fn element(self, keys: &mut Keys) -> AnyElement {
+        let tall = self.tall();
+        let display = self.formulas.iter().any(|placed| placed.formula.is_display());
         let text = SharedString::from(self.text);
-        keys.styled(StyledText::new(text.clone()).with_highlights(self.highlights).with_font_family_overrides(self.code_ranges), text)
-            .links(self.links)
+        let styled = StyledText::new(text.clone()).with_highlights(self.highlights).with_font_family_overrides(self.families);
+        let block = keys.styled(styled, text, self.formulas.into()).links(self.links);
+        let element = if display { div().flex().justify_center().child(div().min_w_0().child(block)).into_any() } else { block.into_any() };
+        match tall {
+            Some(height) => div().line_height(relative(height)).child(element).into_any(),
+            None => element,
+        }
     }
 }
 
@@ -486,13 +700,13 @@ mod tests {
         for e in Parser::new(&src) {
             p.event(e, &mono);
         }
-        assert_eq!(p.text, "see  and alt");
+        assert_eq!(p.current.text, "see  and alt");
         assert_eq!(p.images, vec![id]);
         let mut p = Inline::new(false, &[]);
         for e in Parser::new(&src) {
             p.event(e, &mono);
         }
-        assert_eq!(p.text, "see the home page and alt");
+        assert_eq!(p.current.text, "see the home page and alt");
         assert!(p.images.is_empty());
     }
 
@@ -503,11 +717,102 @@ mod tests {
         for e in Parser::new("a **b** `c`") {
             p.event(e, &mono);
         }
-        assert_eq!(p.text, "a b c");
-        assert_eq!(p.highlights.len(), 2);
-        assert_eq!(p.highlights[0].0, 2..3);
-        assert_eq!(p.highlights[0].1.font_weight, Some(FontWeight::SEMIBOLD));
-        assert_eq!(p.code_ranges, vec![(4..5, mono)]);
+        assert_eq!(p.current.text, "a b c");
+        assert_eq!(p.current.highlights.len(), 2);
+        assert_eq!(p.current.highlights[0].0, 2..3);
+        assert_eq!(p.current.highlights[0].1.font_weight, Some(FontWeight::SEMIBOLD));
+        assert_eq!(p.current.families, vec![(4..5, mono)]);
+    }
+
+    fn is_kept(text: &str) {
+        assert_eq!(formulas_in_dollars(text), text);
+    }
+
+    fn becomes(text: &str, dollars: &str) {
+        assert_eq!(formulas_in_dollars(text), dollars);
+    }
+
+    #[test]
+    fn every_formula_is_put_in_dollars_on_one_line() {
+        is_kept(r"$x$, ($n$-th), $|V|$, $f$(x) and $$\sum_i x_i$$");
+        becomes(r"\( M(q_*)\,a \) and \[x\].", r"$M(q_*)\,a$ and $$x$$.");
+        becomes("so\n\\[\n  a % why\n  = 5\\%\n- b\n\\]\nand", "so\n$$a = 5\\% - b$$\nand");
+        becomes("so: $$\nx\n= 1\n$$ and", "so: $$x = 1$$ and");
+        becomes("1. $$a\n+ b$$.", "1. $$a + b$$.");
+        becomes(r"$50%$, \(50% of x\) and $%$", r"$50\%$, $50\% of x$ and $\%$");
+        becomes("$$\nx &= 1 \\\\% one\ny\n$$", r"$$x &= 1 \\ y$$");
+    }
+
+    #[test]
+    fn a_formula_in_a_quote_keeps_its_own_greater_than() {
+        becomes("> $$\n> a\n> + b\n> $$", "> $$a + b$$");
+        becomes("> Use `f`: $$\n> a\n> $$", "> Use `f`: $$a$$");
+        becomes(r"> holds for $>0$ and \(> 3\)", "> holds for $>0$ and $> 3$");
+    }
+
+    #[test]
+    fn dollars_in_prose_are_escaped() {
+        let escaped = |text: &str| becomes(text, &text.replace('$', r"\$"));
+        escaped("$5 or $10, $5-$10, US$5/US$6, open $x and $%");
+        escaped("$HOME/bin:$PATH ${HOME}/bin:${PATH} $(pwd)/$(date).log \"$@\" \"$*\"");
+        escaped("revenue ($) and costs ($), Use \"$\" or \"$$\", $, € and ($, €)");
+        escaped(r"^$|^\s*$");
+        escaped("5$-10$");
+        escaped("| Revenue ($) | 10 |\n| Costs ($) | 5 |");
+        escaped("- Revenue ($)\n- Costs ($)");
+        escaped("## Costs ($)\nRevenue ($) is up");
+        escaped("| A | $$ |\n| B | $$ |\n| C | $$$ |");
+        escaped("- A $$\n- B $$$\n- C ($$), D ($$)");
+        escaped("- $$ cheap\n- $$ fine");
+        escaped("$$$ pricey, $$ fair");
+        escaped("${PATH}, revenue ($)");
+        escaped("open $$x\n\nand $$");
+        becomes("$x `$` y$", r"\$x `$` y\$");
+    }
+
+    #[test]
+    fn what_markdown_takes_as_it_is_holds_no_formula() {
+        is_kept("`$x` and [`\\(a\\)`](b)");
+        is_kept("```sh\necho $x \\(a\\)\n```\n\n<https://x.dev/$a$>");
+        is_kept(r"\$x\$ and \\(a)");
+        is_kept(r"[Rust](https://x.dev/Rust_\(language\)) ![shot](/tmp/shot\(1\).png)");
+        is_kept("[r]\n\n[r]: https://x.dev/a\\(b\\)");
+        is_kept("- \\[x\\] done\n- \\[WIP\\] fix\n\na [\\[2\\]](https://x.dev) note");
+        is_kept(&format!(r"\({}\)", "x".repeat(MAX_FORMULA + 1)));
+        is_kept(r"open \(x and \[y");
+    }
+
+    fn texts(md: &str) -> Vec<String> {
+        let sel = crate::select::Selection::default();
+        let mut keys = Keys::new(&sel, crate::select::Doc::Thread, 0);
+        render(md, &"Mono".into(), &mut keys, None, None, None, &[]);
+        sel.texts()
+    }
+
+    #[test]
+    fn a_formula_copies_as_its_source() {
+        assert_eq!(texts(r"the torque \(\tau_*\), **$x$** and `$y$`"), [r"the torque $\tau_*$, $x$ and $y$"]);
+        assert_eq!(texts("- [see $x$](a.md)\n- costs $5"), ["see $x$", "costs $5"]);
+        assert_eq!(texts("| a |\n|---|\n| $x_1$ |"), ["a", "$x_1$"]);
+    }
+
+    #[test]
+    fn a_display_formula_parts_its_paragraph() {
+        assert_eq!(texts("as\n\\[\nx\n= 1\n\\]\nand\n$$y$$"), ["as ", "$$x = 1$$", "and ", "$$y$$"]);
+        assert_eq!(texts("$$x$$"), ["$$x$$"]);
+        assert_eq!(texts("[a $$x$$ b](u)"), ["a ", "$$x$$", "b"]);
+        let mut p = Inline::default();
+        for e in Parser::new_ext("[a $$x$$ b](u)", OPTS.union(Options::ENABLE_MATH)) {
+            p.event(e, &"Mono".into());
+        }
+        let linked: Vec<_> = p.finished.iter().chain([&p.current]).flat_map(|lines| &lines.links).map(|(range, _)| range.clone()).collect();
+        assert_eq!(linked, [0..2, 0..math::formula("x", true).unwrap().spacer_char().len_utf8(), 0..1]);
+    }
+
+    #[test]
+    fn what_is_no_formula_stays_text() {
+        assert_eq!(texts(r"a $\nope{x}$ b"), [r"a $\nope{x}$ b"]);
+        assert_eq!(texts(r"\[ \frac{1} \]"), [r"$$\frac{1}$$"]);
     }
 
     #[test]
@@ -594,7 +899,7 @@ mod tests {
         for e in TextMergeStream::new(Parser::new(md)) {
             p.event(e, &mono);
         }
-        p.links.iter().map(|(r, url)| (p.text[r.clone()].to_owned(), url.to_string())).collect()
+        p.current.links.iter().map(|(r, url)| (p.current.text[r.clone()].to_owned(), url.to_string())).collect()
     }
 
     #[test]
