@@ -103,7 +103,9 @@ Host (service)                          dirigent_agent
   whose sub-agents are busy is not unloaded as idle.
 - Every command is a job with a log (`tools/shell.rs`): `bash` waits for its own, and hands
   one that takes long to the background when the thread allows it; `async_bash` starts them
-  there. A job's end is a notice.
+  there. A job's end is a notice. The job stops itself at its timeout, so no command that hangs
+  keeps a thread waiting for good: `bash` has a default, `async_bash` starts nothing without one.
+  Only a job left running (`notify: "never"`: a server, a watcher) has none, and nothing waits on it.
 - Out of memory on Linux (`oom.rs`): a command's shell raises its `oom_score_adj` above the
   service's before it runs the command, so the kernel kills there first. A command that
   failed while the kernel killed in the service's cgroup says so in the text of its result.

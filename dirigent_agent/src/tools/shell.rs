@@ -5,18 +5,23 @@ use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tokio::sync::watch;
 
 #[cfg(unix)]
-const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+const STOP_GRACE: Duration = Duration::from_secs(2);
 #[cfg(unix)]
-const STOP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+const STOP_POLL: Duration = Duration::from_millis(50);
+const STOP_LIMIT: Duration = Duration::from_secs(5);
+const TIMED_OUT_EXIT_CODE: i32 = 124;
 const TAIL_LINES: usize = 30;
 const TAIL_CHARS: usize = 4000;
 const TAIL_BYTES: u64 = 64 * 1024;
 pub const CGROUP_OOM_NOTE: &str = "The kernel killed a process for lack of memory (OOM) while this ran, in the cgroup this command shares \
                                    with what the other agents here run. If it was this command's, run it again with less at once (fewer \
                                    build jobs or test threads).";
+
+const STILL_RUNS_NOTE: &str = "It could not be stopped and still runs, likely because it runs as another user (sudo).";
 
 #[derive(Debug, Clone, PartialEq)]
 struct Shell {
@@ -91,6 +96,7 @@ pub struct Job {
     pub log: PathBuf,
     pid: Option<u32>,
     pub started: i64,
+    pub timeout: Option<Duration>,
     exit: watch::Receiver<Option<i32>>,
     cgroup_oom_kills_at_start: Option<u64>,
     state: Mutex<State>,
@@ -101,11 +107,13 @@ struct State {
     ended: Option<i64>,
     cgroup_oom_killed: bool,
     killed: bool,
+    timed_out: bool,
+    outlived_its_timeout: bool,
     tell: Option<Tell>,
 }
 
 impl Job {
-    fn spawn(env: &Env, command: &str, cwd: &Path) -> Result<Arc<Job>> {
+    fn spawn(env: &Env, command: &str, cwd: &Path, timeout: Option<Duration>) -> Result<Arc<Job>> {
         let shell = shell()?;
         if !cwd.exists() {
             bail!("Working directory does not exist: {}\nCannot execute bash commands.", cwd.display());
@@ -146,15 +154,28 @@ impl Job {
             log,
             pid: child.id(),
             started: crate::unix_ms(),
+            timeout,
             exit,
             cgroup_oom_kills_at_start,
             state: Mutex::default(),
         });
         let this = job.clone();
         tokio::spawn(async move {
-            let code = match child.wait().await {
-                Ok(status) => exit_code(status),
-                Err(_) => 127,
+            let deadline = async {
+                match timeout {
+                    Some(timeout) => tokio::time::sleep(timeout).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let code = tokio::select! {
+                status = child.wait() => status.map_or(127, exit_code),
+                _ = deadline => {
+                    this.state.lock().unwrap().timed_out = true;
+                    this.stop();
+                    let stopped = tokio::time::timeout(STOP_LIMIT, child.wait()).await.is_ok();
+                    this.state.lock().unwrap().outlived_its_timeout = !stopped;
+                    TIMED_OUT_EXIT_CODE
+                }
             };
             let cgroup_oom_killed =
                 this.cgroup_oom_kills_at_start.zip(crate::oom::cgroup_kills()).is_some_and(|(before, now)| now > before);
@@ -186,9 +207,16 @@ impl Job {
         self.state.lock().unwrap().killed
     }
 
-    pub fn cgroup_oom_note(&self) -> Option<&'static str> {
+    pub fn timed_out(&self) -> bool {
+        self.state.lock().unwrap().timed_out
+    }
+
+    pub fn note(&self) -> Option<&'static str> {
         let failed = self.exit().is_some_and(|code| code != 0);
         let state = self.state.lock().unwrap();
+        if state.outlived_its_timeout {
+            return Some(STILL_RUNS_NOTE);
+        }
         (failed && state.cgroup_oom_killed && !state.killed).then_some(CGROUP_OOM_NOTE)
     }
 
@@ -250,6 +278,7 @@ impl Job {
             Some(code) => {
                 let how = match code {
                     _ if self.killed() => "was killed".to_owned(),
+                    _ if self.timed_out() => "timed out".to_owned(),
                     0 => "succeeded".to_owned(),
                     code => format!("failed with exit {code}"),
                 };
@@ -263,7 +292,7 @@ impl Job {
             tail if tail.is_empty() => format!("{head}\nlog: {}\n(no output)", self.log.display()),
             tail => format!("{head}\nlog: {}\nlast lines:\n{tail}", self.log.display()),
         };
-        match self.cgroup_oom_note() {
+        match self.note() {
             Some(why) => format!("{described}\n\n{why}"),
             None => described,
         }
@@ -337,8 +366,8 @@ struct Table {
 }
 
 impl Jobs {
-    pub fn spawn(&self, env: &Env, command: &str, cwd: &Path) -> Result<Arc<Job>> {
-        let job = Job::spawn(env, command, cwd)?;
+    pub fn spawn(&self, env: &Env, command: &str, cwd: &Path, timeout: Option<Duration>) -> Result<Arc<Job>> {
+        let job = Job::spawn(env, command, cwd, timeout)?;
         let mut jobs = self.jobs.lock().unwrap();
         if jobs.closed {
             job.kill_now();
@@ -423,20 +452,33 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_job_that_cannot_be_stopped_ends_at_its_timeout_all_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let leave_the_group = "import os, time; os.setpgid(0, os.getpgid(os.getppid())); print('left', flush=True); time.sleep(12)";
+        let command = format!("exec python3 -c \"{leave_the_group}\"");
+        let timeout = Some(Duration::from_secs(2));
+        let job = Jobs::default().spawn(&Env::test(dir.path()), &command, dir.path(), timeout).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), job.exited()).await.expect("the job holds its thread");
+        let said = job.describe(true);
+        assert!(said.contains(" timed out after ") && said.contains("\nleft\n") && said.ends_with(STILL_RUNS_NOTE), "{said}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn a_stopped_job_takes_what_ignores_the_signal_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let jobs = Jobs::default();
         let command = "(trap '' TERM; for i in $(seq 100); do echo $i; sleep 0.1; done) & wait";
-        let job = jobs.spawn(&Env::test(dir.path()), command, dir.path()).unwrap();
+        let job = jobs.spawn(&Env::test(dir.path()), command, dir.path(), None).unwrap();
         let written = || std::fs::metadata(&job.log).unwrap().len();
         while written() == 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
         job.stop();
         assert_eq!(job.exited().await, 128 + libc::SIGTERM);
-        tokio::time::sleep(STOP_GRACE + std::time::Duration::from_millis(300)).await;
+        tokio::time::sleep(STOP_GRACE + Duration::from_millis(300)).await;
         let at_the_kill = written();
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(written(), at_the_kill, "the child still writes");
     }
 }
