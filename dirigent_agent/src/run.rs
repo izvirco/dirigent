@@ -35,13 +35,11 @@ pub(crate) struct Parts {
 }
 
 pub(crate) async fn run(session: Arc<Session>, cancel: CancellationToken) {
-    let error = match AssertUnwindSafe(session.turns(&cancel)).catch_unwind().await {
-        Ok(Ok(())) => return,
-        Ok(Err(e)) => format!("{e:#}"),
-        Err(panic) => format!("The agent hit a bug and stopped: {}", crate::panic_message(&*panic)),
-    };
-    session.append_stand_in_reply(Some(error));
-    session.end_run_keeping_notices();
+    match AssertUnwindSafe(session.turns(&cancel)).catch_unwind().await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => session.end_dead_run(&format!("{e:#}")),
+        Err(panic) => session.die(crate::panic_message(&*panic)),
+    }
 }
 
 pub(crate) async fn with_retries<Fut>(
@@ -163,6 +161,21 @@ impl Session {
         self.emit_queue_then_append(state, waiting.into_iter().filter(|q| matches!(q, Queued::Notice(_))));
         state.run = None;
         self.emit(Out::Event(Event::RunEnd));
+    }
+
+    pub fn end_dead_run(&self, error: &str) {
+        self.append_stand_in_reply(Some(error.to_owned()));
+        self.end_run_keeping_notices();
+    }
+
+    fn die(&self, bug: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            let state = &mut *state;
+            let waiting: Vec<Queued> = state.steering.drain(..).chain(state.follow_up.drain(..)).collect();
+            self.emit_queue_then_append(state, waiting);
+            state.run = None;
+        }
+        let _ = self.env.out.send((self.env.thread_id.clone(), Out::Died(bug.to_owned())));
     }
 
     fn append_stand_in_reply(&self, error: Option<String>) {
@@ -665,31 +678,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_panic_fails_the_run_and_a_panicking_tool_only_its_call() {
+    async fn a_panic_ends_the_session_and_a_panicking_tool_only_its_call() {
         let dir = tempfile::tempdir().unwrap();
-        let script = Script::new(vec![
-            Step::Say(vec![call("c1", "boom", json!({}))]),
-            Step::Panic("the reply made no sense"),
-            Step::Say(vec![text("fresh")]),
-        ]);
+        let script = Script::new(vec![Step::Say(vec![call("c1", "boom", json!({}))]), Step::Panic("the reply made no sense")]);
         let boom = Does("boom", || async { panic!("no such key") });
         let (host, session) = session_with(dir.path(), script, vec![Arc::new(boom)]);
         session.prompt(prompt("go")).await.unwrap();
-        host.settled(1).await;
+        host.until(|outs| outs.contains(&Out::Died("the reply made no sense".into()))).await;
         assert!(!session.busy());
-        session.prompt(prompt("again")).await.unwrap();
-        host.settled(2).await;
-        assert_eq!(
-            host.transcript(),
-            [
-                "user: go",
-                "assistant: boom({})",
-                "result!: Tool boom hit a bug in the agent: no such key",
-                "assistant: [The agent hit a bug and stopped: the reply made no sense]",
-                "user: again",
-                "assistant: fresh"
-            ]
-        );
+        assert_eq!(host.transcript(), ["user: go", "assistant: boom({})", "result!: Tool boom hit a bug in the agent: no such key"]);
     }
 
     #[tokio::test]

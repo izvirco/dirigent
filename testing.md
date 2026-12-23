@@ -213,6 +213,7 @@ scripts/ui.sh log 400 | grep 'bench scroll'
 
 ## Gotchas
 
+- **Threads go on after a `stop`**: what worked when the app went is resumed at the next `start`, and spends tokens.
 - **Links open Seb's real browser** (`xdg-open`): put a fake one in `UI_PATH` before clicking any.
 - **A long text half typed**: `type_text` sends its keys at once, and a debug build takes a moment with them.
   A picture taken right after may show the start of it: look again before typing it over.

@@ -12,15 +12,33 @@ use futures_util::{SinkExt, StreamExt};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, warn};
 
-pub async fn bind(addrs: Vec<(SocketAddr, Option<Arc<Gate>>)>) -> anyhow::Result<Vec<(TcpListener, Option<Arc<Gate>>)>> {
+const PORT_RETRY: Duration = Duration::from_secs(5);
+
+pub async fn bind(
+    addrs: Vec<(SocketAddr, Option<Arc<Gate>>)>,
+    wait_for_port: bool,
+) -> anyhow::Result<Vec<(TcpListener, Option<Arc<Gate>>)>> {
     let mut listeners = Vec::new();
     for (addr, gate) in addrs {
         let public = gate.is_some();
-        listeners.push((TcpListener::bind(addr).await?, gate));
+        let mut told = false;
+        let listener = loop {
+            match TcpListener::bind(addr).await {
+                Err(e) if wait_for_port && e.kind() == std::io::ErrorKind::AddrInUse => {
+                    if !std::mem::replace(&mut told, true) {
+                        warn!("{addr} is in use, most likely by a desktop that serves this host: waiting until it is free");
+                    }
+                    tokio::time::sleep(PORT_RETRY).await;
+                }
+                bound => break bound?,
+            }
+        };
+        listeners.push((listener, gate));
         info!("listening on ws://{addr}/ws{}", if public { " (public: bearer token required)" } else { "" });
     }
     Ok(listeners)

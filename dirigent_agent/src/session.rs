@@ -17,7 +17,7 @@ use dirigent_protocol::{Ask, ImageAttachment, Notify, PromptMode};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -506,7 +506,7 @@ impl Session {
 
     pub(crate) fn end(&self, now: bool) {
         {
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             self.unloaded.store(true, Ordering::Relaxed);
             if let Some(run) = &state.run {
                 run.cancel();
@@ -518,6 +518,10 @@ impl Session {
     pub(crate) async fn close(&self) {
         self.mcp.close().await;
         self.computer.close_all(&self.mcp).await;
+    }
+
+    pub fn running(&self) -> bool {
+        self.state.lock().unwrap().run.is_some()
     }
 
     /// Whether the session has to stay loaded: it has a run, jobs or a message on its way to

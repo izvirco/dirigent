@@ -23,7 +23,8 @@ const STOPPED_SERVICE_RETRY: Duration = Duration::from_secs(60);
 
 const HELLO_WAIT: Duration = Duration::from_secs(20);
 
-const STANDALONE_LOCAL_SERVICE_RESTART_GRACE: Duration = Duration::from_secs(2);
+/// systemd takes this long at the most to start its unit again: `RestartSec=5` (`packaging/linux/install.sh`), and the start.
+const STANDALONE_LOCAL_SERVICE_RESTART_GRACE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostStatus {
@@ -47,7 +48,7 @@ pub struct Net {
 type Service = fn() -> BoxFuture<'static, Result<()>>;
 
 fn embedded_service() -> BoxFuture<'static, Result<()>> {
-    Box::pin(dirigent_service::run(dirigent_service::port()))
+    Box::pin(dirigent_service::run(dirigent_service::port(), dirigent_service::RunAs::Desktop))
 }
 
 struct EmbeddedService {

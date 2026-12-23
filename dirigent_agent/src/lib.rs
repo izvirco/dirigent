@@ -2,7 +2,7 @@ pub mod codemode;
 pub mod config;
 mod context;
 pub mod mcp;
-mod oom;
+pub mod oom;
 mod prompt;
 pub mod proxy;
 mod run;
@@ -33,6 +33,8 @@ pub enum Out {
     /// The thread's next entry (`seq` is the host's to give).
     Entry(Entry),
     Event(Event),
+    /// The run hit a bug, and this is what it said: the host unloads the session, and loads it again to go on.
+    Died(String),
     /// A request that left no entry (a keep-alive, `warm`): what it used counts for the thread.
     Spent {
         provider: String,

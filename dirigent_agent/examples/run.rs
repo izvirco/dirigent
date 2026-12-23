@@ -24,7 +24,7 @@ impl Host for Printer {
             Out::Event(Event::Retry { attempt, delay_ms, error }) => println!("\n(try {attempt} in {delay_ms} ms: {error})"),
             Out::Event(Event::Warning { message }) => println!("\n(warning: {message})"),
             Out::Event(Event::CompactionStart) => println!("\n(compacting)"),
-            Out::Event(Event::RunEnd) => self.ended.notify_one(),
+            Out::Event(Event::RunEnd) | Out::Died(_) => self.ended.notify_one(),
             Out::Spent { usage, .. } => {
                 println!("\n(kept the cache warm: {} cached, {} written, ${:.4})", usage.cache_read, usage.cache_write, usage.cost.total())
             }

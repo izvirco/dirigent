@@ -11,6 +11,7 @@ mod mcp;
 pub mod platform;
 mod proxy;
 mod remote;
+mod resume;
 mod screen;
 mod server;
 mod storage;
@@ -565,7 +566,14 @@ impl Service {
             ClientMessage::Abort { id, thread_id } => {
                 info!(thread = %thread_id, "abort");
                 match self.agent.session(&thread_id) {
-                    Some(session) => session.abort(),
+                    Some(session) => {
+                        session.abort();
+                        self.storage.lock().unwrap().set_working(&thread_id, false)?;
+                    }
+                    None if self.storage.lock().unwrap().set_working(&thread_id, false)? => {
+                        self.run_ended(&thread_id);
+                        self.push_threads();
+                    }
                     None if self.live.settle(&thread_id).is_some() => self.push_threads(),
                     None => {}
                 }
@@ -805,6 +813,7 @@ impl Service {
             Err(e) => Err(e),
         };
         if sent.is_err() && self.live.settle(thread_id).is_some() {
+            self.store_working(thread_id);
             self.push_threads();
         }
         sent
@@ -823,6 +832,7 @@ impl Service {
             error!(thread = %parent, "unarchive: {e:#}");
         }
         self.live.begin_run(parent);
+        self.store_working(parent);
         self.live.notice_coming(parent);
         self.push_threads_soon();
     }
@@ -918,6 +928,7 @@ impl Service {
             missing.relocations += 1;
         }
         self.unload(thread_id);
+        self.store_working(thread_id);
         Ok(())
     }
 
@@ -947,6 +958,26 @@ impl Service {
         Ok(self.agent.load(thread))
     }
 
+    fn run_ended(self: &Arc<Self>, thread_id: &str) {
+        self.screens.clear(thread_id);
+        let parent = self.storage.lock().unwrap().local_parent(thread_id).ok().flatten();
+        if let Some(parent) = &parent {
+            self.wake_parent(parent);
+        }
+        let ms = self.live.settle(thread_id);
+        self.store_working(thread_id);
+        info!(thread = %thread_id, secs = ms.map(|ms| ms / 1000), "run ended");
+        if let Some(ms) = ms
+            && let Err(e) = self.storage.lock().unwrap().set_last_run(thread_id, ms)
+        {
+            error!(thread = %thread_id, "set last run: {e:#}");
+        }
+        if let Some(parent) = parent {
+            let (this, id) = (self.clone(), thread_id.to_owned());
+            tokio::spawn(async move { this.on_child_settled(&id, &parent).await });
+        }
+    }
+
     fn on_out(self: &Arc<Self>, thread_id: &str, out: Out) {
         let thread_id = thread_id.to_owned();
         match out {
@@ -959,43 +990,27 @@ impl Service {
             }
             Out::Event(event) => {
                 let lifecycle = matches!(event, Event::RunStart | Event::RunEnd | Event::CompactionStart | Event::CompactionEnd);
-                let mut parent = None;
                 match &event {
                     Event::RunStart => {
                         info!(thread = %thread_id, "run started");
                         self.live.begin_run(&thread_id);
+                        self.store_working(&thread_id);
                         if let Err(e) = self.storage.lock().unwrap().unarchive(&thread_id) {
                             error!(thread = %thread_id, "unarchive: {e:#}");
                         }
                     }
-                    Event::RunEnd => {
-                        self.screens.clear(&thread_id);
-                        parent = self.storage.lock().unwrap().local_parent(&thread_id).ok().flatten();
-                        if let Some(parent) = &parent {
-                            self.wake_parent(parent);
-                        }
-                        let ms = self.live.settle(&thread_id);
-                        info!(thread = %thread_id, secs = ms.map(|ms| ms / 1000), "run ended");
-                        if let Some(ms) = ms
-                            && let Err(e) = self.storage.lock().unwrap().set_last_run(&thread_id, ms)
-                        {
-                            error!(thread = %thread_id, "set last run: {e:#}");
-                        }
-                    }
+                    Event::RunEnd => self.run_ended(&thread_id),
                     Event::CompactionStart => self.live.set_compacting(&thread_id, true),
                     Event::CompactionEnd => self.live.set_compacting(&thread_id, false),
                     Event::Warning { message } => warn!(thread = %thread_id, "{message}"),
                     _ => {}
-                }
-                if let Some(parent) = parent {
-                    let (this, id) = (self.clone(), thread_id.clone());
-                    tokio::spawn(async move { this.on_child_settled(&id, &parent).await });
                 }
                 self.push(ServerMessage::Event { thread_id, event });
                 if lifecycle {
                     self.push_threads_soon();
                 }
             }
+            Out::Died(bug) => drop(tokio::spawn(self.clone().revive(thread_id, bug))),
             Out::Spent { provider, model, usage } => {
                 if let Err(e) = self.storage.lock().unwrap().spend(&thread_id, now(), &provider, &model, &usage) {
                     error!(thread = %thread_id, "count a request: {e:#}");
@@ -1011,6 +1026,9 @@ impl Service {
             }
             Out::Jobs { running, free } => {
                 self.live.set_jobs(&thread_id, running, free);
+                if self.live.running_since(&thread_id).is_none() {
+                    self.store_working(&thread_id);
+                }
                 self.push_threads_soon();
             }
             Out::NixShell(active) => {
@@ -1228,9 +1246,22 @@ fn tailscale_ips() -> Vec<IpAddr> {
         .unwrap_or_default()
 }
 
-/// Run the service until a listener fails. An `AddrInUse` error means another service
-/// already owns this host.
-pub async fn run(port: u16) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RunAs {
+    Standalone,
+    Desktop,
+}
+
+fn isolate_commands(run_as: RunAs) -> Result<()> {
+    if run_as == RunAs::Desktop {
+        platform::enter_own_scope()?;
+    }
+    dirigent_agent::oom::isolate_commands()
+}
+
+/// Run the service until a listener fails. For the desktop, an `AddrInUse` error means another
+/// service already owns this host.
+pub async fn run(port: u16, run_as: RunAs) -> Result<()> {
     let dirs = AgentDirs { config: config_dir(), data: data_dir() };
     let mut addrs: Vec<(SocketAddr, Option<Arc<auth::Gate>>)> = bind_addrs(port).into_iter().map(|a| (a, None)).collect();
     if let Some(public) = auth::load()?.public {
@@ -1241,12 +1272,18 @@ pub async fn run(port: u16) -> Result<()> {
         }
         addrs.push((public.listen, Some(Arc::new(gate))));
     }
-    let listeners = server::bind(addrs).await?;
+    let listeners = server::bind(addrs, run_as == RunAs::Standalone).await?;
     agent::prepare(&dirs);
     let storage = open_storage(&dirs.data)?;
+    let cut_off = storage.cut_off_unless_copied(&dirs.data)?;
     let service_id = storage.service_id()?;
     let host_name = platform::host_name();
     info!(host = %host_name, data = %data_dir().display(), version = dirigent_protocol::release::VERSION, "service started");
+    if cfg!(target_os = "linux")
+        && let Err(e) = tokio::task::spawn_blocking(move || isolate_commands(run_as)).await?
+    {
+        warn!("agents' commands get no cgroup of their own (a systemd unit needs `Delegate=yes` and `OOMPolicy=continue`): {e:#}");
+    }
     let models = Arc::new(Proxy::new(dirs.clone()));
     let svc = Arc::new_cyclic(|this| Service {
         storage: Mutex::new(storage),
@@ -1271,6 +1308,7 @@ pub async fn run(port: u16) -> Result<()> {
         let svc = svc.clone();
         async move { svc.push_due_lists().await }
     });
+    svc.resume_cut_off(cut_off);
     remote::resume(&svc);
     tokio::spawn({
         let svc = svc.clone();

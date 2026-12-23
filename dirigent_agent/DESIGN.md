@@ -108,9 +108,14 @@ Host (service)                          dirigent_agent
   keeps a thread waiting for good: `bash` has a default, `async_bash` starts nothing without one.
   Only a job left running (`notify: "never"`: a server, a watcher) has none, and nothing waits on it.
 - Out of memory on Linux (`oom.rs`): a command's shell raises its `oom_score_adj` above the
-  service's before it runs the command, so the kernel kills there first. A command that
-  failed while the kernel killed in the service's cgroup says so in the text of its result.
+  service's before it runs the command, so the kernel kills there first. Where the process may
+  divide its cgroup (a unit with `Delegate=yes`, or the scope a desktop makes for itself), each
+  command gets one of its own. Together they get 90% of the memory and no swap. The kernel then
+  kills one command with all it started, and its result says how much it used. Elsewhere a
+  command that failed while the kernel killed in the service's cgroup says so.
   That the kill doesn't stop the service's systemd unit is the unit's `OOMPolicy=continue`.
+- A run that hits a bug (it panics) ends its session (`Out::Died`), and the host goes on in a new
+  one from what it stored.
 - An MCP server's tools are tools like the others. Those of a server set to reach the model
   through codemode are left out of what the model is told while the thread has codemode
   (`ToolSpec::deferred`), and a script calls them. A session connects to a server when it
@@ -127,6 +132,11 @@ the `transcript::Body`. Usage, spend and the search index are filled as entries 
 a request that left no entry counts with `Out::Spent`.
 A thread's model is its id alone (`claude-opus-5-5`); usage rows keep a `provider` column,
 which is who makes the model (`anthropic`, `openai`).
+
+`threads.resumes` is set while a thread works (a run, or jobs it waits on). What still has it
+when the service starts was cut off, and is resumed once the proxy answers (`resume.rs`). It
+counts the resumes, until the service has been up for an hour: after 3 the thread stays stopped.
+A copy of the data dir resumes nothing (`meta.data_dir`).
 
 ## Files
 

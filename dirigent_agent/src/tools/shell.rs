@@ -98,6 +98,7 @@ pub struct Job {
     pub started: i64,
     pub timeout: Option<Duration>,
     exit: watch::Receiver<Option<i32>>,
+    cgroup: Option<PathBuf>,
     cgroup_oom_kills_at_start: Option<u64>,
     state: Mutex<State>,
 }
@@ -106,6 +107,7 @@ pub struct Job {
 struct State {
     ended: Option<i64>,
     cgroup_oom_killed: bool,
+    killed_whole: Option<String>,
     killed: bool,
     timed_out: bool,
     outlived_its_timeout: bool,
@@ -126,11 +128,14 @@ impl Job {
         let mut cmd = tokio::process::Command::new(&shell.program);
         cmd.args(&shell.args).current_dir(cwd).stdout(Stdio::from(out.try_clone()?)).stderr(Stdio::from(out));
         cmd.envs(env.shell_env.read().unwrap().iter()).env("DIRIGENT_THREAD_ID", &env.thread_id);
+        let cgroup = crate::oom::command_cgroup(&id);
         if shell.stdin {
             cmd.stdin(Stdio::piped());
         } else if let Some(expendable) = crate::oom::expendable_sh() {
             // Not a `pre_exec`: with one, std forks the whole service for every command.
-            cmd.arg(format!("{expendable}; exec \"$0\" -c \"$1\"")).arg(&shell.program).arg(command).stdin(Stdio::null());
+            let enter =
+                cgroup.as_ref().map(|dir| format!("{{ echo 0 >'{}/cgroup.procs'; }} 2>/dev/null; ", dir.display())).unwrap_or_default();
+            cmd.arg(format!("{enter}{expendable}; exec \"$0\" -c \"$1\"")).arg(&shell.program).arg(command).stdin(Stdio::null());
         } else {
             cmd.arg(command).stdin(Stdio::null());
         }
@@ -156,6 +161,7 @@ impl Job {
             started: crate::unix_ms(),
             timeout,
             exit,
+            cgroup: cgroup.clone(),
             cgroup_oom_kills_at_start,
             state: Mutex::default(),
         });
@@ -179,10 +185,18 @@ impl Job {
             };
             let cgroup_oom_killed =
                 this.cgroup_oom_kills_at_start.zip(crate::oom::cgroup_kills()).is_some_and(|(before, now)| now > before);
-            let mut state = this.state.lock().unwrap();
-            (state.ended, state.cgroup_oom_killed) = (Some(crate::unix_ms()), cgroup_oom_killed);
-            drop(state);
+            {
+                let mut state = this.state.lock().unwrap();
+                (state.ended, state.cgroup_oom_killed) = (Some(crate::unix_ms()), cgroup_oom_killed);
+                state.killed_whole = this.cgroup.as_deref().and_then(crate::oom::killed_whole);
+            }
             let _ = ended.send(Some(code));
+            drop(this);
+            let Some(cgroup) = cgroup else { return };
+            // The kernel removes no cgroup that has processes, and a command may leave some behind.
+            while std::fs::remove_dir(&cgroup).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
         });
         Ok(job)
     }
@@ -211,13 +225,14 @@ impl Job {
         self.state.lock().unwrap().timed_out
     }
 
-    pub fn note(&self) -> Option<&'static str> {
+    pub fn note(&self) -> Option<String> {
         let failed = self.exit().is_some_and(|code| code != 0);
         let state = self.state.lock().unwrap();
         if state.outlived_its_timeout {
-            return Some(STILL_RUNS_NOTE);
+            return Some(STILL_RUNS_NOTE.to_owned());
         }
-        (failed && state.cgroup_oom_killed && !state.killed).then_some(CGROUP_OOM_NOTE)
+        let shared = state.cgroup_oom_killed.then(|| CGROUP_OOM_NOTE.to_owned());
+        state.killed_whole.clone().or(shared).filter(|_| failed && !state.killed)
     }
 
     pub fn background(&self, tell: Tell) {
