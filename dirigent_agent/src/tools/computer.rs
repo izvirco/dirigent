@@ -100,8 +100,26 @@ fn program(name: &str) -> Option<PathBuf> {
     shipped.filter(|path| path.is_file()).or_else(on_path)
 }
 
-async fn driver() -> Result<PathBuf> {
-    static FOUND: tokio::sync::OnceCell<PathBuf> = tokio::sync::OnceCell::const_new();
+#[derive(Clone)]
+struct Driver {
+    command: PathBuf,
+    /// From 0.77 its `mcp` lists packed tools (`apps`, `computer`, `browser`, `recording`), not the ones we call by name
+    /// (`click`, `start_recording`), unless asked for those with `--legacy-mcp`: a flag an older one refuses.
+    packs: bool,
+}
+
+/// Whether the driver whose `--version` said `said` ("cua-driver 0.78.0") packs its tools. One that says something else
+/// is taken for a newer one.
+fn packs(said: &str) -> bool {
+    let mut numbers = said.split_whitespace().last().unwrap_or_default().split('.').map(str::parse::<u32>);
+    match (numbers.next(), numbers.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) => (major, minor) >= (0, 77),
+        _ => true,
+    }
+}
+
+async fn driver() -> Result<Driver> {
+    static FOUND: tokio::sync::OnceCell<Driver> = tokio::sync::OnceCell::const_new();
     let find = || async {
         let Some(command) = program("cua-driver") else {
             bail!(
@@ -110,12 +128,14 @@ async fn driver() -> Result<PathBuf> {
             );
         };
         let mut check = Command::new(&command);
-        check.arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+        check.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         // No console window flashing up from a GUI app.
         #[cfg(windows)]
         check.creation_flags(0x0800_0000);
         let why = match tokio::time::timeout(START, check.output()).await {
-            Ok(Ok(output)) if output.status.success() => return Ok(command),
+            Ok(Ok(output)) if output.status.success() => {
+                return Ok(Driver { packs: packs(&String::from_utf8_lossy(&output.stdout)), command });
+            }
             Ok(Ok(output)) => {
                 let said = String::from_utf8_lossy(&output.stderr);
                 format!("{}: {}", output.status, said.trim().lines().last().unwrap_or_default())
@@ -218,7 +238,7 @@ fn escape_for_resolve(value: &str) -> String {
     value.replace('$', "$$")
 }
 
-fn entry(command: &Path, place: Where, home: &Path, display: Option<&Path>) -> Server {
+fn entry(driver: &Driver, place: Where, home: &Path, display: Option<&Path>) -> Server {
     let mut env = vec![("CUA_TELEMETRY_ENABLED", "0".to_owned()), ("CUA_DRIVER_RS_UPDATE_CHECK", "0".to_owned())];
     let path = |path: &Path| escape_for_resolve(&path.to_string_lossy());
     if !cfg!(target_os = "macos") {
@@ -246,9 +266,13 @@ fn entry(command: &Path, place: Where, home: &Path, display: Option<&Path>) -> S
             "Operate the apps on the user's desktop: list and launch apps, read a window's accessibility tree and screenshot, click, type, scroll and press keys, in the background where the app allows."
         }
     };
+    let mut args = vec!["mcp".to_owned(), "--no-overlay".to_owned()];
+    if driver.packs {
+        args.push("--legacy-mcp".to_owned());
+    }
     Server {
-        command: Some(command.to_string_lossy().into_owned()),
-        args: vec!["mcp".into(), "--no-overlay".into()],
+        command: Some(driver.command.to_string_lossy().into_owned()),
+        args,
         env: env.into_iter().map(|(name, value)| (name.to_owned(), value)).collect(),
         description: Some(description.into()),
         ..Server::default()
@@ -312,7 +336,7 @@ impl Computer {
     }
 
     async fn open(&self, session: &Session, open: &mut HashMap<Where, Open>, mut place: Where, width: u32, height: u32) -> Result<String> {
-        let command = driver().await?;
+        let driver = driver().await?;
         let (mut stood_in, mut display) = (String::new(), None);
         if place == Where::Private && !open.contains_key(&place) {
             match Display::sway() {
@@ -360,7 +384,7 @@ impl Computer {
         };
         let server = place.server();
         let socket = private.as_ref().map(|(socket, _)| socket.as_path());
-        if let Err(e) = session.mcp.add(server, entry(&command, place, &dir.join("driver"), socket), with).await {
+        if let Err(e) = session.mcp.add(server, entry(&driver, place, &dir.join("driver"), socket), with).await {
             recording.stop();
             if let Some(display) = display {
                 display.end().await;
@@ -744,9 +768,23 @@ mod tests {
         assert_eq!(label(json!({})), "action");
     }
 
+    fn saying(said: &str) -> Driver {
+        Driver { command: "cua-driver".into(), packs: packs(said) }
+    }
+
+    #[test]
+    fn a_driver_that_packs_its_tools_is_asked_for_them_one_by_one() {
+        let args = |said: &str| entry(&saying(said), Where::Desktop, Path::new("/driver"), None).args;
+        assert_eq!(args("cua-driver 0.62.1\n"), ["mcp", "--no-overlay"]);
+        assert_eq!(args("cua-driver 0.76.8"), ["mcp", "--no-overlay"]);
+        for said in ["cua-driver 0.77.0", "cua-driver 0.78.0\n", "cua-driver 1.2.3", "cua-driver 1.0.0-beta.1", ""] {
+            assert_eq!(args(said), ["mcp", "--no-overlay", "--legacy-mcp"], "{said:?}");
+        }
+    }
+
     #[test]
     fn a_private_screens_driver_gets_its_own_wayland_display_and_nothing_of_the_users() {
-        let env = entry(Path::new("cua-driver"), Where::Private, Path::new("/driver"), Some(Path::new("/screen/wayland-1"))).env;
+        let env = entry(&saying("cua-driver 0.78.0"), Where::Private, Path::new("/driver"), Some(Path::new("/screen/wayland-1"))).env;
         let got = |name: &str| env.get(name).map(String::as_str);
         assert_eq!(
             (got("WAYLAND_DISPLAY"), got("SWAYSOCK"), got(WAYLAND_BACKEND)),

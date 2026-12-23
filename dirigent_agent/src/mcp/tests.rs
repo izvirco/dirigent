@@ -704,7 +704,7 @@ async fn cua_driver_lists_its_tools() {
     ];
     let driver = Server {
         command: Some("cua-driver".into()),
-        args: vec!["mcp".into(), "--no-overlay".into()],
+        args: vec!["mcp".into(), "--no-overlay".into(), "--legacy-mcp".into()],
         env: env.map(|(name, value)| (name.to_owned(), value.to_owned())).into(),
         ..Server::default()
     };

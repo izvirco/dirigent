@@ -3,16 +3,16 @@
 # bare executable in our tarball isn't, so computer use there runs the user's own install.
 set -eu
 
-version=0.62.1
+version=0.83.0
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64)
     archive=linux-x86_64-binary.tar.gz
-    sha256=2900f9860f62e9d95994243f68695fb08d930800d1e7045ca5d98c16023631c0
+    sha256=feb2b9728dd709ddc190676330c0b60354710c6ef3d36ccd3519e0da97c743c5
     file=cua-driver
     ;;
   MINGW*-x86_64 | MSYS*-x86_64)
     archive=windows-x86_64-binary.zip
-    sha256=6fce4254c42dfbf1cbd2d03340da259c5e3cd0d31254907322629c2d89675d9d
+    sha256=d532b60ee04f5186f585d4875b86ab079e0f07d291055d3c7530e7176300fa57
     file=cua-driver.exe
     ;;
   *)

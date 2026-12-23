@@ -9,6 +9,7 @@
   autoPatchelfHook,
   libx11,
   libxi,
+  libxtst,
   libxkbcommon,
   libxcb,
   wayland,
@@ -57,10 +58,10 @@ let
 
   cuaDriver = stdenvNoCC.mkDerivation rec {
     pname = "cua-driver";
-    version = "0.62.1";
+    version = "0.83.0";
     src = fetchurl {
       url = "https://github.com/trycua/cua/releases/download/cua-driver-rs-v${version}/cua-driver-rs-${version}-linux-x86_64-binary.tar.gz";
-      hash = "sha256-KQD5hg9i6dlZlCQ/aGlfsI2TCADR5wRcpdmMFgI2McA=";
+      hash = "sha256-/rK5co3XCd3BkGdjMMC2A1RxDG7z02zNNRng2pfHQ8U=";
     };
     # The archive has no directory of its own.
     sourceRoot = ".";
@@ -68,6 +69,7 @@ let
     buildInputs = [
       libx11
       libxi
+      libxtst
       libxkbcommon
       stdenv.cc.cc.lib
     ];
