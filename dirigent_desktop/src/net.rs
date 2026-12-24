@@ -223,14 +223,18 @@ async fn talk(
 ) -> Option<String> {
     let (mut sink, mut stream) = ws.split();
     let mut codec = Codec::new().inspect_err(|e| error!(host = %name, "zstd: {e:#}")).ok()?;
-    let mut greeted = false;
+    let (mut greeted, mut knows_leaving) = (false, false);
     let silent = tokio::time::sleep(HELLO_WAIT);
     tokio::pin!(silent);
     loop {
         let mut requests = vec![];
         tokio::select! {
             () = &mut silent, if !greeted => return Some("It took the connection and said nothing".to_owned()),
-            Some(req) = rx.recv(), if greeted => requests.push(req),
+            Some(req) = rx.recv(), if greeted => {
+                if knows_leaving || !matches!(req, ClientMessage::LeaveThread { .. }) {
+                    requests.push(req);
+                }
+            }
             frame = stream.next() => {
                 let messages = match frame? {
                     Ok(frame) => codec.unpack(name, frame),
@@ -244,6 +248,7 @@ async fn talk(
                             let which = if *protocol < dirigent_protocol::PROTOCOL { "that host" } else { "this app" };
                             return Some(format!("It runs Dirigent {version}, which {ours} here can't talk to: update {which}"));
                         }
+                        knows_leaving = wire.is_some();
                         if wire.is_some_and(|wire| wire.zstd) {
                             codec.encoder = Encoder::new().ok();
                         }

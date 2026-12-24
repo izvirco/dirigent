@@ -1566,7 +1566,11 @@ impl Dirigent {
             let stale = t.visuals.clear();
             self.drop_images(stale, cx);
         }
+        let left = self.open().map(|t| t.host.clone());
         self.pane = pane;
+        if let Some(host) = left.filter(|host| self.open().is_none_or(|t| t.host != *host)) {
+            self.request(&host, |id| ClientMessage::LeaveThread { id });
+        }
         self.hold_effort();
         if entering {
             self.load_composer(cx);

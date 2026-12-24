@@ -12,8 +12,8 @@ use dirigent_protocol::{ClientMessage, ListPoint, MAX_MESSAGE, ServerMessage};
 use futures_util::stream::SplitSink;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
@@ -84,7 +84,8 @@ fn tune(tcp: &mut TcpStream) {
 pub struct Conn {
     pub id: u64,
     pub out: mpsc::UnboundedSender<ServerMessage>,
-    pub reading: Arc<std::sync::Mutex<Option<crate::screen::Reading>>>,
+    pub reading: Arc<Mutex<Option<crate::screen::Reading>>>,
+    pub open: Arc<Mutex<Option<String>>>,
 }
 
 async fn upgrade(
@@ -151,25 +152,68 @@ impl Lists {
 
 struct Feed {
     rx: broadcast::Receiver<Arc<ServerMessage>>,
+    held: Option<Arc<ServerMessage>>,
+    open: Arc<Mutex<Option<String>>>,
     lists: Lists,
     peer: SocketAddr,
 }
 
+struct Lagged(u64);
+
 impl Feed {
     async fn next(&mut self) -> Option<Arc<ServerMessage>> {
-        loop {
+        let mut first = self.held.take();
+        while first.is_none() {
             let push = match self.rx.recv().await {
-                Ok(push) => self.lists.in_step(push),
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(peer = %self.peer, "client lagged, dropped {n} pushes");
-                    self.lists.catch_up()
-                }
+                Ok(push) => Ok(push),
+                Err(broadcast::error::RecvError::Lagged(n)) => Err(Lagged(n)),
                 Err(broadcast::error::RecvError::Closed) => return None,
             };
-            if push.is_some() {
-                return push;
+            first = self.for_client(push);
+        }
+        let first = first?;
+        if !matches!(&*first, ServerMessage::Event { event, .. } if event.is_delta()) {
+            return Some(first);
+        }
+        let mut whole = Arc::unwrap_or_clone(first);
+        while self.held.is_none() {
+            let push = match self.rx.try_recv() {
+                Ok(push) => Ok(push),
+                Err(broadcast::error::TryRecvError::Lagged(n)) => Err(Lagged(n)),
+                Err(_) => break,
+            };
+            if let (ServerMessage::Event { thread_id, event }, Ok(push)) = (&mut whole, &push)
+                && let ServerMessage::Event { thread_id: same, event: next } = &**push
+                && thread_id == same
+                && event.extend(next)
+            {
+                continue;
+            }
+            self.held = self.for_client(push);
+        }
+        Some(whole.into())
+    }
+
+    fn list(&mut self, id: u64, since: Option<ListPoint>) -> ServerMessage {
+        self.held.take_if(|push| matches!(**push, ServerMessage::Threads { .. } | ServerMessage::ThreadsChanged { .. }));
+        self.lists.reply(id, since)
+    }
+
+    fn for_client(&mut self, push: Result<Arc<ServerMessage>, Lagged>) -> Option<Arc<ServerMessage>> {
+        match push {
+            Ok(push) if self.streams_in_another_thread(&push) => None,
+            Ok(push) => self.lists.in_step(push),
+            Err(Lagged(n)) => {
+                warn!(peer = %self.peer, "client lagged, dropped {n} pushes");
+                self.lists.catch_up()
             }
         }
+    }
+
+    fn streams_in_another_thread(&self, push: &ServerMessage) -> bool {
+        let ServerMessage::Event { thread_id, event } = push else { return false };
+        let everything = self.lists.pushes == Pushes::Lists;
+        !everything && event.only_for_open_thread() && self.open.lock().unwrap().as_ref() != Some(thread_id)
     }
 }
 
@@ -184,7 +228,7 @@ impl Urgent {
         let pushes = self.feed.lists.pushes != Pushes::None;
         tokio::select! {
             biased;
-            Some((id, since)) = self.lists_asked.recv() => Some(self.feed.lists.reply(id, since).into()),
+            Some((id, since)) = self.lists_asked.recv() => Some(self.feed.list(id, since).into()),
             Some(reply) = self.replies.recv() => Some(reply.into()),
             Some(push) = self.feed.next(), if pushes => Some(push),
             else => None,
@@ -249,13 +293,14 @@ async fn connection(socket: WebSocket, svc: Arc<Service>, wire: Wire, peer: Sock
     let (ws_tx, mut ws_rx) = socket.split();
     let (out, replies) = mpsc::unbounded_channel::<ServerMessage>();
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let conn = Conn { id: NEXT.fetch_add(1, Ordering::Relaxed), out: out.clone(), reading: Default::default() };
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let conn = Conn { id, out: out.clone(), reading: Default::default(), open: Default::default() };
     let (blobs, blobs_rx) = mpsc::unbounded_channel::<ServerMessage>();
     let (screens, screens_rx) = mpsc::unbounded_channel::<ServerMessage>();
     let (asked, lists_asked) = mpsc::unbounded_channel::<(u64, Option<ListPoint>)>();
     let sent = (wire.pushes == Pushes::Lists).then(|| svc.listing.lock().unwrap().at().rev);
     let lists = Lists { svc: svc.clone(), pushes: wire.pushes, sent };
-    let feed = Feed { rx: svc.push.subscribe(), lists, peer };
+    let feed = Feed { rx: svc.push.subscribe(), held: None, open: conn.open.clone(), lists, peer };
     let outgoing = Outgoing { urgent: Urgent { lists_asked, replies, feed }, screens: screens_rx, blobs: blobs_rx };
 
     let _ = out.send(ServerMessage::Hello {
@@ -297,6 +342,11 @@ async fn connection(socket: WebSocket, svc: Arc<Service>, wire: Wire, peer: Sock
             match serde_json::from_str::<ClientMessage>(text) {
                 Ok(ClientMessage::ListThreads { id, since }) => drop(asked.send((id, since))),
                 Ok(req) => {
+                    match &req {
+                        ClientMessage::GetThread { thread_id, .. } => *conn.open.lock().unwrap() = Some(thread_id.clone()),
+                        ClientMessage::LeaveThread { .. } => *conn.open.lock().unwrap() = None,
+                        _ => {}
+                    }
                     let (svc, conn, blobs, screens) = (svc.clone(), conn.clone(), blobs.clone(), screens.clone());
                     tokio::spawn(async move {
                         let reply = svc.handle(req, &conn).await;
@@ -328,6 +378,7 @@ async fn connection(socket: WebSocket, svc: Arc<Service>, wire: Wire, peer: Sock
 mod tests {
     use super::*;
     use crate::storage::Storage;
+    use dirigent_protocol::transcript::Event;
     use tokio_tungstenite::tungstenite;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -436,6 +487,44 @@ mod tests {
             client.send(ClientMessage::ListProjects { id: 2 }).await;
             assert!(matches!(client.next().await, ServerMessage::Projects { .. }), "a push though nothing changed");
         }
+    }
+
+    #[tokio::test]
+    async fn what_streams_goes_to_the_clients_that_show_the_thread() {
+        let host = host(&["t", "u"]).await;
+        let mut client = Client::connect(&host, wire(Pushes::Changes)).await;
+        let mut older = Client::connect(&host, None).await;
+        let event = |thread_id: &str, event: Event| host.svc.push(ServerMessage::Event { thread_id: thread_id.into(), event });
+        let text = |delta: &str| Event::Text { index: 0, delta: delta.into() };
+        let got = async |client: &mut Client| {
+            event("t", Event::RunStart);
+            let mut got = vec![];
+            loop {
+                match client.next().await {
+                    ServerMessage::Event { event: Event::RunStart, .. } => return got,
+                    ServerMessage::Event { thread_id, event: Event::Text { delta, .. } } => got.push(thread_id + ": " + &delta),
+                    _ => {}
+                }
+            }
+        };
+
+        event("t", text("a"));
+        assert!(got(&mut client).await.is_empty(), "no thread is open");
+        assert_eq!(got(&mut older).await, ["t: a"]);
+
+        for (id, thread) in [(1, "u"), (2, "t")] {
+            client.send(ClientMessage::GetThread { id, thread_id: thread.into(), after: None }).await;
+        }
+        while !matches!(client.next().await, ServerMessage::Thread { reply_to: 2, .. }) {}
+        event("t", text("a"));
+        event("u", text("b"));
+        event("t", text("c"));
+        assert_eq!(got(&mut client).await.join("").replace("t: ", ""), "ac");
+
+        client.send(ClientMessage::LeaveThread { id: 3 }).await;
+        while !matches!(client.next().await, ServerMessage::Ok { reply_to: 3 }) {}
+        event("t", text("a"));
+        assert!(got(&mut client).await.is_empty(), "the thread was left");
     }
 
     #[tokio::test]

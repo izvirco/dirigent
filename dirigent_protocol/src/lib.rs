@@ -89,11 +89,19 @@ pub enum ClientMessage {
     /// host's entry at `after.seq` has `after.id`, the reply has only the entries after it;
     /// otherwise it has all of them. A thread's entries only grow and each has its own id, so a
     /// matching entry means the client's run matches the host's.
+    /// The connection has the thread open from then on, until it opens another or leaves it
+    /// (`LeaveThread`): one that takes changes (`wire::Pushes::Changes`) gets what streams
+    /// (`Event::only_for_open_thread`) of its open thread alone.
     GetThread {
         id: u64,
         thread_id: String,
         #[serde(default)]
         after: Option<EntryRef>,
+    },
+    /// The connection has no thread open any more (see `GetThread`). For a host that names a
+    /// `wire` in its `Hello`; an older one doesn't know it.
+    LeaveThread {
+        id: u64,
     },
     /// `workspace` starts the thread in an isolated git worktree / jj workspace of the
     /// project instead of its directory, checked out at `base` (anything git / jj resolve:
@@ -1198,6 +1206,7 @@ mod tests {
         roundtrip(ClientMessage::ListThreads { id: 1, since: Some(ListPoint { list: "l".into(), rev: 3 }) });
         roundtrip(ClientMessage::GetThread { id: 2, thread_id: "t".into(), after: None });
         roundtrip(ClientMessage::GetThread { id: 2, thread_id: "t".into(), after: Some(EntryRef { seq: 4, id: "e".into() }) });
+        roundtrip(ClientMessage::LeaveThread { id: 2 });
         roundtrip(ClientMessage::CreateThread {
             id: 3,
             thread_id: Some("01a182e2-9989-7681-9439-c15c752508f6".into()),
