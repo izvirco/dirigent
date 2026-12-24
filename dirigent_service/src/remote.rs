@@ -2,7 +2,7 @@ use crate::Service;
 use crate::storage::{Awaited, RemoteChild};
 use anyhow::{Result, bail};
 use dirigent_protocol::transcript::Notice;
-use dirigent_protocol::wire::{self, Pushes, Wire};
+use dirigent_protocol::wire::{self, Decoder, Pushes, Wire};
 use dirigent_protocol::{ClientMessage, HostInfo, ServerMessage, Settled};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
@@ -25,7 +25,24 @@ const RETRY_MAX: Duration = Duration::from_secs(60);
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 pub(crate) struct Remote {
-    ws: tokio::sync::Mutex<Ws>,
+    link: tokio::sync::Mutex<Link>,
+}
+
+struct Link {
+    ws: Ws,
+    decoder: Decoder,
+}
+
+impl Link {
+    async fn next(&mut self) -> Result<String> {
+        match self.ws.next().await {
+            Some(Ok(Message::Text(text))) => Ok(text.to_string()),
+            Some(Ok(Message::Binary(frame))) => Ok(self.decoder.text(&frame)?),
+            Some(Ok(_)) => Ok(String::new()),
+            Some(Err(e)) => Err(e.into()),
+            None => bail!("connection closed"),
+        }
+    }
 }
 
 impl Remote {
@@ -34,7 +51,7 @@ impl Remote {
             bail!("{error}");
         }
         let mut request = host.url.as_str().into_client_request()?;
-        request.headers_mut().insert(wire::HEADER, Wire { pushes: Pushes::None }.header().parse()?);
+        request.headers_mut().insert(wire::HEADER, Wire { pushes: Pushes::None, zstd: true }.header().parse()?);
         if let Some(bearer) = &host.bearer {
             request.headers_mut().insert(AUTHORIZATION, format!("Bearer {bearer}").parse()?);
         }
@@ -42,21 +59,22 @@ impl Remote {
             .max_message_size(Some(dirigent_protocol::MAX_MESSAGE))
             .max_frame_size(Some(dirigent_protocol::MAX_MESSAGE));
         let connect = async {
-            let (mut ws, _) = tokio_tungstenite::connect_async_with_config(request, Some(config), true).await?;
-            while let Some(message) = ws.next().await {
-                let Message::Text(text) = message? else { continue };
-                let Ok(ServerMessage::Hello { version, protocol, .. }) = serde_json::from_str(&text) else { continue };
+            let (ws, _) = tokio_tungstenite::connect_async_with_config(request, Some(config), true).await?;
+            let mut link = Link { ws, decoder: Decoder::new()? };
+            loop {
+                let text = link.next().await?;
+                let hello = text.lines().find_map(|m| serde_json::from_str(m).ok());
+                let Some(ServerMessage::Hello { version, protocol, .. }) = hello else { continue };
                 if protocol != dirigent_protocol::PROTOCOL {
                     let (ours, which) =
                         (dirigent_protocol::release::VERSION, if protocol < dirigent_protocol::PROTOCOL { "it" } else { "this host" });
                     bail!("it runs dirigent {version}, which {ours} here can't talk to: update {which}");
                 }
-                return Ok(ws);
+                return Ok(link);
             }
-            bail!("connection closed")
         };
         match tokio::time::timeout(CONNECT, connect).await {
-            Ok(Ok(ws)) => Ok(Self { ws: tokio::sync::Mutex::new(ws) }),
+            Ok(Ok(link)) => Ok(Self { link: tokio::sync::Mutex::new(link) }),
             Ok(Err(e)) => bail!("cannot reach {}: {e:#}", host.url),
             Err(_) => bail!("cannot reach {} (no answer in {}s)", host.url, CONNECT.as_secs()),
         }
@@ -67,29 +85,29 @@ impl Remote {
     }
 
     async fn exchange(&self, request: ClientMessage, id: u64) -> Result<ServerMessage> {
-        let mut ws = self.ws.lock().await;
-        ws.send(Message::Text(serde_json::to_string(&request)?.into())).await?;
+        let mut link = self.link.lock().await;
+        link.ws.send(Message::Text(serde_json::to_string(&request)?.into())).await?;
         let mut ping = tokio::time::interval(PING);
         let mut heard = Instant::now();
         loop {
             tokio::select! {
-                message = ws.next() => {
-                    let Some(message) = message else { bail!("connection closed") };
+                text = link.next() => {
+                    let text = text?;
                     heard = Instant::now();
-                    let Message::Text(text) = message? else { continue };
                     #[derive(serde::Deserialize)]
                     struct Peek {
                         reply_to: Option<u64>,
                     }
-                    if serde_json::from_str::<Peek>(&text).ok().and_then(|p| p.reply_to) == Some(id) {
-                        return Ok(serde_json::from_str(&text)?);
+                    let ours = |m: &&str| serde_json::from_str::<Peek>(m).ok().and_then(|p| p.reply_to) == Some(id);
+                    if let Some(reply) = text.lines().find(ours) {
+                        return Ok(serde_json::from_str(reply)?);
                     }
                 }
                 _ = ping.tick() => {
                     if heard.elapsed() > SILENCE {
                         bail!("the link went quiet: nothing in {}s", SILENCE.as_secs());
                     }
-                    ws.send(Message::Ping(Default::default())).await?;
+                    link.ws.send(Message::Ping(Default::default())).await?;
                 }
             }
         }

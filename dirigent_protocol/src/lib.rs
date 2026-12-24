@@ -479,6 +479,9 @@ pub enum ServerMessage {
         /// The `PROTOCOL` it speaks. 1 from a host that doesn't say.
         #[serde(default = "first_protocol")]
         protocol: u32,
+        /// The client's own `wire::HEADER`, as the host read it. `None` from a host from before.
+        #[serde(default)]
+        wire: Option<wire::Wire>,
     },
     /// Reply to `ListProjects`, or pushed (`reply_to: None`) whenever a project changes.
     Projects {
@@ -1439,9 +1442,10 @@ mod tests {
             at: 1,
             body: transcript::Body::User { content: vec![transcript::Block::text("hi")] },
         };
-        roundtrip(ServerMessage::Hello { host_name: "h".into(), version: "0".into(), service_id: "s".into(), protocol: PROTOCOL });
+        let wire = Some(wire::Wire { pushes: wire::Pushes::Changes, zstd: true });
+        roundtrip(ServerMessage::Hello { host_name: "h".into(), version: "0".into(), service_id: "s".into(), protocol: PROTOCOL, wire });
         let old: ServerMessage = serde_json::from_value(json!({"type":"hello","host_name":"h","version":"0.0.10"})).unwrap();
-        assert!(matches!(old, ServerMessage::Hello { protocol: 1, .. }));
+        assert!(matches!(old, ServerMessage::Hello { protocol: 1, wire: None, .. }));
         let at = ListPoint { list: "l".into(), rev: 3 };
         roundtrip(ServerMessage::Threads { reply_to: None, threads: vec![t.clone()], at: Some(at.clone()) });
         roundtrip(ServerMessage::ThreadsChanged { reply_to: Some(1), threads: vec![t.clone()], gone: vec!["u".into()], from: 2, at });

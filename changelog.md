@@ -30,6 +30,7 @@
 - Fixed: an agent that waited for a command in the same reply that started it was told "Nothing to wait for", and had to call `wait` again ([#301])
 - Settings that your nix config sets (a config file that links into the nix store, or to a sops-nix or agenix secret) are shown, but can't be edited in the app: a change there failed, or was gone after the next switch. The app also notices a switch while it runs ([#302])
 - A desktop gets only the threads that changed, not the whole list each time one does. With 635 threads that list was 515 KB for every step an agent took. After a lost connection it gets only what it missed ([#303])
+- What goes between a desktop and a remote host, and between hosts, is compressed: a transcript to about a fifth. Both sides need this version ([#304])
 
 [#267]: https://forge.sebba.dev/izvir/dirigent/changes/267
 [#271]: https://forge.sebba.dev/izvir/dirigent/changes/271
@@ -56,6 +57,7 @@
 [#301]: https://forge.sebba.dev/izvir/dirigent/changes/301
 [#302]: https://forge.sebba.dev/izvir/dirigent/changes/302
 [#303]: https://forge.sebba.dev/izvir/dirigent/changes/303
+[#304]: https://forge.sebba.dev/izvir/dirigent/changes/304
 
 ## 0.0.12
 
