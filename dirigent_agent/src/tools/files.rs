@@ -141,7 +141,7 @@ fn read(input: &ReadInput, cwd: &Path) -> Result<ToolOutput> {
         file.read_to_end(&mut head)?;
         return Ok(match images::process(&head, mime) {
             Ok(image) => {
-                let note = std::iter::once(format!("Read image file [{}]", image.mime)).chain(image.notes).collect::<Vec<_>>().join("\n");
+                let note = std::iter::once(format!("Read image file [{mime}]")).chain(image.notes).collect::<Vec<_>>().join("\n");
                 ToolOutput {
                     content: vec![Content::Text(note), Content::Image { mime: image.mime, data: image.data }],
                     ..Default::default()

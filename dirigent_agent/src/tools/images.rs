@@ -84,6 +84,12 @@ pub fn process(bytes: &[u8], mime: &str) -> Result<Image, String> {
     };
     let (width, height) = (image.width(), image.height());
     if supported && width <= MAX_SIDE && height <= MAX_SIDE && base64_len < MAX_BASE64 {
+        if mime == "image/png"
+            && !transparent(&image)
+            && let Some(data) = jpeg(&image, QUALITIES[0]).filter(|jpeg| jpeg.len() < bytes.len())
+        {
+            return Ok(Image { mime: "image/jpeg".into(), data, notes: vec![] });
+        }
         return Ok(Image { mime, data: bytes.to_vec(), notes: vec![] });
     }
     let scale = (MAX_SIDE as f64 / width as f64).min(MAX_SIDE as f64 / height as f64).min(1.);
@@ -119,19 +125,23 @@ fn decode(bytes: &[u8]) -> Option<DynamicImage> {
     Some(image)
 }
 
+fn transparent(image: &DynamicImage) -> bool {
+    image.color().has_alpha() && image.to_rgba8().pixels().any(|pixel| pixel[3] < u8::MAX)
+}
+
+fn jpeg(image: &DynamicImage, quality: u8) -> Option<Vec<u8>> {
+    let mut out = vec![];
+    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+    image.to_rgb8().write_with_encoder(encoder).ok().map(|()| out)
+}
+
 fn encode(image: &DynamicImage) -> Option<(&'static str, Vec<u8>)> {
     let fits = |data: &Vec<u8>| data.len().div_ceil(3) * 4 < MAX_BASE64;
     let png = {
         let mut out = Cursor::new(vec![]);
         image.write_to(&mut out, ImageFormat::Png).ok().map(|()| out.into_inner())
     };
-    let jpeg = |quality: u8| {
-        let mut out = vec![];
-        let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
-        // JPEG has no alpha.
-        image.to_rgb8().write_with_encoder(encoder).ok().map(|()| out)
-    };
-    let first = jpeg(QUALITIES[0]);
+    let first = jpeg(image, QUALITIES[0]);
     let mut candidates = vec![("image/png", png), ("image/jpeg", first)];
     if let (Some(p), Some(j)) = (&candidates[0].1, &candidates[1].1)
         && j.len() < p.len()
@@ -143,7 +153,7 @@ fn encode(image: &DynamicImage) -> Option<(&'static str, Vec<u8>)> {
             return Some((mime, data));
         }
     }
-    QUALITIES[1..].iter().find_map(|q| jpeg(*q).filter(fits)).map(|data| ("image/jpeg", data))
+    QUALITIES[1..].iter().find_map(|q| jpeg(image, *q).filter(fits)).map(|data| ("image/jpeg", data))
 }
 
 #[cfg(test)]
@@ -176,5 +186,36 @@ mod tests {
         assert_eq!((converted.mime.as_str(), converted.notes.len()), ("image/png", 1));
         assert!(process(b"not an image", "image/bmp").is_err());
         assert_eq!(sniff(b"BM, said the cow"), None);
+    }
+
+    fn noisy(width: u32, height: u32, corner_alpha: u8) -> Vec<u8> {
+        let mut seed = 1u32;
+        let mut image = image::RgbaImage::from_fn(width, height, |x, y| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let noise = (seed >> 28) as u8;
+            image::Rgba([(x / 16) as u8 + noise, (y / 16) as u8 + noise, 90 + noise, 255])
+        });
+        image.get_pixel_mut(0, 0)[3] = corner_alpha;
+        let mut out = Cursor::new(vec![]);
+        image.write_to(&mut out, ImageFormat::Png).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn a_big_screenshot_goes_as_a_jpeg_of_the_same_size() {
+        let screenshot = noisy(1200, 800, 255);
+        assert!(screenshot.len().div_ceil(3) * 4 < MAX_BASE64);
+        let sent = process(&screenshot, "image/png").unwrap();
+        assert_eq!((sent.mime.as_str(), sniff(&sent.data), sent.notes.len()), ("image/jpeg", Some("image/jpeg"), 0));
+        assert!(sent.data.len() * 3 < screenshot.len(), "{} of {}", sent.data.len(), screenshot.len());
+        let seen = image::load_from_memory(&sent.data).unwrap();
+        assert_eq!((seen.width(), seen.height()), (1200, 800));
+        assert_eq!(process(&sent.data, "image/jpeg").unwrap(), sent);
+    }
+
+    #[test]
+    fn a_png_with_transparency_stays_as_it_is() {
+        let sprite = noisy(400, 300, 0);
+        assert_eq!(process(&sprite, "image/png").unwrap(), Image { mime: "image/png".into(), data: sprite, notes: vec![] });
     }
 }
