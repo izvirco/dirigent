@@ -61,6 +61,9 @@ use gpui::{App, AppContext, Context, Focusable, Keystroke, QuitMode, TitlebarOpt
 use gpui_platform::application;
 use std::sync::{Arc, Mutex};
 
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() {
     // gpui-fast can keep a list's rows over a scroll and only paint them again. Not for this
     // app yet: a frame that renders the thread again paints twice with it (17.6 ms against
