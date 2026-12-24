@@ -44,6 +44,7 @@ mod theme;
 mod thread;
 mod titlebar;
 mod toasts;
+mod transcripts;
 mod update;
 mod usage;
 mod view;

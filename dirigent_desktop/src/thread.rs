@@ -10,10 +10,11 @@ use crate::ruler;
 use crate::select::{Doc, Keys};
 use crate::theme::{self, Fonts, Status, dollars, kilo, text, u};
 use crate::titlebar;
+use crate::transcripts::load_when_hovered;
 use crate::view::{Echo, Item, Pending, Stats, Step, ToolCall, Work, split_image_refs};
 use crate::visual::{Picture, Visuals};
 use crate::working;
-use dirigent_protocol::transcript::{Body, SHOWN_RESULT_CHARS, Stop};
+use dirigent_protocol::transcript::SHOWN_RESULT_CHARS;
 use dirigent_protocol::visuals::WIDTH;
 use dirigent_protocol::{PromptMode, Setup, ThreadSummary};
 use dirigent_service::vcs::default_base;
@@ -154,8 +155,10 @@ fn header_actions(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElem
     let fork_source = summary.and_then(|s| s.forked_from.clone()).and_then(|from| {
         let name = this.summary(&host, &from.thread_id)?.name.clone().unwrap_or_else(|| "Untitled".into());
         let host = host.clone();
+        let load = load_when_hovered(&host, &from.thread_id, cx);
         Some(
             theme::icon_button("hdr-fork", "git-fork", cx, move |this, cx| this.open_fork_source(&host, &from, cx))
+                .on_hover(load)
                 .tooltip(theme::tooltip(format!("Forked from {name}"))),
         )
     });
@@ -846,7 +849,7 @@ fn composer(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Div
     let no_target = matches!(this.pane, Pane::Draft { target: None });
     let (model_chip, effort_chip) = model_chips(this, false, cx);
 
-    let usage = (!drafting).then(|| this.open().and_then(|t| context_usage(t).map(|u| (t, u)))).flatten().map(|(t, used)| {
+    let usage = (!drafting).then(|| this.open().and_then(|t| t.timeline.context_tokens.map(|u| (t, u)))).flatten().map(|(t, used)| {
         let window = this.current_model().map(|m| m.context_window).unwrap_or(0);
         let label = if window > 0 { format!("{}/{}", kilo(used), kilo(window)) } else { kilo(used) };
         div()
@@ -1292,14 +1295,6 @@ fn glow() -> impl Iterator<Item = Div> {
     })
 }
 
-fn context_usage(t: &OpenThread) -> Option<u64> {
-    let branch = t.entries.last().map(|last| dirigent_protocol::transcript::branch(&t.entries, &last.id)).unwrap_or_default();
-    branch.into_iter().rev().find_map(|e| match &e.body {
-        Body::Assistant(a) if !matches!(a.stop, Stop::Error | Stop::Aborted) => Some(a.usage.prompt() + a.usage.output).filter(|n| *n > 0),
-        _ => None,
-    })
-}
-
 fn stats_card(t: &OpenThread) -> AnyElement {
     let s = Stats::of(&t.entries);
     let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
@@ -1460,6 +1455,7 @@ fn child_line(id: String, host: &str, thread_id: &str, text: &str, cx: &mut Cont
         .text_color(rgba(theme::t().fg_2))
         .cursor_pointer()
         .hover(|d| d.text_color(rgba(theme::t().fg)))
+        .on_hover(load_when_hovered(&host, &thread_id, cx))
         .on_click(cx.listener(move |this, _, _, cx| this.open_by_id(&thread_id, &host, cx)))
         .on_mouse_down(
             MouseButton::Right,

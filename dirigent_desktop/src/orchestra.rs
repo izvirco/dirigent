@@ -4,6 +4,7 @@ use crate::menu::Side;
 use crate::projects::Threads;
 use crate::theme::{self, Status, text, u};
 use crate::thread::{self, duration, elapsed};
+use crate::transcripts::load_when_hovered;
 use dirigent_protocol::{Spend, ThreadSummary};
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, canvas, div, prelude::*, rgba};
 use std::collections::HashSet;
@@ -207,6 +208,7 @@ fn thread_row(
         )
         .children(action);
     tree_row(format!("agent/{h}/{tid}"), depth, ROW, selected, cx, move |this, cx| this.select_thread(&h, &tid, cx))
+        .on_hover(load_when_hovered(host, &t.id, cx))
         .group("agent")
         .child(status.glyph())
         .child(

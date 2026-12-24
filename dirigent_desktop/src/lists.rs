@@ -3,6 +3,7 @@ use crate::icons::icon;
 use crate::menu::{self, Side};
 use crate::projects::Group;
 use crate::theme::{self, Status, text, u};
+use crate::transcripts::load_when_hovered;
 use crate::{projects, sidebar, thread, titlebar};
 use dirigent_protocol::ThreadSummary;
 use gpui::{
@@ -423,7 +424,9 @@ pub fn breadcrumb(
         .map(|v| {
             let open = |id: &'static str| {
                 let (h, pid) = (v.host.clone(), v.id.clone());
-                div().id(id).occlude().cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.select_thread(&h, &pid, cx)))
+                let load = load_when_hovered(&h, &pid, cx);
+                let open = cx.listener(move |this, _, _, cx| this.select_thread(&h, &pid, cx));
+                div().id(id).occlude().cursor_pointer().on_hover(load).on_click(open)
             };
             (
                 open("crumb-parent-glyph").flex_shrink_0().child(v.status.glyph()),
@@ -580,6 +583,7 @@ fn thread_row(host: &str, t: &ThreadSummary, cols: Columns, now: i64, this: &Dir
         .cursor_pointer()
         .hover(|d| d.bg(rgba(theme::t().raised)))
         .on_click(cx.listener(move |this, _, _, cx| this.select_thread(&h, &id, cx)))
+        .on_hover(load_when_hovered(host, &t.id, cx))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.show_thread_menu(&h4, &id4, ThreadAt::List, ev.position, cx)),
