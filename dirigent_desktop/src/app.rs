@@ -1222,7 +1222,7 @@ impl Dirigent {
                 }
                 self.hold_effort();
             }
-            ServerMessage::Threads { reply_to, threads } => {
+            ServerMessage::Threads { reply_to, threads, .. } => {
                 let was_running = self.is_running();
                 let ran: HashSet<String> =
                     self.host(&host).map(|h| h.threads.iter().filter(|t| t.running()).map(|t| t.id.clone()).collect()).unwrap_or_default();
@@ -1352,7 +1352,10 @@ impl Dirigent {
             }
             ServerMessage::Focus { thread_id } => self.show_thread(&host, &thread_id, cx),
             ServerMessage::Update { version, .. } => self.on_host_update(&host, version),
-            ServerMessage::Search { .. } | ServerMessage::Hosts { .. } | ServerMessage::ThreadSettled { .. } => {}
+            ServerMessage::Search { .. }
+            | ServerMessage::Hosts { .. }
+            | ServerMessage::ThreadSettled { .. }
+            | ServerMessage::ThreadsChanged { .. } => {}
             ServerMessage::ThreadCreated { reply_to, thread } => {
                 let pending = self.take_pending(&host, reply_to);
                 if let Some(h) = self.host_mut(&host)
@@ -1386,7 +1389,7 @@ impl Dirigent {
             ServerMessage::Error { reply_to, message } => {
                 if reply_to.is_some_and(|id| self.change_answered(&host, id)) {
                     self.request(&host, |id| ClientMessage::ListProjects { id });
-                    self.request(&host, |id| ClientMessage::ListThreads { id });
+                    self.request(&host, |id| ClientMessage::ListThreads { id, since: None });
                 }
                 if let Some(blob) = reply_to.and_then(|id| self.blob_requests.get(&host)?.get(&id)) {
                     tracing::info!(%host, %blob, "blob fetch failed: {message}");

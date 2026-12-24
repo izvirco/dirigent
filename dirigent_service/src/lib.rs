@@ -5,6 +5,7 @@ mod dirs;
 pub mod forge;
 mod git;
 pub mod hosts;
+mod listing;
 mod live;
 mod logging;
 mod mcp;
@@ -31,6 +32,7 @@ use dirigent_protocol::{
     ClientMessage, FirstPrompt, HostInfo, ModelInfo, Notify, PromptMode, Report, ServerMessage, Settled, Setup, ThreadSummary, TitleGen,
     Vcs,
 };
+use listing::Listing;
 use live::Live;
 use server::Conn;
 use std::collections::HashMap;
@@ -68,13 +70,14 @@ pub struct Service {
     agent: Arc<Agent>,
     models: Arc<Proxy>,
     live: Live,
+    listing: Mutex<Listing>,
     missing: Mutex<Missing>,
     starting: Mutex<HashMap<String, Starting>>,
     logins: mcp::Logins,
     proxy: proxy::Poller,
     screens: screen::Screens,
     watchers: remote::Watchers,
-    pub push: broadcast::Sender<ServerMessage>,
+    pub push: broadcast::Sender<Arc<ServerMessage>>,
     list_due: tokio::sync::Notify,
     lists_pushed: tokio::sync::watch::Sender<u64>,
     pub host_name: String,
@@ -99,8 +102,33 @@ enum Moving {
 }
 
 impl Service {
+    fn new(dirs: AgentDirs, storage: Storage) -> Result<Arc<Self>> {
+        let service_id = storage.service_id()?;
+        let models = Arc::new(Proxy::new(dirs.clone()));
+        let svc = Arc::new_cyclic(|this| Self {
+            storage: Mutex::new(storage),
+            agent: Agent::new(dirs, Arc::new(AgentHost(this.clone())), models.clone()),
+            models,
+            live: Live::default(),
+            listing: Default::default(),
+            missing: Default::default(),
+            starting: Default::default(),
+            logins: Default::default(),
+            proxy: Default::default(),
+            screens: Default::default(),
+            watchers: Default::default(),
+            push: broadcast::channel(1024).0,
+            list_due: Default::default(),
+            lists_pushed: tokio::sync::watch::channel(0).0,
+            host_name: platform::host_name(),
+            service_id,
+        });
+        svc.refresh_listing()?;
+        Ok(svc)
+    }
+
     fn push(&self, msg: ServerMessage) {
-        let _ = self.push.send(msg);
+        let _ = self.push.send(Arc::new(msg));
     }
 
     fn threads(&self) -> Result<Vec<ThreadSummary>> {
@@ -140,10 +168,19 @@ impl Service {
         self.storage.lock().unwrap().thread_tools(thread_id)
     }
 
+    fn refresh_listing(&self) -> Result<()> {
+        let mut listing = self.listing.lock().unwrap();
+        let from = listing.at().rev;
+        listing.update(self.threads()?);
+        if listing.at().rev > from {
+            self.push(listing.changes(None, from));
+        }
+        Ok(())
+    }
+
     fn push_threads(&self) {
-        match self.threads() {
-            Ok(threads) => self.push(ServerMessage::Threads { reply_to: None, threads }),
-            Err(e) => error!("list threads: {e:#}"),
+        if let Err(e) = self.refresh_listing() {
+            error!("list threads: {e:#}");
         }
         self.lists_pushed.send_modify(|n| *n += 1);
     }
@@ -198,7 +235,7 @@ impl Service {
             | ClientMessage::AddProject { id, .. }
             | ClientMessage::ListDirs { id, .. }
             | ClientMessage::RemoveProject { id, .. }
-            | ClientMessage::ListThreads { id }
+            | ClientMessage::ListThreads { id, .. }
             | ClientMessage::GetThread { id, .. }
             | ClientMessage::CreateThread { id, .. }
             | ClientMessage::MoveToWorkspace { id, .. }
@@ -280,7 +317,7 @@ impl Service {
                 self.push_threads();
                 ServerMessage::Ok { reply_to: id }
             }
-            ClientMessage::ListThreads { id } => ServerMessage::Threads { reply_to: Some(id), threads: self.threads()? },
+            ClientMessage::ListThreads { id, .. } => ServerMessage::Threads { reply_to: Some(id), threads: self.threads()?, at: None },
             ClientMessage::GetThread { id, thread_id, after } => {
                 let session = self.agent.session(&thread_id);
                 if let Some(session) = &session {
@@ -1277,32 +1314,13 @@ pub async fn run(port: u16, run_as: RunAs) -> Result<()> {
     agent::prepare(&dirs);
     let storage = open_storage(&dirs.data)?;
     let cut_off = storage.cut_off_unless_copied(&dirs.data)?;
-    let service_id = storage.service_id()?;
-    let host_name = platform::host_name();
-    info!(host = %host_name, data = %data_dir().display(), version = dirigent_protocol::release::VERSION, "service started");
+    info!(host = %platform::host_name(), data = %data_dir().display(), version = dirigent_protocol::release::VERSION, "service started");
     if cfg!(target_os = "linux")
         && let Err(e) = tokio::task::spawn_blocking(move || isolate_commands(run_as)).await?
     {
         warn!("agents' commands get no cgroup of their own (a systemd unit needs `Delegate=yes` and `OOMPolicy=continue`): {e:#}");
     }
-    let models = Arc::new(Proxy::new(dirs.clone()));
-    let svc = Arc::new_cyclic(|this| Service {
-        storage: Mutex::new(storage),
-        agent: Agent::new(dirs, Arc::new(AgentHost(this.clone())), models.clone()),
-        models,
-        live: Live::default(),
-        missing: Mutex::new(Default::default()),
-        starting: Mutex::new(Default::default()),
-        logins: Default::default(),
-        proxy: Default::default(),
-        screens: Default::default(),
-        watchers: Default::default(),
-        push: broadcast::channel(1024).0,
-        list_due: Default::default(),
-        lists_pushed: tokio::sync::watch::channel(0).0,
-        host_name,
-        service_id,
-    });
+    let svc = Service::new(dirs, storage)?;
     *RUNNING.lock().unwrap() = Some((svc.agent.clone(), tokio::runtime::Handle::current()));
 
     tokio::spawn({

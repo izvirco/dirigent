@@ -2,6 +2,7 @@ use crate::Service;
 use crate::storage::{Awaited, RemoteChild};
 use anyhow::{Result, bail};
 use dirigent_protocol::transcript::Notice;
+use dirigent_protocol::wire::{self, Pushes, Wire};
 use dirigent_protocol::{ClientMessage, HostInfo, ServerMessage, Settled};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
@@ -33,6 +34,7 @@ impl Remote {
             bail!("{error}");
         }
         let mut request = host.url.as_str().into_client_request()?;
+        request.headers_mut().insert(wire::HEADER, Wire { pushes: Pushes::None }.header().parse()?);
         if let Some(bearer) = &host.bearer {
             request.headers_mut().insert(AUTHORIZATION, format!("Bearer {bearer}").parse()?);
         }

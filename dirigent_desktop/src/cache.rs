@@ -2,7 +2,7 @@ use crate::input::Content;
 use crate::outbox::Change;
 use anyhow::Result;
 use dirigent_protocol::transcript::{Assistant, Body, Entry};
-use dirigent_protocol::{ModelInfo, Project, ThreadSummary};
+use dirigent_protocol::{ListPoint, ModelInfo, Project, ThreadSummary};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -74,7 +74,12 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Re
 
 pub struct Cache {
     conn: Connection,
-    listed: HashMap<String, Vec<ThreadSummary>>,
+    listed: HashMap<String, Listed>,
+}
+
+struct Listed {
+    threads: Vec<ThreadSummary>,
+    at: Option<ListPoint>,
 }
 
 impl Cache {
@@ -213,8 +218,30 @@ impl Cache {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn set_threads(&mut self, host: &str, threads: &[ThreadSummary]) -> Result<()> {
-        let before = self.listed.remove(host);
+    pub fn list_point(&self, host: &str) -> Option<ListPoint> {
+        self.listed.get(host)?.at.clone()
+    }
+
+    pub fn change_threads(
+        &mut self,
+        host: &str,
+        changed: Vec<ThreadSummary>,
+        gone: &[String],
+        from: u64,
+        at: ListPoint,
+    ) -> Result<Option<Vec<ThreadSummary>>> {
+        let builds_on = |l: &&Listed| l.at.as_ref().is_some_and(|held| held.list == at.list && held.rev >= from);
+        let Some(listed) = self.listed.get(host).filter(builds_on) else { return Ok(None) };
+        let replaced: HashSet<&str> = changed.iter().map(|t| &t.id).chain(gone).map(String::as_str).collect();
+        let mut threads: Vec<_> = listed.threads.iter().filter(|t| !replaced.contains(t.id.as_str())).cloned().collect();
+        threads.extend(changed);
+        threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        self.set_threads(host, &threads, Some(at))?;
+        Ok(Some(threads))
+    }
+
+    pub fn set_threads(&mut self, host: &str, threads: &[ThreadSummary], at: Option<ListPoint>) -> Result<()> {
+        let before = self.listed.remove(host).map(|l| l.threads);
         let known: HashMap<&str, &ThreadSummary> = before.iter().flatten().map(|t| (t.id.as_str(), t)).collect();
         let listed: HashSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
         let gone: Vec<&str> = known.keys().copied().filter(|id| !listed.contains(id)).collect();
@@ -266,7 +293,7 @@ impl Cache {
             }
         }
         tx.commit()?;
-        self.listed.insert(host.to_owned(), threads.to_vec());
+        self.listed.insert(host.to_owned(), Listed { threads: threads.to_vec(), at });
         Ok(())
     }
 
@@ -473,9 +500,9 @@ mod tests {
     #[test]
     fn renaming_a_host_keeps_its_cache() {
         let mut c = Cache::in_memory().unwrap();
-        c.set_threads("old", &[thread("t1")]).unwrap();
+        c.set_threads("old", &[thread("t1")], None).unwrap();
         c.set_link("old", "p1", Some("g")).unwrap();
-        c.set_threads("new", &[thread("stale")]).unwrap();
+        c.set_threads("new", &[thread("stale")], None).unwrap();
         c.rename_host("old", "new").unwrap();
         assert!(c.threads("old").unwrap().is_empty());
         assert_eq!(c.threads("new").unwrap().iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["t1"]);
@@ -584,7 +611,7 @@ mod tests {
         t.updated_at = 5;
         let mut u = thread("u");
         u.updated_at = 9;
-        cache.set_threads("h", &[t, u]).unwrap();
+        cache.set_threads("h", &[t, u], None).unwrap();
         cache.conn.execute("INSERT INTO snoozed VALUES ('h', 't', 5), ('h', 'u', 7), ('h', 'gone', 1)", []).unwrap();
         assert_eq!(cache.take_legacy_snoozes("h").unwrap(), vec!["t".to_owned()]);
         assert!(cache.take_legacy_snoozes("h").unwrap().is_empty());
@@ -595,7 +622,7 @@ mod tests {
         let mut cache = Cache::in_memory().unwrap();
         let mut old = thread("old");
         old.archived = true;
-        cache.set_threads("h", &[thread("t"), old]).unwrap();
+        cache.set_threads("h", &[thread("t"), old], None).unwrap();
         cache.conn.execute("INSERT INTO pinned VALUES ('h', 't'), ('h', 'gone')", []).unwrap();
         cache.conn.execute("INSERT INTO seen VALUES ('h', 't', 5), ('h', 'old', 7), ('h', 'gone', 1)", []).unwrap();
         assert_eq!(cache.take_legacy_pins("h").unwrap(), vec!["t".to_owned()]);
@@ -607,7 +634,7 @@ mod tests {
     #[test]
     fn a_later_list_replaces_the_one_before() {
         let mut cache = Cache::in_memory().unwrap();
-        cache.set_threads("h", &[thread("same"), thread("renamed"), thread("gone")]).unwrap();
+        cache.set_threads("h", &[thread("same"), thread("renamed"), thread("gone")], None).unwrap();
         let entry =
             Entry { seq: 0, id: "e".into(), parent_id: None, at: 0, body: dirigent_protocol::transcript::Body::User { content: vec![] } };
         for id in ["same", "gone"] {
@@ -617,7 +644,7 @@ mod tests {
         let mut renamed = thread("renamed");
         renamed.name = Some("a name".into());
         let mut list = [thread("new"), renamed, thread("same")];
-        cache.set_threads("h", &list).unwrap();
+        cache.set_threads("h", &list, None).unwrap();
 
         let mut cached = cache.threads("h").unwrap();
         cached.sort_by(|a, b| a.id.cmp(&b.id));
@@ -625,6 +652,24 @@ mod tests {
         assert_eq!(cached, list);
         assert_eq!(cache.entries("h", "same").unwrap().len(), 1);
         assert!(cache.entries("h", "gone").unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_change_replaces_the_threads_it_names() {
+        let mut cache = Cache::in_memory().unwrap();
+        let at = |rev| ListPoint { list: "l".into(), rev };
+        let thread = |id: &str, updated_at| ThreadSummary { updated_at, ..thread(id) };
+        assert_eq!(cache.change_threads("h", vec![thread("t", 1)], &[], 0, at(1)).unwrap(), None, "no list to change");
+        assert_eq!(cache.list_point("h"), None);
+
+        cache.set_threads("h", &[thread("c", 3), thread("b", 2), thread("a", 1)], Some(at(4))).unwrap();
+        let changed = cache.change_threads("h", vec![thread("a", 5), thread("d", 4)], &["b".into()], 4, at(6)).unwrap().unwrap();
+        assert_eq!(changed, [thread("a", 5), thread("d", 4), thread("c", 3)]);
+        assert_eq!(cache.threads("h").unwrap(), changed);
+        assert_eq!(cache.list_point("h"), Some(at(6)));
+        assert_eq!(cache.change_threads("h", vec![], &[], 7, at(8)).unwrap(), None, "the change to 7 never came");
+        let restarted = ListPoint { list: "m".into(), rev: 7 };
+        assert_eq!(cache.change_threads("h", vec![], &[], 0, restarted).unwrap(), None, "another list");
     }
 
     #[test]
@@ -638,7 +683,7 @@ mod tests {
         t.forked_from = Some(dirigent_protocol::ForkedFrom { thread_id: "s".into(), entry_id: "e1".into() });
         t.parent_id = Some("p".into());
         t.parent_service = Some("5f0c".into());
-        cache.set_threads("h", std::slice::from_ref(&t)).unwrap();
+        cache.set_threads("h", std::slice::from_ref(&t), None).unwrap();
         assert_eq!(cache.threads("h").unwrap(), vec![t]);
     }
 
@@ -707,7 +752,7 @@ mod tests {
         cache.set_draft("h", "t", &content, &images[1..]).unwrap();
         assert_eq!(cache.draft("h", "t").unwrap().1.len(), 1);
 
-        cache.set_threads("h", &[thread("other")]).unwrap();
+        cache.set_threads("h", &[thread("other")], None).unwrap();
         assert!(cache.draft("h", "t").is_none());
         assert_eq!(cache.draft("", "").unwrap().0.text, "new");
 
