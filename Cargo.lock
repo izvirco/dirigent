@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "dirigent_agent"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1575,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "dirigent_android"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "dirigent_desktop",
  "gpui_platform_android",
@@ -1583,7 +1583,7 @@ dependencies = [
 
 [[package]]
 name = "dirigent_api"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "axum",
@@ -1603,7 +1603,7 @@ dependencies = [
 
 [[package]]
 name = "dirigent_auth"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1616,7 +1616,7 @@ dependencies = [
 
 [[package]]
 name = "dirigent_cli"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "dirigent_service",
@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "dirigent_desktop"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "anyrender",
@@ -1670,7 +1670,7 @@ dependencies = [
 
 [[package]]
 name = "dirigent_protocol"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "serde",
  "serde_json",
@@ -1679,7 +1679,7 @@ dependencies = [
 
 [[package]]
 name = "dirigent_service"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "anyhow",
  "async-trait",
