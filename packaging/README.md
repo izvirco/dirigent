@@ -422,8 +422,9 @@ sign in to the forge and Join again; their usage in between is back-filled, up t
 
 Master is always the next version, in draft: `[workspace.package] version` in `Cargo.toml` (semver) is the version
 of the top `changelog.md` section, `## <version> (draft)`. Each section is a one-line summary, then a glanceable
-list: a short line per change, ending in a link to its forge change (`([#101])`, with `[#101]: <change url>` under
-the section's list). The app shows the changelog after updating (`dirigent_desktop/src/changelog.rs`).
+list: a short line per change a user would notice, ending in a link to its forge change (`([#101])`, with
+`[#101]: <change url>` under the section's list). The app shows the changelog after updating
+(`dirigent_desktop/src/changelog.rs`).
 
 **A nightly**, any time and as often as you like: Actions › Release › Run workflow, channel `nightly` (the
 default). Nothing to edit first. It is a prerelease of the draft version named by the time of the run (UTC),

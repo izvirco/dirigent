@@ -1,40 +1,35 @@
-## 0.0.13 (draft)
+## 0.0.13
 
-- A thread connects to an MCP server when it first uses it, not when it starts. A server that can't connect tells the agent why, not you with a toast ([#267])
-- An agent can spawn a sub-agent on another host. It hears back when that one finishes, as from a local one, and the sub-agent shows in its tree with the host's name ([#273])
-- Fixed: when Dirigent stopped while a thread worked (killed, quit or updated), your next message there showed twice and joined the stopped work as a steer ([#274])
-- A thread that waits over an hour on a sub-agent, a job or a tool call no longer pays to write its whole context to Claude's prompt cache again when it goes on. It reads the cache every 55 minutes while it waits, at a twentieth of the price or less ([#275])
-- Fixed: a thread opened in the middle of a reply, such as a sub-agent you switch back to, showed none of the reasoning or text streamed before ([#271])
-- Fixed: on a Linux remote host, one command that ran out of memory stopped the service, and every agent's work with it. Now the kernel kills that command alone, its agent is told how much memory it used, and the others go on. All commands together get 90% of the memory and no swap. A systemd unit you wrote yourself needs `OOMPolicy=continue` and `Delegate=yes`, and the app needs systemd 253 ([#276], [#297])
-- Agents that were working when Dirigent stopped go on by themselves when it is back: after a crash, a reboot, an update or quitting the app. An agent whose run hits a bug is started again too. After three times in an hour it stays stopped ([#297])
-- Fixed: a desktop open on a machine that also runs the service took its port while it restarted, and the service then failed every 5 seconds ([#297])
-- Claude keeps a thread's prompt cache for an hour whatever account your proxy uses. Behind an API key it was five minutes, and a thread that went on after a longer wait wrote its whole context again. There, writing to the cache now costs twice the input price, not 1.25 times ([#283])
-- Switching to a thread no longer downloads its whole transcript: the host sends only the entries the desktop lacks, usually none. On a long thread that was 8 MB per switch ([#284])
-- Fixed: switching to a long thread showed its queued messages a second or more late ([#284])
-- Fixed: with several linked directories on one host, a click in a new thread's host menu worked only on the first ([#286])
-- Copying a link, a path or a thread ID from a menu no longer shows a notification ([#289])
-- Windows and Linux installs ship Cua Driver 0.83.0. On Windows, typing over a selection no longer types the text twice, and Chrome and Electron windows scroll in the background. On Linux the driver also needs `libXtst`. A desktop has it, and a headless remote host may need it installed for computer use (`libxtst6` on Debian and Ubuntu) ([#285])
-- Right-click a thread in the inbox, the workpool or a project's list for the menu its sidebar card has: rename it, regenerate its title, copy its link or ID ([#287])
-- LaTeX formulas in messages show as math: `$…$` and `\(…\)` in the line, `$$…$$` and `\[…\]` on their own. Copying one gives its source ([#282])
-- Settings › Notifications: while Dirigent isn't in focus, it can flash its taskbar icon or send a system notification when an agent asks you something, a thread finishes, or something goes wrong. A click on the notification opens the thread, and a finished one can be archived, snoozed or pinned from there (not on macOS). Only the icon, for questions, is on by default. On Wayland there are notifications but no flashing icon ([#288])
-- Fixed: a running tool call lost its timer and timeout when you switched to another thread and back. A call on its tool's default timeout shows that too ([#292])
-- Every command an agent runs has a timeout, so one that hangs no longer keeps its thread in the workpool for good: 10 minutes for `bash` unless the agent sets another, and one the agent must set for `async_bash`. Only the servers and watchers it leaves running have none ([#293])
-- Fixed: in a project with a `flake.nix`, a thread an agent started showed no message until its nix dev shell was active ([#294])
-- Click "context compacted" in a thread to read the summary its agent goes on with. Past compactions have it too ([#296])
-- Fixed: after a compaction on Anthropic's side, the work log stayed on the work before it ([#296])
-- Fixed: the work log went blank after a reply that called no tools ([#296])
-- Settings › Agent › Send Claude only the new messages (beta, off by default): Claude's API holds a thread's conversation for some minutes, and a request sends what is new instead of all of it. Token counts and prices stay the same. Behind a Claude login, leave it off while your proxy is CLIProxyAPI 8.1.37 or older: after a pause of 5 minutes or more, a thread could write its whole context to the prompt cache again ([#298])
-- After a compaction on Anthropic's side, the reply is a request of its own, about half a second later. A connection that breaks in between no longer loses the summary ([#298])
-- Screenshots take much less room in what is sent to the model: a PNG goes into a thread as a JPEG of the same width and height when that is smaller, about a fifth of the size for a game capture or a render. In the thread you see that JPEG too. The file on disk and the pictures in replies stay as they are, and a PNG with transparency is sent as before ([#299])
-- Fixed: a message from one agent to another often came too late, once the other one had finished its work. A working agent now always gets it after its current tool calls ([#300])
-- Fixed: an agent that waited for a command in the same reply that started it was told "Nothing to wait for", and had to call `wait` again ([#301])
-- Settings that your nix config sets (a config file that links into the nix store, or to a sops-nix or agenix secret) are shown, but can't be edited in the app: a change there failed, or was gone after the next switch. The app also notices a switch while it runs ([#302])
-- A desktop gets only the threads that changed, not the whole list each time one does. With 635 threads that list was 515 KB for every step an agent took. After a lost connection it gets only what it missed ([#303])
-- What goes between a desktop and a remote host, and between hosts, is compressed: a transcript to about a fifth. Both sides need this version ([#304])
-- A remote host sends a reply as it is written only to a desktop that has the thread open. The finished messages of every thread still arrive as they happen, so any thread opens at once and reads offline ([#305])
-- An agent that reads a thread on another host downloads what was said there, not the whole transcript and the list of every thread ([#306])
-- A thread's images load as you scroll to them, not all when it opens. Until one is there, a box of its size keeps its place, so nothing moves ([#307])
-- Fixed: editing or forking a message before its image had loaded left the image out ([#307])
+Agents that carry on after a crash, much less traffic with remote hosts, and math in replies.
+
+- Agents go on by themselves after a crash, a reboot, an update or a quit, but not after this first update ([#297])
+- If you wrote the service's systemd unit yourself, add `OOMPolicy=continue` and `Delegate=yes` to it ([#276], [#297])
+- Agents can spawn sub-agents on other hosts ([#273])
+- LaTeX formulas in messages show as math ([#290])
+- Turn on system notifications in Settings › Notifications, for when Dirigent isn't in focus ([#288])
+- Remote hosts send only what's new, compressed once both sides are on 0.0.13 ([#284], [#303], [#304], [#305], [#306])
+- Images load as you scroll to them ([#307])
+- Right-click a thread in any list to rename it or copy its link ([#287])
+- Click "context compacted" to read the summary ([#296])
+- A hung command no longer holds its thread forever: commands now time out ([#293])
+- MCP servers connect on first use, and a failure goes to the agent, not to a toast ([#267])
+- Claude's prompt cache stays warm while a thread waits on a job or a sub-agent ([#275])
+- Behind an API key, Claude's prompt cache lasts an hour, not 5 minutes, but writing to it costs more ([#283])
+- Settings › Agent: send Claude only the new messages (beta); leave it off behind a Claude login on CLIProxyAPI 8.1.37 or older ([#298])
+- Screenshots go to the model as much smaller JPEGs ([#299])
+- Settings that your nix config sets are read-only in the app ([#302])
+- Cua Driver 0.83.0; headless Linux hosts may need `libXtst` for computer use ([#285])
+- Fixed: on Linux, a command that ran out of memory stopped every agent ([#276], [#297])
+- Fixed: a restarting service failed when a desktop on its machine had taken its port ([#297])
+- Fixed: a message to a thread that was cut off showed twice ([#274])
+- Fixed: a thread opened mid-reply missed what had streamed before ([#271])
+- Fixed: queued messages showed up late in long threads ([#284])
+- Fixed: messages between agents often came too late ([#300])
+- Fixed: in a new thread's host menu, a click worked only on a host's first linked directory ([#286])
+- Fixed: a running tool call lost its timer when you switched threads ([#292])
+- Fixed: with a `flake.nix`, a thread an agent started stayed empty until its dev shell was ready ([#294])
+- Fixed: the work log went blank after a reply without tool calls, and got stuck after a compaction ([#296])
+- Fixed: editing or forking a message could drop its image ([#307])
 
 [#267]: https://forge.sebba.dev/izvir/dirigent/changes/267
 [#271]: https://forge.sebba.dev/izvir/dirigent/changes/271
@@ -42,14 +37,13 @@
 [#274]: https://forge.sebba.dev/izvir/dirigent/changes/274
 [#275]: https://forge.sebba.dev/izvir/dirigent/changes/275
 [#276]: https://forge.sebba.dev/izvir/dirigent/changes/276
-[#282]: https://forge.sebba.dev/izvir/dirigent/issues/282
 [#283]: https://forge.sebba.dev/izvir/dirigent/changes/283
 [#284]: https://forge.sebba.dev/izvir/dirigent/changes/284
 [#285]: https://forge.sebba.dev/izvir/dirigent/changes/285
 [#286]: https://forge.sebba.dev/izvir/dirigent/changes/286
 [#287]: https://forge.sebba.dev/izvir/dirigent/changes/287
 [#288]: https://forge.sebba.dev/izvir/dirigent/changes/288
-[#289]: https://forge.sebba.dev/izvir/dirigent/changes/289
+[#290]: https://forge.sebba.dev/izvir/dirigent/changes/290
 [#292]: https://forge.sebba.dev/izvir/dirigent/changes/292
 [#293]: https://forge.sebba.dev/izvir/dirigent/changes/293
 [#294]: https://forge.sebba.dev/izvir/dirigent/changes/294
@@ -58,7 +52,6 @@
 [#298]: https://forge.sebba.dev/izvir/dirigent/changes/298
 [#299]: https://forge.sebba.dev/izvir/dirigent/changes/299
 [#300]: https://forge.sebba.dev/izvir/dirigent/changes/300
-[#301]: https://forge.sebba.dev/izvir/dirigent/changes/301
 [#302]: https://forge.sebba.dev/izvir/dirigent/changes/302
 [#303]: https://forge.sebba.dev/izvir/dirigent/changes/303
 [#304]: https://forge.sebba.dev/izvir/dirigent/changes/304
