@@ -138,9 +138,10 @@ impl Service {
     }
 
     pub(crate) async fn proxy(&self, samples: Vec<ProxySample>, ask: bool) -> Proxy {
+        let declared = config::declared(&self.agent.dirs.proxy_file());
         let held = match config::Proxy::load(&self.agent.dirs) {
             Ok(held) => held,
-            Err(e) => return Proxy { models_error: Some(format!("{e:#}")), ..Proxy::default() },
+            Err(e) => return Proxy { declared, models_error: Some(format!("{e:#}")), ..Proxy::default() },
         };
         let served = match (held.url.is_empty(), ask) {
             (true, _) => Ok(vec![]),
@@ -155,6 +156,7 @@ impl Service {
         let state = self.proxy.state.lock().unwrap();
         Proxy {
             url: held.url,
+            declared,
             key: !held.api_key.is_empty(),
             management_key,
             models,

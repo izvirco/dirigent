@@ -1,6 +1,6 @@
 use crate::app::{Dirigent, ThreadAt};
 use crate::projects::{self, HostState};
-use crate::settings::{saved_to, section, switch};
+use crate::settings::{section, switch};
 use crate::theme::{self, Status, text, u};
 use crate::toasts::ThreadRef;
 use dirigent_protocol::release;
@@ -258,7 +258,7 @@ fn show_with_osascript(title: String, body: String, cx: &App) {
     .detach();
 }
 
-pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> Vec<Div> {
+pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
     let t = theme::t();
     let channels: Vec<Channel> = [Channel::Icon, Channel::System].into_iter().filter(|c| c.supported(cx)).collect();
     let line = |label: &'static str| {
@@ -279,10 +279,7 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> Vec<Div> {
         .collect();
     let note = (!Channel::Icon.supported(cx))
         .then(|| div().pt_2().text_size(text::sm()).text_color(rgba(t.fg_2)).child("Apps can't flash their taskbar icon on Wayland."));
-    vec![
-        section("While Dirigent isn't in focus", theme::stack().child(head).children(rows).children(note)),
-        saved_to(&crate::config::path()),
-    ]
+    section("While Dirigent isn't in focus", theme::stack().child(head).children(rows).children(note))
 }
 
 #[cfg(test)]

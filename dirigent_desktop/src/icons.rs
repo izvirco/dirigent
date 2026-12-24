@@ -35,6 +35,7 @@ icons!(
     "git-fork",
     "hourglass",
     "list",
+    "lock",
     "logs",
     "message-circle-question",
     "minus",

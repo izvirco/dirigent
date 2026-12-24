@@ -593,8 +593,12 @@ contents into its option first. An option left unset leaves its file to the app:
 | `proxy.json` (data dir)              | `proxyFile`     | a secret's file (sops-nix, agenix) the user can read, never the store |
 | `mcp-auth.json`, `forge.json` (data) | none            | sign-ins the service writes: Settings › MCP servers, `login`          |
 
-A declared file can't be changed from Settings: a save or a removal fails, naming the link
-(`write …/agent.toml (a link to /nix/store/…-agent.toml): …`). A link stays when its option goes: delete it.
+A declared file can't be changed from Settings, which shows what it holds with the controls locked. The service
+refuses a save or a removal too, naming the link (`…/agent.toml (a link to /nix/store/…-agent.toml) is set by your
+nix config: change it there`). The same goes for a desktop's `config.toml` and `hosts.toml` that home-manager links.
+What counts is where the link ends: in `/nix/store`, or in `/run` but for its `media` (`declared` in
+`dirigent_agent/src/config.rs`). One that ends in a file of the user's (`mkOutOfStoreSymlink`) stays editable. A link
+stays when its option goes: delete it.
 `service.toml` and `hosts.toml` stay the user's to edit.
 
 A switch leaves a running service as it is (`restartIfChanged = false`), as a restart would cut off the agents at

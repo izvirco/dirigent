@@ -1176,7 +1176,9 @@ impl Dirigent {
                     self.focus_composer(cx);
                 }
             }
-            ServerMessage::McpServers { reply_to, servers, path } => self.on_mcp_servers(&host, reply_to, servers, path, cx),
+            ServerMessage::McpServers { reply_to, servers, path, declared } => {
+                self.on_mcp_servers(&host, reply_to, servers, path, declared, cx)
+            }
             ServerMessage::McpStatus { reply_to, status } => self.on_mcp_status(&host, reply_to, status),
             ServerMessage::LoginStep { login, step } => self.on_login_step(&host, login, step, cx),
             ServerMessage::Projects { projects, .. } => {

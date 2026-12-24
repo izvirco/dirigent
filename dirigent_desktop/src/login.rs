@@ -54,6 +54,7 @@ impl Dirigent {
     pub(crate) fn show_host(&mut self, host: String) {
         if host != self.shown_host.host {
             self.shown_host.host = host;
+            self.proxy.declared = false;
             self.mcp.reset();
         }
     }
