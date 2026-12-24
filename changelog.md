@@ -10,6 +10,7 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 - Remote hosts send only what's new, compressed once both sides are on 0.0.13 ([#284], [#303], [#304], [#305], [#306])
 - Images load as you scroll to them ([#307])
 - In a project with a `flake.nix`, the model answers without waiting for the dev shell ([#311])
+- A host answers at once, even while it sends a long thread ([#312])
 - Right-click a thread in any list to rename it or copy its link ([#287])
 - Click "context compacted" to read the summary ([#296])
 - A hung command no longer holds its thread forever: commands now time out ([#293])
@@ -62,6 +63,7 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 [#306]: https://forge.sebba.dev/izvir/dirigent/changes/306
 [#307]: https://forge.sebba.dev/izvir/dirigent/changes/307
 [#311]: https://forge.sebba.dev/izvir/dirigent/changes/311
+[#312]: https://forge.sebba.dev/izvir/dirigent/changes/312
 [#320]: https://forge.sebba.dev/izvir/dirigent/changes/320
 
 ## 0.0.12

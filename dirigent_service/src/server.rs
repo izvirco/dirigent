@@ -377,7 +377,6 @@ async fn connection(socket: WebSocket, svc: Arc<Service>, wire: Wire, peer: Sock
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::Storage;
     use dirigent_protocol::Notify;
     use dirigent_protocol::transcript::{Body, Entry, Event, Notice};
     use serde_json::json;
@@ -392,12 +391,12 @@ mod tests {
 
     async fn host(threads: &[&str]) -> Host {
         let dirs = tempfile::tempdir().unwrap();
-        let storage = Storage::in_memory().unwrap();
+        let agent_dirs = crate::AgentDirs { config: dirs.path().join("config"), data: dirs.path().join("data") };
+        let storage = crate::open_storage(&agent_dirs.data).unwrap();
         storage.get_or_add_project("p", "/p", None, 1).unwrap();
         for id in threads {
             storage.create_thread(id, "p", "/p", None, Some(id), 1).unwrap();
         }
-        let agent_dirs = crate::AgentDirs { config: dirs.path().join("config"), data: dirs.path().join("data") };
         let svc = Service::new(agent_dirs, storage).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}/ws", listener.local_addr().unwrap());
@@ -489,6 +488,31 @@ mod tests {
             client.send(ClientMessage::ListProjects { id: 2 }).await;
             assert!(matches!(client.next().await, ServerMessage::Projects { .. }), "a push though nothing changed");
         }
+    }
+
+    #[tokio::test]
+    async fn what_a_thread_does_is_pushed_with_what_is_stored_of_it() {
+        let host = host(&["t", "u"]).await;
+        let mut client = Client::connect(&host, wire(Pushes::Changes)).await;
+        client.list(None).await;
+        let step = async |client: &mut Client, change: &dyn Fn(&Service)| {
+            change(&host.svc);
+            host.svc.push_threads();
+            let ServerMessage::ThreadsChanged { threads, .. } = client.next().await else { panic!("not a change") };
+            let [t] = &threads[..] else { panic!("not the one thread that changed: {threads:?}") };
+            (t.id.clone(), t.running(), t.jobs, t.pinned)
+        };
+        let t = |running, jobs, pinned| ("t".to_owned(), running, jobs, pinned);
+        assert_eq!(step(&mut client, &|svc| svc.live.begin_run("t")).await, t(true, 0, false));
+        assert_eq!(step(&mut client, &|svc| svc.storage.lock().unwrap().set_pinned("t", true).unwrap()).await, t(true, 0, true));
+        assert_eq!(step(&mut client, &|svc| svc.live.set_jobs("t", 2, 0)).await, t(true, 2, true));
+        let settled = step(&mut client, &|svc| {
+            svc.live.settle("t");
+        });
+        assert_eq!(settled.await, t(false, 2, true));
+        client.send(ClientMessage::ListThreads { id: 2, since: None, only: Some("t".into()) }).await;
+        let ServerMessage::Threads { reply_to: Some(2), threads, .. } = client.next().await else { panic!("not the thread") };
+        assert_eq!(threads.iter().map(|t| (t.id.as_str(), t.jobs, t.pinned)).collect::<Vec<_>>(), [("t", 2, true)]);
     }
 
     #[tokio::test]

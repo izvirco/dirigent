@@ -39,16 +39,18 @@ use server::Conn;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::Duration;
-use storage::Storage;
+use storage::{ForClients, Storage};
 use tokio::sync::broadcast;
 use tracing::{debug, error, info, warn};
 
 pub use auth::{KEY_USAGE, key_command};
 pub use logging::init_logging;
 
+const DB: &str = "service.db";
+static READS_AT_ONCE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 const IDLE_UNLOAD: Duration = Duration::from_secs(30 * 60);
 const LIST_EVERY: Duration = Duration::from_millis(100);
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(3);
@@ -124,35 +126,18 @@ impl Service {
             host_name: platform::host_name(),
             service_id,
         });
-        svc.refresh_listing()?;
+        drop(svc.refresh_listing()?);
         Ok(svc)
+    }
+
+    async fn read<T: Send + 'static>(&self, read: impl FnOnce(&Storage) -> Result<T> + Send + 'static) -> Result<T> {
+        let _one_of_few = READS_AT_ONCE.acquire().await?;
+        let db = self.agent.dirs.data.join(DB);
+        tokio::task::spawn_blocking(move || read(&Storage::open_to_read(&db)?)).await?
     }
 
     fn push(&self, msg: ServerMessage) {
         let _ = self.push.send(Arc::new(msg));
-    }
-
-    fn threads(&self) -> Result<Vec<ThreadSummary>> {
-        let (mut threads, awaiting) = {
-            let storage = self.storage.lock().unwrap();
-            (storage.list_threads()?, storage.awaiting_remote()?)
-        };
-        let missing = self.missing.lock().unwrap();
-        let starting = self.starting.lock().unwrap();
-        for t in &mut threads {
-            t.running_since = self.live.running_since(&t.id).or(t.prompted_at.filter(|_| starting.contains_key(&t.id)));
-            let jobs = self.live.jobs(&t.id);
-            (t.jobs, t.free_jobs) = (jobs.waited_on, jobs.left_running);
-            t.awaits_remote = awaiting.contains(&t.id);
-            t.workspace_missing = missing.threads.contains(&t.id);
-            t.setup = match starting.get(&t.id) {
-                Some(Starting::MakingWorkspace) => Some(Setup::Workspace),
-                _ => self.live.nix_shell(&t.id).then_some(Setup::NixShell),
-            };
-            t.compacting_since = self.live.compacting_since(&t.id);
-            t.screen = t.running_since.is_some() && self.screens.has(&t.id);
-        }
-        Ok(threads)
     }
 
     fn image_sizes<'a>(&self, ids: impl IntoIterator<Item = &'a str>) -> ImageSizes {
@@ -198,14 +183,33 @@ impl Service {
         self.storage.lock().unwrap().thread_tools(thread_id)
     }
 
-    fn refresh_listing(&self) -> Result<()> {
+    fn refresh_listing(&self) -> Result<MutexGuard<'_, Listing>> {
         let mut listing = self.listing.lock().unwrap();
+        let (awaiting, (stored, gone)) = {
+            let storage = self.storage.lock().unwrap();
+            (storage.awaiting_remote()?, storage.take_changed_threads()?)
+        };
+        let missing = self.missing.lock().unwrap();
+        let starting = self.starting.lock().unwrap();
+        let runtime = |t: &mut ThreadSummary| {
+            t.running_since = self.live.running_since(&t.id).or(t.prompted_at.filter(|_| starting.contains_key(&t.id)));
+            let jobs = self.live.jobs(&t.id);
+            (t.jobs, t.free_jobs) = (jobs.waited_on, jobs.left_running);
+            t.awaits_remote = awaiting.contains(&t.id);
+            t.workspace_missing = missing.threads.contains(&t.id);
+            t.setup = match starting.get(&t.id) {
+                Some(Starting::MakingWorkspace) => Some(Setup::Workspace),
+                _ => self.live.nix_shell(&t.id).then_some(Setup::NixShell),
+            };
+            t.compacting_since = self.live.compacting_since(&t.id);
+            t.screen = t.running_since.is_some() && self.screens.has(&t.id);
+        };
         let from = listing.at().rev;
-        listing.update(self.threads()?);
+        listing.update(stored, gone, runtime);
         if listing.at().rev > from {
             self.push(listing.changes(None, from));
         }
-        Ok(())
+        Ok(listing)
     }
 
     fn push_threads(&self) {
@@ -229,15 +233,9 @@ impl Service {
 
     fn sweep_workspaces(&self) {
         let relocations = self.missing.lock().unwrap().relocations;
-        let threads = match self.storage.lock().unwrap().list_threads() {
-            Ok(threads) => threads,
-            Err(_) => return,
-        };
-        let now: std::collections::HashSet<String> = threads
-            .into_iter()
-            .filter(|t| t.workspace.as_deref().is_some_and(|w| !vcs::is_workspace(Path::new(w))))
-            .map(|t| t.id)
-            .collect();
+        let Ok(workspaces) = self.storage.lock().unwrap().workspaces() else { return };
+        let now: std::collections::HashSet<String> =
+            workspaces.into_iter().filter(|(_, workspace)| !vcs::is_workspace(Path::new(workspace))).map(|(id, _)| id).collect();
         {
             let mut missing = self.missing.lock().unwrap();
             let relocated_meanwhile = missing.relocations != relocations;
@@ -349,36 +347,32 @@ impl Service {
                 ServerMessage::Ok { reply_to: id }
             }
             ClientMessage::ListThreads { id, only, .. } => {
-                let mut threads = self.threads()?;
-                threads.retain(|t| only.as_ref().is_none_or(|only| t.id == *only));
-                ServerMessage::Threads { reply_to: Some(id), threads, at: None }
+                let listing = self.refresh_listing()?;
+                match only {
+                    Some(only) => {
+                        ServerMessage::Threads { reply_to: Some(id), threads: listing.get(&only).cloned().into_iter().collect(), at: None }
+                    }
+                    None => listing.whole(Some(id)),
+                }
             }
             ClientMessage::GetThread { id, thread_id, turns: true, .. } => {
-                let entries = self.storage.lock().unwrap().get_thread(&thread_id)?.ok_or_else(|| anyhow!("no such thread"))?;
-                ServerMessage::Thread { reply_to: id, thread_id, entries: dirigent::turns(entries), after: None, sizes: Default::default() }
+                let of = thread_id.clone();
+                let turns = self.read(move |storage| Ok(storage.get_thread(&of)?.map(dirigent::turns))).await?;
+                let entries = turns.ok_or_else(|| anyhow!("no such thread"))?;
+                ServerMessage::Thread { reply_to: id, thread_id, entries, after: None, sizes: Default::default() }
             }
             ClientMessage::GetThread { id, thread_id, after, turns: false, sizes_of } => {
-                let session = self.agent.session(&thread_id);
-                if let Some(session) = &session {
+                if let Some(session) = self.agent.session(&thread_id) {
                     session.resend_queue();
                 }
-                let (entries, after) = {
-                    let storage = self.storage.lock().unwrap();
-                    let newer = match &after {
-                        Some(after) => storage.entries_after(&thread_id, after)?,
-                        None => None,
-                    };
-                    match newer {
-                        Some(entries) => (entries, after.map(|after| after.seq)),
-                        None => (storage.get_thread(&thread_id)?.ok_or_else(|| anyhow!("no such thread"))?, None),
-                    }
-                };
-                if let Some(session) = session {
+                let of = thread_id.clone();
+                let read = self.read(move |storage| storage.for_clients(&of, after.as_ref())).await?;
+                let ForClients { entries, after, images } = read.ok_or_else(|| anyhow!("no such thread"))?;
+                let sizes = self.image_sizes(images.iter().chain(&sizes_of).map(String::as_str));
+                if let Some(session) = self.agent.session(&thread_id) {
                     session.resend_stream();
                 }
-                let sizes = self.image_sizes(entries.iter().flat_map(Entry::message_images).chain(sizes_of.iter().map(String::as_str)));
-                let entries = entries.into_iter().map(Entry::for_clients).collect();
-                ServerMessage::Thread { reply_to: id, thread_id, entries, after, sizes }
+                ServerMessage::StoredThread { reply_to: id, thread_id, entries, after, sizes }
             }
             ClientMessage::LeaveThread { id } => ServerMessage::Ok { reply_to: id },
             ClientMessage::CreateThread {
@@ -460,7 +454,7 @@ impl Service {
                     self.starting.lock().unwrap().remove(&thread_id);
                     self.push_threads_soon();
                 }
-                let thread = self.threads()?.into_iter().find(|t| t.id == thread_id).unwrap_or(thread);
+                let thread = self.refresh_listing()?.get(&thread_id).cloned().unwrap_or(thread);
                 ServerMessage::ThreadCreated { reply_to: id, thread: Box::new(thread) }
             }
             ClientMessage::MoveToWorkspace { id, thread_id, base } => {
@@ -475,17 +469,10 @@ impl Service {
                 ServerMessage::Ok { reply_to: id }
             }
             ClientMessage::VcsStatus { id, path } => {
-                tokio::task::spawn_blocking(move || {
-                    let dir = Path::new(&path);
-                    let (vcs, dirty) = match vcs::detect(dir).map(|v| (v, vcs::dirty(v, dir))) {
-                        Some((v, Ok(dirty))) => (Some(v), dirty),
-                        _ => (None, false),
-                    };
-                    let branch = vcs.and_then(|v| vcs::branch(v, dir));
-                    let refs = vcs.map(|v| vcs::refs(v, dir)).unwrap_or_default();
-                    ServerMessage::VcsStatus { reply_to: id, path, vcs, dirty, branch, refs }
-                })
-                .await?
+                let dir = PathBuf::from(&path);
+                let (vcs, status) = tokio::task::spawn_blocking(move || vcs::status(&dir)).await?.unzip();
+                let vcs::Status { dirty, branch, refs } = status.unwrap_or_default();
+                ServerMessage::VcsStatus { reply_to: id, path, vcs, dirty, branch, refs }
             }
             ClientMessage::Prompt { id, thread_id, text, mode, model, effort, images, title, tools } => {
                 anyhow::ensure!(!self.starting(&thread_id), "the thread is still starting; try again in a moment");
@@ -590,7 +577,8 @@ impl Service {
             }
             ClientMessage::GenerateTitle { id, title, text } => title::generate(&*self.models, &title, &text, None).await?.reply(id),
             ClientMessage::RetitleThread { id, thread_id, model, reasoning } => {
-                let (prompts, reply) = self.storage.lock().unwrap().conversation(&thread_id)?;
+                let of = thread_id.clone();
+                let (prompts, reply) = self.read(move |storage| storage.conversation(&of)).await?;
                 anyhow::ensure!(!prompts.is_empty(), "the thread has no messages to name it from");
                 let settings = TitleGen { model, reasoning, prompt: title::PROMPT.into() };
                 let r = title::generate(&*self.models, &settings, &title::digest(&prompts, reply.as_deref()), None).await?;
@@ -600,13 +588,12 @@ impl Service {
                 r.reply(id)
             }
             ClientMessage::GetBlob { id, blob_id } => {
-                let (mime_type, bytes) = self.storage.lock().unwrap().blob(&blob_id)?.ok_or_else(|| anyhow!("no such blob"))?;
-                ServerMessage::Blob {
-                    reply_to: id,
-                    blob_id,
-                    mime_type,
-                    data: base64::Engine::encode(&base64::prelude::BASE64_STANDARD, bytes),
-                }
+                let read = move |storage: &Storage| {
+                    let (mime_type, bytes) = storage.blob(&blob_id)?.ok_or_else(|| anyhow!("no such blob"))?;
+                    let data = base64::Engine::encode(&base64::prelude::BASE64_STANDARD, bytes);
+                    Ok(ServerMessage::Blob { reply_to: id, blob_id, mime_type, data })
+                };
+                self.read(read).await?
             }
             ClientMessage::GetScreen { id, thread_id, frame, offset } => {
                 let piece = self.screens.piece(&conn.reading, &thread_id, frame, usize::try_from(offset)?).await;
@@ -621,7 +608,7 @@ impl Service {
                 }
             }
             ClientMessage::ListUsage { id, since, until, bucket_ms } => {
-                ServerMessage::Usage { reply_to: id, buckets: self.storage.lock().unwrap().usage(since, until, bucket_ms)? }
+                ServerMessage::Usage { reply_to: id, buckets: self.read(move |storage| storage.usage(since, until, bucket_ms)).await? }
             }
             ClientMessage::ListProxy { id, since, until, bucket_ms } => {
                 self.poll_proxy(proxy::FRESH_MS).await;
@@ -727,7 +714,8 @@ impl Service {
                 ServerMessage::Ok { reply_to: id }
             }
             ClientMessage::SearchThreads { id, query, limit } => {
-                ServerMessage::Search { reply_to: id, hits: self.storage.lock().unwrap().search(&query, limit.clamp(1, 100))? }
+                let hits = self.read(move |storage| storage.search(&query, limit.clamp(1, 100))).await?;
+                ServerMessage::Search { reply_to: id, hits }
             }
             ClientMessage::DeleteThread { id, thread_id } => {
                 anyhow::ensure!(!self.starting(&thread_id), "the thread is still starting; try again in a moment");
@@ -950,7 +938,7 @@ impl Service {
         let (repo, vcs) = self.thread_repo(thread_id)?;
         let recreating = self.storage.lock().unwrap().thread_workspace(thread_id)?.is_some();
         anyhow::ensure!(
-            recreating || moving == Moving::NewThread || !vcs::dirty(vcs, &repo)?,
+            recreating || moving == Moving::NewThread || !vcs::status_of(vcs, &repo)?.dirty,
             "the working copy has uncommitted changes; commit them first"
         );
         let dest = self.workspace_dir(thread_id);
@@ -1020,22 +1008,24 @@ impl Service {
         if let Some(workspace) = workspace {
             tokio::task::spawn_blocking(move || vcs::update_stale(Path::new(&workspace))).await?;
         }
-        let thread = {
-            let storage = self.storage.lock().unwrap();
-            let cwd = storage.thread_cwd(thread_id)?.ok_or_else(|| anyhow!("no such thread"))?;
-            let (model, effort) = storage.thread_model(thread_id)?;
-            Thread {
-                id: thread_id.to_owned(),
-                cwd,
-                entries: storage.get_thread(thread_id)?.unwrap_or_default(),
-                model,
-                effort,
-                tools: storage.thread_tools(thread_id)?,
+        loop {
+            let relocations = self.missing.lock().unwrap().relocations;
+            let id = thread_id.to_owned();
+            let load = move |storage: &Storage| {
+                let cwd = storage.thread_cwd(&id)?.ok_or_else(|| anyhow!("no such thread"))?;
+                let (model, effort) = storage.thread_model(&id)?;
+                let (entries, tools) = (storage.get_thread(&id)?.unwrap_or_default(), storage.thread_tools(&id)?);
+                Ok(Thread { id, cwd, entries, model, effort, tools })
+            };
+            let thread = self.read(load).await?;
+            let missing = self.missing.lock().unwrap();
+            let relocated_meanwhile = missing.relocations != relocations;
+            if !relocated_meanwhile {
+                self.screens.clear(thread_id);
+                info!(thread = %thread_id, "session loaded");
+                return Ok(self.agent.load(thread));
             }
-        };
-        self.screens.clear(thread_id);
-        info!(thread = %thread_id, "session loaded");
-        Ok(self.agent.load(thread))
+        }
     }
 
     fn run_ended(self: &Arc<Self>, thread_id: &str) {
@@ -1158,8 +1148,8 @@ impl dirigent_agent::Host for AgentHost {
 
     fn children_busy(&self, thread_id: &str) -> bool {
         let Some(svc) = self.0.upgrade() else { return false };
-        svc.threads().map_or(true, |threads| {
-            threads.iter().any(|t| {
+        svc.refresh_listing().map_or(true, |listing| {
+            listing.threads().any(|t| {
                 (t.id == thread_id && t.awaits_remote) || (t.parent_id.as_deref() == Some(thread_id) && (t.running() || t.jobs > 0))
             })
         })
@@ -1261,7 +1251,7 @@ pub fn shutdown() {
 }
 
 pub(crate) fn open_storage(data: &Path) -> Result<Storage> {
-    Storage::open(&data.join("service.db"))
+    Storage::open(&data.join(DB))
 }
 
 /// Take `--data-dir DIR` / `--config-dir DIR` from the command line, every binary's only
@@ -1423,6 +1413,32 @@ mod tests {
         let (dirs, operands) = parse_dirs(args.iter().map(|s| s.to_string()))?;
         assert!(operands.is_empty());
         Ok(dirs)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_session_that_loads_while_its_thread_moves_works_where_it_moved_to() {
+        use dirigent_protocol::transcript::Block;
+        let dir = tempfile::tempdir().unwrap();
+        let [old, new] = ["old", "new"].map(|name| dir.path().join(name).to_string_lossy().into_owned());
+        [&old, &new].iter().for_each(|path| std::fs::create_dir(path).unwrap());
+        let dirs = AgentDirs { config: dir.path().join("config"), data: dir.path().join("data") };
+        let storage = open_storage(&dirs.data).unwrap();
+        storage.get_or_add_project("p", &old, None, 1).unwrap();
+        storage.create_thread("t", "p", &old, None, None, 1).unwrap();
+        let takes_long_to_read = Body::User { content: vec![Block::text("word ".repeat(4 << 20))] };
+        storage.append_entry("t", Entry { seq: 0, id: "e".into(), parent_id: None, at: 1, body: takes_long_to_read }, 1).unwrap();
+        let svc = Service::new(dirs, storage).unwrap();
+        for wait_ms in 0..12 {
+            svc.unload("t");
+            svc.storage.lock().unwrap().set_cwd("t", &old, None).unwrap();
+            let loader = svc.clone();
+            let loading = tokio::spawn(async move { loader.ensure_loaded("t").await.map(drop) });
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            svc.relocate("t", &new, Some(&new), "moved").unwrap();
+            loading.await.unwrap().unwrap();
+            let works_in = svc.agent.session("t").map(|session| session.env.cwd.clone());
+            assert!(works_in.is_none_or(|cwd| cwd == Path::new(&new)), "moved after {wait_ms} ms");
+        }
     }
 
     #[test]

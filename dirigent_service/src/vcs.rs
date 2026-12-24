@@ -40,17 +40,75 @@ pub fn update_stale(path: &Path) {
     let _ = run("jj", path, &["log", "-r", "@", "--no-graph", "-T", "''"]);
 }
 
+fn repos_around(path: &Path) -> (bool, bool) {
+    // jj and git look for their repo from where a link leads, not from the link.
+    let Ok(path) = path.canonicalize() else { return (false, false) };
+    let around = |name: &str| path.ancestors().any(|dir| dir.join(name).exists());
+    (around(".jj"), around(".git"))
+}
+
 pub fn detect(path: &Path) -> Option<Vcs> {
-    if !path.is_dir() {
-        return None;
-    }
-    if run("jj", path, &["root", "--ignore-working-copy"]).is_ok() {
+    let (jj, git) = repos_around(path);
+    if jj && run("jj", path, &["root", "--ignore-working-copy"]).is_ok() {
         return Some(Vcs::Jj);
     }
-    if run("git", path, &["rev-parse", "--show-toplevel"]).is_ok() {
-        return Some(Vcs::Git);
+    (git && run("git", path, &["rev-parse", "--show-toplevel"]).is_ok()).then_some(Vcs::Git)
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Status {
+    /// Uncommitted changes. For jj the working copy is always a commit, so these mean `@` is not
+    /// empty.
+    pub dirty: bool,
+    pub branch: Option<String>,
+    pub refs: Vec<String>,
+}
+
+pub fn status(path: &Path) -> Option<(Vcs, Status)> {
+    let (jj, git) = repos_around(path);
+    if jj {
+        match status_of(Vcs::Jj, path) {
+            Ok(status) => return Some((Vcs::Jj, status)),
+            Err(_) if detect(path) == Some(Vcs::Jj) => return None,
+            Err(_) => {}
+        }
     }
-    None
+    let status = git.then(|| status_of(Vcs::Git, path))?.ok()?;
+    Some((Vcs::Git, status))
+}
+
+pub fn status_of(vcs: Vcs, path: &Path) -> Result<Status> {
+    let mut status = Status::default();
+    match vcs {
+        Vcs::Git => {
+            let (files, refs) = std::thread::scope(|scope| {
+                let refs = scope.spawn(|| run("git", path, &["for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/tags"]));
+                (run("git", path, &["status", "--porcelain=v2", "--branch", "--no-ahead-behind"]), refs.join())
+            });
+            for line in files?.lines() {
+                match line.strip_prefix("# branch.head ") {
+                    Some(branch) => status.branch = Some(branch.to_owned()).filter(|branch| branch != "(detached)"),
+                    None => status.dirty |= !line.starts_with('#'),
+                }
+            }
+            status.refs = refs.ok().and_then(Result::ok).iter().flat_map(|refs| refs.lines()).map(str::to_owned).collect();
+        }
+        Vcs::Jj => {
+            let template = r#"if(current_working_copy, if(empty, "clean", "dirty") ++ " " ++ change_id.short() ++ "\n")
+                              ++ local_bookmarks.map(|b| "bookmark " ++ b.name() ++ "\n").join("")"#;
+            for line in run("jj", path, &["log", "--color", "never", "-r", "@ | bookmarks()", "--no-graph", "-T", template])?.lines() {
+                match line.split_once(' ') {
+                    Some(("bookmark", name)) => status.refs.push(name.to_owned()),
+                    Some((state, change)) => (status.dirty, status.branch) = (state == "dirty", Some(change.to_owned())),
+                    None => {}
+                }
+            }
+            status.refs.sort();
+            // A conflicted jj bookmark is on several commits.
+            status.refs.dedup();
+        }
+    }
+    Ok(status)
 }
 
 /// Whether `path` is a working copy its repo still knows. False when the directory is gone,
@@ -63,32 +121,6 @@ pub fn is_workspace(path: &Path) -> bool {
     } else {
         path.join(".git").exists() && run_once("git", path, &["rev-parse", "--git-dir"]).is_ok()
     }
-}
-
-/// Uncommitted changes in the working copy at `path`. For jj the working copy is always a
-/// commit, so "dirty" means `@` is not empty.
-pub fn dirty(vcs: Vcs, path: &Path) -> Result<bool> {
-    Ok(match vcs {
-        Vcs::Git => !run("git", path, &["status", "--porcelain"])?.trim().is_empty(),
-        Vcs::Jj => run("jj", path, &["log", "-r", "@", "--no-graph", "-T", "empty"])?.trim() != "true",
-    })
-}
-
-pub fn branch(vcs: Vcs, path: &Path) -> Option<String> {
-    let s = match vcs {
-        Vcs::Git => run("git", path, &["branch", "--show-current"]).ok()?,
-        Vcs::Jj => run("jj", path, &["log", "-r", "@", "--no-graph", "-T", "change_id.short()"]).ok()?,
-    };
-    let s = s.trim();
-    (!s.is_empty()).then(|| s.to_owned())
-}
-
-pub fn refs(vcs: Vcs, path: &Path) -> Vec<String> {
-    let out = match vcs {
-        Vcs::Git => run("git", path, &["for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/tags"]),
-        Vcs::Jj => run("jj", path, &["bookmark", "list", "--ignore-working-copy", "-T", "name ++ \"\\n\""]),
-    };
-    out.map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()).unwrap_or_default()
 }
 
 /// Fetch what the repo's remote (`origin`) has that it doesn't, without waiting on a prompt for
@@ -182,19 +214,19 @@ mod tests {
         }
         let repo = git_repo();
         assert_eq!(detect(repo.path()), Some(Vcs::Git));
-        assert!(!dirty(Vcs::Git, repo.path()).unwrap());
+        let main = |dirty| Some((Vcs::Git, Status { dirty, branch: Some("main".into()), refs: vec!["main".into()] }));
+        assert_eq!(status(repo.path()), main(false));
         std::fs::write(repo.path().join("x"), "1").unwrap();
-        assert!(dirty(Vcs::Git, repo.path()).unwrap());
+        assert_eq!(status(repo.path()), main(true));
 
         let ws = tempfile::tempdir().unwrap();
         let dest = ws.path().join("t");
         assert!(add_workspace(Vcs::Git, repo.path(), &dest, "0198-abcdef12", Some("nope")).is_err());
         assert!(!dest.exists());
         add_workspace(Vcs::Git, repo.path(), &dest, "0198-abcdef12", None).unwrap();
-        assert_eq!(branch(Vcs::Git, &dest).as_deref(), Some("dirigent-abcdef12"));
-        assert!(!dirty(Vcs::Git, &dest).unwrap());
+        let refs = vec!["dirigent-abcdef12".into(), "main".into()];
+        assert_eq!(status(&dest), Some((Vcs::Git, Status { dirty: false, branch: Some("dirigent-abcdef12".into()), refs })));
         assert!(is_workspace(&dest));
-        assert_eq!(refs(Vcs::Git, repo.path()), ["dirigent-abcdef12", "main"]);
         std::fs::remove_dir_all(&dest).unwrap();
         add_workspace(Vcs::Git, repo.path(), &dest, "0198-abcdef12", None).unwrap();
         assert!(dest.join(".git").exists());
@@ -218,24 +250,25 @@ mod tests {
         let repo = git_repo();
         run("jj", repo.path(), &["git", "init", "--colocate"]).unwrap();
         assert_eq!(detect(repo.path()), Some(Vcs::Jj));
-        assert!(!dirty(Vcs::Jj, repo.path()).unwrap());
+        let state = |path: &Path| status(path).map(|(vcs, status)| (vcs, status.dirty, status.refs.concat())).unwrap();
+        assert_eq!(state(repo.path()), (Vcs::Jj, false, "main".into()));
         std::fs::write(repo.path().join("x"), "1").unwrap();
-        assert!(dirty(Vcs::Jj, repo.path()).unwrap());
+        assert_eq!(state(repo.path()), (Vcs::Jj, true, "main".into()));
 
         let ws = tempfile::tempdir().unwrap();
         let dest = ws.path().join("t");
         assert!(add_workspace(Vcs::Jj, repo.path(), &dest, "0198-abcdef12", Some("nope")).is_err());
         add_workspace(Vcs::Jj, repo.path(), &dest, "0198-abcdef12", Some("main")).unwrap();
         assert!(dest.join(".jj").exists());
-        assert!(!dirty(Vcs::Jj, &dest).unwrap());
-        assert!(branch(Vcs::Jj, &dest).is_some());
-        assert_eq!(refs(Vcs::Jj, repo.path()), ["main"]);
+        assert_eq!(state(&dest), (Vcs::Jj, false, "main".into()));
+        let change = run("jj", &dest, &["log", "-r", "@", "--no-graph", "-T", "change_id.short()"]).unwrap();
+        assert_eq!(status(&dest).unwrap().1.branch, Some(change));
         std::fs::write(repo.path().join("README.md"), "moved").unwrap();
         run_once("jj", repo.path(), &["describe", "-m", "base"]).unwrap();
         run_once("jj", repo.path(), &["new"]).unwrap();
         run_once("jj", repo.path(), &["rebase", "-r", "dirigent-abcdef12@", "-d", "@-"]).unwrap();
         assert!(run_once("jj", &dest, &["log", "-r", "@", "-T", "''"]).unwrap_err().to_string().contains("stale"));
-        assert!(!dirty(Vcs::Jj, &dest).unwrap());
+        assert_eq!(state(&dest), (Vcs::Jj, false, "main".into()));
         assert_eq!(std::fs::read_to_string(dest.join("README.md")).unwrap(), "moved");
         std::fs::remove_dir_all(&dest).unwrap();
         add_workspace(Vcs::Jj, repo.path(), &dest, "0198-abcdef12", None).unwrap();
@@ -288,10 +321,47 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_is_in_the_repo_that_jj_and_git_find_from_it() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let vcs = |path: &Path| {
+            let found = status(path).map(|(vcs, _)| vcs);
+            assert_eq!(detect(path), found, "{}", path.display());
+            found
+        };
+        let repo = git_repo();
+        let sub = repo.path().join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(vcs(&sub), Some(Vcs::Git));
+        assert_eq!(vcs(&repo.path().join(".git")), None);
+        run("git", repo.path(), &["checkout", "-q", "--detach"]).unwrap();
+        run("git", repo.path(), &["tag", "v1"]).unwrap();
+        assert_eq!(status(&sub).unwrap().1, Status { dirty: false, branch: None, refs: vec!["main".into(), "v1".into()] });
+        #[cfg(unix)]
+        {
+            let links = tempfile::tempdir().unwrap();
+            let link = links.path().join("link");
+            std::os::unix::fs::symlink(&sub, &link).unwrap();
+            assert_eq!(vcs(&link), Some(Vcs::Git));
+        }
+
+        if Command::new("jj").arg("--version").output().is_err() {
+            return;
+        }
+        run("jj", repo.path(), &["git", "init", "--colocate"]).unwrap();
+        run("jj", repo.path(), &["bookmark", "create", "next", "-r", "main"]).unwrap();
+        run("git", &sub, &["init", "-q", "-b", "inner"]).unwrap();
+        assert_eq!(vcs(&sub), Some(Vcs::Jj), "jj doesn't look at the git repo in between");
+        assert_eq!(status(&sub).unwrap().1.refs, ["main", "next"]);
+    }
+
+    #[test]
     fn not_a_repo() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(detect(dir.path()), None);
-        assert_eq!(detect(Path::new("/nonexistent/dir")), None);
+        for path in [dir.path(), Path::new("/nonexistent/dir")] {
+            assert_eq!((detect(path), status(path)), (None, None));
+        }
         assert!(!is_workspace(dir.path()));
         assert!(!is_workspace(Path::new("/nonexistent/dir")));
     }
