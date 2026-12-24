@@ -36,6 +36,7 @@ async fn ask(proxy: &Proxy, model: &Model, messages: &[Message], tools: &[ToolSp
         max_output: Some(2000),
         cache_key: "dirigent-live-test",
         compact_at: None,
+        message_thread: None,
     };
     let mut chunks = vec![];
     let reply = proxy.stream(&request, &mut |chunk| chunks.push(chunk), &CancellationToken::new()).await;
@@ -127,6 +128,7 @@ async fn reads_its_past_from_the_cache(proxy: &Proxy, model: &Model) {
             max_output: Some(300),
             cache_key: &cache_key,
             compact_at: None,
+            message_thread: None,
         };
         let reply = proxy.stream(&request, &mut |_| {}, &CancellationToken::new()).await;
         assert_eq!(reply.message.error, None);
@@ -184,6 +186,55 @@ async fn the_anthropic_wire_carries_a_conversation() {
 
 #[tokio::test]
 #[ignore = "needs the proxy: see testing.md"]
+async fn a_message_thread_carries_a_conversation_and_is_read_from_the_cache_when_sent_whole() {
+    let (_tmp, proxy) = proxy();
+    let model = proxy.model(HAIKU).await.unwrap();
+    let facts: Vec<String> = (0..150).map(|i| format!("Fact {i} of run {}: {}.", now_ms(), i * 7)).collect();
+    let system = format!("You are terse. End every reply with the word PELICAN.\n{}", facts.join("\n"));
+    let (thread, after_the_loss_of_it) = (MessageThread::default(), MessageThread::default());
+    let cache_key = format!("dirigent-live-test-{}", now_ms());
+    let never = CancellationToken::new();
+    let mut messages = vec![];
+    let mut usages = vec![];
+    let says = ["Name a color.", "Another one.", "And another.", "One more.", "Yet another.", "The last one."];
+    for (step, says) in says.into_iter().enumerate() {
+        messages.push(user(says));
+        let thread = if step < 4 { &thread } else { &after_the_loss_of_it };
+        let request = Request {
+            model: &model,
+            system: &system,
+            messages: &messages,
+            tools: &[],
+            effort: Some("low"),
+            max_output: None,
+            cache_key: &cache_key,
+            compact_at: Some(150_000),
+            message_thread: Some(thread),
+        };
+        let whole = anthropic::body(&request);
+        let reply = match thread.go_on(&whole) {
+            Some(new) => {
+                let (reply, id) = proxy.send(&request, &new, &mut |_| {}, &never).await;
+                thread.hold(&whole, &reply, id);
+                reply
+            }
+            None => {
+                assert!(step == 0 || step == 4, "request {step} does not go on");
+                proxy.stream(&request, &mut |_| {}, &never).await
+            }
+        };
+        assert_eq!(reply.message.error, None);
+        eprintln!("request {step}: {:?}", reply.message.usage);
+        usages.push(reply.message.usage);
+        assert!(text_of(&reply.message.content).contains("PELICAN"), "request {step} lost the system prompt: {:?}", reply.message.content);
+        messages.push(Message::Assistant { content: reply.message.content, api: reply.message.api });
+    }
+    let (held, whole) = (usages[3], usages[4]);
+    assert!(whole.cache_read >= held.cache_read + held.cache_write, "sent whole, it misses the cache: {held:?}, {whole:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs the proxy: see testing.md"]
 async fn the_codex_wire_carries_a_conversation() {
     let (_tmp, proxy) = proxy();
     let model = Model { api: Api::Codex, ..proxy.model(HAIKU).await.unwrap() };
@@ -220,6 +271,7 @@ async fn a_completion_and_an_abort() {
         max_output: Some(2000),
         cache_key: "",
         compact_at: None,
+        message_thread: None,
     };
     let reply = proxy.stream(&request, &mut on, &stop).await;
     assert_eq!((reply.message.stop, &reply.message.error, reply.failure), (Stop::Aborted, &None, None));
@@ -243,6 +295,7 @@ async fn failures_are_told_apart() {
             max_output: Some(16),
             cache_key: "",
             compact_at: None,
+            message_thread: None,
         };
         let reply = proxy.stream(&request, &mut |_| {}, &never).await;
         assert_eq!(reply.message.stop, Stop::Error);

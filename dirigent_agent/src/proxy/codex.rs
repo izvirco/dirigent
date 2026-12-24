@@ -292,6 +292,7 @@ mod tests {
             max_output: None,
             cache_key: "thread-1",
             compact_at: None,
+            message_thread: None,
         };
         assert_eq!(
             body(&request),
@@ -344,6 +345,7 @@ mod tests {
             max_output: Some(100),
             cache_key: "",
             compact_at: None,
+            message_thread: None,
         };
         assert_eq!(
             body(&request),
@@ -410,6 +412,7 @@ mod tests {
             max_output: None,
             cache_key: "",
             compact_at: None,
+            message_thread: None,
         };
         assert_eq!(body(&request)["input"][0], item);
     }

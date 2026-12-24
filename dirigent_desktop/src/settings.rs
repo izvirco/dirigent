@@ -136,7 +136,7 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
         Tab::Notifications => crate::notifications::render(this, cx),
         Tab::Proxy => crate::proxy::render(this, cx),
         Tab::Titles => vec![titles(this, cx), saved_to(&config::path())],
-        Tab::Agent => vec![tools(this, cx), compaction(this, cx), saved_to(&config::path())],
+        Tab::Agent => vec![tools(this, cx), compaction(this, cx), message_threads(this, cx), saved_to(&config::path())],
         Tab::Mcp => crate::mcp::render(this, cx),
         Tab::Hosts => hosts_tab::render(this, cx),
         Tab::Forge => crate::account::render(this, cx),
@@ -421,6 +421,12 @@ fn compaction(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
     let on = this.config.compaction.server;
     let switch = switch("server-compaction", on, cx, |this, cx| this.toggle_server_compaction(cx));
     section("Compaction", row("Anthropic server side compaction", switch))
+}
+
+fn message_threads(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
+    let on = this.config.claude.message_threads;
+    let switch = switch("message-threads", on, cx, |this, cx| this.toggle_message_threads(cx));
+    section("Message threads", row("Send Claude only the new messages (beta)", switch))
 }
 
 pub fn text_button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {

@@ -60,6 +60,7 @@ async fn main() -> Result<()> {
         max_output: None,
         cache_key: "",
         compact_at: None,
+        message_thread: None,
     };
     let mut block = None;
     let mut on = |chunk: Chunk| {

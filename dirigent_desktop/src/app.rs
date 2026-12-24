@@ -2348,6 +2348,10 @@ impl Dirigent {
         self.edit_config(|c| c.compaction.server = !c.compaction.server, cx);
     }
 
+    pub fn toggle_message_threads(&mut self, cx: &mut Context<Self>) {
+        self.edit_config(|c| c.claude.message_threads = !c.claude.message_threads, cx);
+    }
+
     fn toggle_performance(&mut self, _: &TogglePerformance, _: &mut Window, cx: &mut Context<Self>) {
         self.performance_overlay = !self.performance_overlay;
         cx.notify();

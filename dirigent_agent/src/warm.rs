@@ -66,7 +66,11 @@ impl Session {
             return false;
         }
         let compact_at = asking.server_compacts.then_some(asking.compact_past);
-        let request = Request { max_output: Some(1), ..self.request(&parts, &asking.model, asking.effort.as_deref(), compact_at) };
+        let request = Request {
+            max_output: Some(1),
+            message_thread: None,
+            ..self.request(&parts, &asking.model, asking.effort.as_deref(), compact_at)
+        };
         let cancel = CancellationToken::new();
         let reply = run::with_retries(&cancel, |_, _, _| {}, || async { self.llm.stream(&request, &mut |_| {}, &cancel).await }).await;
         let (thread, usage) = (&self.env.thread_id, reply.message.usage);
@@ -109,12 +113,14 @@ mod tests {
         let script = Script::new(steps);
         let hang = Does("hang", std::future::pending::<ToolOutput>);
         let (host, session) = session_with(dir.path(), script.clone(), vec![Arc::new(hang)]);
-        session.prompt(prompt("go")).await.unwrap();
+        session.prompt(Prompt { tools: Some(vec!["message_threads".into()]), ..prompt("go") }).await.unwrap();
         tokio::time::sleep(EVERY * (AT_MOST + 3)).await;
         let requests = script.requests.lock().unwrap();
         assert_eq!(requests.len() as u32, 1 + AT_MOST, "a request, then as many keep-alives as there may be");
         assert!(requests.iter().all(|request| *request == requests[0]), "each is the request again: {requests:#?}");
         assert_eq!(*script.max_output.lock().unwrap(), [vec![None], vec![Some(1); AT_MOST as usize]].concat());
+        let in_thread = script.message_threads.lock().unwrap().clone();
+        assert_eq!(in_thread, [vec![true], vec![false; AT_MOST as usize]].concat(), "a keep-alive is no part of the conversation");
         assert_eq!(host.transcript(), ["user: go", "assistant: hang({})"]);
         assert_eq!(spent(&host.outs.lock().unwrap()), AT_MOST as usize);
     }
