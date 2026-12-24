@@ -31,6 +31,7 @@ mod orchestra;
 mod outbox;
 mod perf;
 mod picker;
+mod pictures;
 mod placement;
 mod projects;
 mod proxy;

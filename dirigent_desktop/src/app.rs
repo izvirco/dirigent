@@ -5,9 +5,11 @@ use crate::hosts_tab;
 use crate::input::{self, Arrow, ImagePasted, Submitted, TextInput, image_token};
 use crate::island::{Islands, Part};
 use crate::mcp;
-use crate::net::{CONNECT_LIST_ID, HostStatus, Incoming, Net};
+pub use crate::net::HostStatus;
+use crate::net::{CONNECT_LIST_ID, Incoming, Net};
 use crate::orchestra::{self, LineageNode};
 use crate::outbox::{Change, Outbox};
+use crate::pictures::{Blob, Blobs};
 use crate::projects::{self, HostState, Links, Threads};
 use crate::proxy;
 use crate::select::{Doc, OpenAppLink, Selection};
@@ -81,7 +83,7 @@ pub enum Panel {
     Closed,
 }
 
-struct Fetch {
+pub struct Fetch {
     request: u64,
     last_held: Option<u64>,
 }
@@ -105,7 +107,7 @@ pub struct OpenThread {
     pub asks: Vec<AskForm>,
     pub ask_h: Pixels,
     pub panel: Panel,
-    fetching: Option<Fetch>,
+    pub fetching: Option<Fetch>,
     pub editing: Option<Editing>,
     pub rewound: Option<Rewound>,
     jump_entry: Option<String>,
@@ -316,6 +318,8 @@ pub struct Attachment {
 
 type Draft = (String, Vec<Attachment>);
 
+const IMAGE_NOT_LOADED: &str = "The image hasn't loaded yet";
+
 struct PendingDraft {
     id: u64,
     target: Target,
@@ -343,12 +347,6 @@ struct SentPrompt {
 struct OpenFolder {
     path: String,
     request: Option<u64>,
-}
-
-#[derive(Clone)]
-pub struct Blob {
-    pub image: Arc<gpui::Image>,
-    pub size: Option<(f32, f32)>,
 }
 
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -514,8 +512,7 @@ pub struct Dirigent {
     pub preview: Option<Arc<gpui::Image>>,
     pub screen_preview: bool,
     pub selection: Selection,
-    pub blobs: HashMap<String, Blob>,
-    blob_requests: HashMap<String, HashMap<u64, String>>,
+    pub blobs: Blobs,
     pending: Vec<PendingDraft>,
     prompts: HashMap<u64, SentPrompt>,
     forks: HashMap<u64, (String, Option<Draft>)>,
@@ -704,8 +701,7 @@ impl Dirigent {
             preview: None,
             screen_preview: false,
             selection: Selection::default(),
-            blobs: HashMap::new(),
-            blob_requests: HashMap::new(),
+            blobs: Blobs::default(),
             pending: vec![],
             prompts: HashMap::new(),
             forks: HashMap::new(),
@@ -1065,7 +1061,7 @@ impl Dirigent {
                     }
                 }
                 if status == HostStatus::Disconnected {
-                    self.blob_requests.remove(&host);
+                    self.blobs.disconnected(&host);
                     self.vcs_asked.retain(|(h, _)| *h != host);
                     self.last_queue.retain(|(h, _), _| *h != host);
                     self.forks.retain(|_, (h, _)| *h != host);
@@ -1172,7 +1168,7 @@ impl Dirigent {
             ServerMessage::Unqueued { thread_id, text, images, .. } => {
                 let images = images.iter().enumerate().filter_map(|(i, a)| {
                     let bytes = base64::engine::general_purpose::STANDARD.decode(&a.data).ok()?;
-                    Some(Attachment { n: a.n.unwrap_or(i as u32 + 1), blob: blob_from(&a.mime_type, bytes)? })
+                    Some(Attachment { n: a.n.unwrap_or(i as u32 + 1), blob: Blob::from_bytes(&a.mime_type, bytes)? })
                 });
                 self.give_back((&host, &thread_id), (text, images.collect()), cx);
                 if composer_key(&self.pane) == Some((&host, &thread_id)) {
@@ -1279,7 +1275,8 @@ impl Dirigent {
                 }
                 self.drop_gone_thread(cx);
             }
-            ServerMessage::Thread { reply_to, thread_id, entries, after } => {
+            ServerMessage::Thread { reply_to, thread_id, entries, after, sizes } => {
+                self.blobs.learn_sizes(sizes);
                 if let Pane::Thread(t) = &mut self.pane
                     && t.host == host
                     && t.id == thread_id
@@ -1310,7 +1307,7 @@ impl Dirigent {
                     if self.open().is_some_and(|t| t.log.is_some()) {
                         self.show_latest_log();
                     }
-                    self.fetch_blobs();
+                    self.load_unsized_images();
                 }
             }
             ServerMessage::Usage { reply_to, buckets } => {
@@ -1339,12 +1336,7 @@ impl Dirigent {
                 }
             }
             ServerMessage::Blob { reply_to, blob_id, mime_type, data } => {
-                if let Some(asked) = self.blob_requests.get_mut(&host) {
-                    asked.remove(&reply_to);
-                }
-                if let Some(blob) = decode_blob(&mime_type, &data) {
-                    self.blobs.insert(blob_id, blob);
-                }
+                self.blobs.arrived(&host, reply_to, blob_id, &mime_type, &data);
             }
             ServerMessage::Screen { reply_to, frame, total, offset, data, .. } => {
                 let piece = crate::screen::Piece { frame, total: total as usize, offset: offset as usize, data: &data };
@@ -1396,7 +1388,7 @@ impl Dirigent {
                     self.request(&host, |id| ClientMessage::ListProjects { id });
                     self.request(&host, |id| ClientMessage::ListThreads { id, since: None, only: None });
                 }
-                if let Some(blob) = reply_to.and_then(|id| self.blob_requests.get(&host)?.get(&id)) {
+                if let Some(blob) = reply_to.and_then(|id| self.blobs.refused(&host, id)) {
                     tracing::info!(%host, %blob, "blob fetch failed: {message}");
                     return;
                 }
@@ -1464,8 +1456,9 @@ impl Dirigent {
                 };
                 self.toast(format!("{host}: {message}"), cx)
             }
-            ServerMessage::Entry { thread_id, entry } => {
+            ServerMessage::Entry { thread_id, entry, sizes } => {
                 if self.open().is_some_and(|t| t.host == host && t.id == thread_id) {
+                    self.blobs.learn_sizes(sizes);
                     self.take_entry(entry, cx);
                     self.redraw_thread(cx);
                 }
@@ -1543,7 +1536,7 @@ impl Dirigent {
             self.show_log(key);
         }
         self.end_stale_edit(cx);
-        self.fetch_blobs();
+        self.load_unsized_images();
     }
 
     pub fn show(&mut self, pane: Pane, cx: &mut Context<Self>) {
@@ -1624,7 +1617,7 @@ impl Dirigent {
         if let Some(id) = link.url.strip_prefix("dirigent://image/") {
             return match self.blobs.get(id) {
                 Some(blob) => self.set_preview(Some(blob.image.clone()), cx),
-                None => self.toast("The image hasn't loaded yet", cx),
+                None => self.toast(IMAGE_NOT_LOADED, cx),
             };
         }
         let Some(id) = link.url.strip_prefix("dirigent://thread/") else {
@@ -1677,7 +1670,6 @@ impl Dirigent {
         self.remember_pane();
         self.mark_seen(host, id);
         self.sync_asks(cx);
-        self.fetch_blobs();
         if !self.is_pending(host, id) {
             self.fetch_open();
         }
@@ -1691,12 +1683,12 @@ impl Dirigent {
         if self.host(&host).is_none_or(|h| h.status != HostStatus::Connected) {
             return;
         }
-        let rid = self.next_id();
+        let (rid, sizes_of) = (self.next_id(), self.unsized_images());
         let Pane::Thread(t) = &mut self.pane else { return };
         t.fetching = Some(Fetch { request: rid, last_held: t.entries.last().map(|e| e.seq) });
         self.net.send(
             &host,
-            ClientMessage::GetThread { id: rid, thread_id: t.id.clone(), after: end_of_readable_run(&t.entries), turns: false },
+            ClientMessage::GetThread { id: rid, thread_id: t.id.clone(), after: end_of_readable_run(&t.entries), turns: false, sizes_of },
         );
     }
 
@@ -2490,6 +2482,7 @@ impl Dirigent {
 
     pub fn render_with_visuals(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let _span = perf::span("thread item");
+        self.load_images_near(ix);
         let rendered = thread::render_item(self, ix, cx);
         let Pane::Thread(t) = &mut self.pane else { return rendered };
         let draw = |(html, spec): (gpui::SharedString, visual::Spec)| {
@@ -2872,7 +2865,7 @@ impl Dirigent {
         for name in stale {
             self.net.remove(&name);
             self.hosts.retain(|h| h.name != name);
-            self.blob_requests.remove(&name);
+            self.blobs.disconnected(&name);
             self.vcs_asked.retain(|(h, _)| *h != name);
             if self.open().is_some_and(|t| t.host == name) {
                 self.set_pane(Pane::Inbox, cx);
@@ -3338,8 +3331,7 @@ impl Dirigent {
         let key = composer_key(&self.pane).map(|(h, id)| (h.to_owned(), id.to_owned()));
         let fitted = cx.background_spawn(async move {
             let image = images::fit(image);
-            let size = upright_size(&image.bytes);
-            Blob { image: Arc::new(image), size }
+            Blob::new(image)
         });
         self.fitting += 1;
         cx.spawn(async move |this, cx| {
@@ -3467,29 +3459,6 @@ impl Dirigent {
         cx.defer(move |cx| {
             window.update(cx, |_, window, cx| composer.update(cx, |input, cx| input.set_content(content, window, cx))).ok();
         });
-    }
-
-    fn fetch_blobs(&mut self) {
-        let Pane::Thread(t) = &self.pane else { return };
-        let host = t.host.clone();
-        let asked = self.blob_requests.get(&host);
-        let ids: Vec<String> = view::blobs_shown(&t.timeline.items, &t.expanded)
-            .into_iter()
-            .filter(|id| !self.blobs.contains_key(id) && !asked.is_some_and(|a| a.values().any(|b| b == id)))
-            .collect();
-        for id in ids {
-            let cached = self.cache.lock().unwrap().blob(&id);
-            match cached.and_then(|(mime, bytes)| blob_from(&mime, bytes)) {
-                Some(blob) => {
-                    self.blobs.insert(id, blob);
-                }
-                None => {
-                    let rid = self.next_id();
-                    self.blob_requests.entry(host.clone()).or_default().insert(rid, id.clone());
-                    self.net.send(&host, ClientMessage::GetBlob { id: rid, blob_id: id });
-                }
-            }
-        }
     }
 
     pub fn set_preview(&mut self, image: Option<Arc<gpui::Image>>, cx: &mut Context<Self>) {
@@ -4002,11 +3971,13 @@ impl Dirigent {
         cx.notify();
     }
 
-    fn bubble_draft(&self, text: &str, images: &[String]) -> Draft {
+    fn bubble_draft(&self, text: &str, images: &[String]) -> Option<Draft> {
         let (body, refs) = view::split_image_refs(text);
         let ns = if refs.is_empty() { input::image_numbers(body) } else { refs };
-        let images = ns.into_iter().zip(images).filter_map(|(n, id)| Some(Attachment { n, blob: self.blobs.get(id)?.clone() })).collect();
-        (body.to_owned(), images)
+        let host = self.open()?.host.as_str();
+        let available = ns.into_iter().zip(images).filter(|(_, id)| !self.blobs.unavailable(host, id));
+        let images = available.map(|(n, id)| Some(Attachment { n, blob: self.blobs.get(id)?.clone() })).collect::<Option<_>>()?;
+        Some((body.to_owned(), images))
     }
 
     pub fn start_edit(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -4016,7 +3987,7 @@ impl Dirigent {
         let Some(t) = self.open().filter(|t| t.rewound.is_none()) else { return };
         let Some(entry_id) = t.typed_message(ix).map(|e| e.id.clone()) else { return };
         let Some(Item::User { text, images, .. }) = t.timeline.items.get(ix) else { return };
-        let (text, images) = self.bubble_draft(text, images);
+        let Some((text, images)) = self.bubble_draft(text, images) else { return self.toast(IMAGE_NOT_LOADED, cx) };
         let (stash, stash_images) = match t.editing.as_ref() {
             Some(e) => (e.stash.clone(), e.images.clone()),
             None => (self.composer.read(cx).content(), self.attachments.clone()),
@@ -4119,15 +4090,19 @@ impl Dirigent {
         }
     }
 
-    pub fn fork_at(&mut self, ix: usize) {
-        let Some((host, thread_id, entry_id, draft)) = self.open().and_then(|t| {
-            let (entry_id, draft) = match (t.typed_message(ix), t.timeline.items.get(ix)) {
-                (Some(e), Some(Item::User { text, images, .. })) => (e.parent_id.clone()?, Some(self.bubble_draft(text, images))),
-                _ => (t.timeline.entry_id(ix).filter(|e| !e.is_empty())?.to_owned(), None),
-            };
-            Some((t.host.clone(), t.id.clone(), entry_id, draft))
-        }) else {
-            return;
+    pub fn fork_at(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(t) = self.open() else { return };
+        let (host, thread_id) = (t.host.clone(), t.id.clone());
+        let (entry_id, draft) = match (t.typed_message(ix), t.timeline.items.get(ix)) {
+            (Some(e), Some(Item::User { text, images, .. })) => {
+                let Some(before) = e.parent_id.clone() else { return };
+                let Some(draft) = self.bubble_draft(text, images) else { return self.toast(IMAGE_NOT_LOADED, cx) };
+                (before, Some(draft))
+            }
+            _ => {
+                let Some(entry_id) = t.timeline.entry_id(ix).filter(|e| !e.is_empty()) else { return };
+                (entry_id.to_owned(), None)
+            }
         };
         let id = self.next_id();
         self.forks.insert(id, (host.clone(), draft));
@@ -4280,7 +4255,6 @@ impl Dirigent {
                 t.list.pause_following_tail();
                 t.list.remeasure_items(key.0..key.0 + 1);
             }
-            self.fetch_blobs();
             self.focus_composer(cx);
             cx.notify();
         }
@@ -4360,7 +4334,7 @@ fn rejoin(back: Draft, typed: Draft) -> Draft {
 }
 
 fn attachments_from(rows: Vec<crate::cache::DraftImage>) -> Vec<Attachment> {
-    rows.into_iter().filter_map(|(n, mime, bytes)| Some(Attachment { n, blob: blob_from(&mime, bytes)? })).collect()
+    rows.into_iter().filter_map(|(n, mime, bytes)| Some(Attachment { n, blob: Blob::from_bytes(&mime, bytes)? })).collect()
 }
 
 fn image_rows(images: &[Attachment]) -> Vec<(u32, &str, &[u8])> {
@@ -4397,28 +4371,6 @@ fn host_state(cache: &Cache, name: &str, host: &hosts::Host) -> HostState {
     };
     state.outbox.apply(&mut state.projects, &mut state.threads);
     state
-}
-
-fn blob_from(mime: &str, bytes: Vec<u8>) -> Option<Blob> {
-    let size = upright_size(&bytes);
-    Some(Blob { image: image_from(mime, bytes)?, size })
-}
-
-/// Width and height of the image in `bytes`, from its header alone, turned the way gpui
-/// draws it (EXIF orientation).
-fn upright_size(bytes: &[u8]) -> Option<(f32, f32)> {
-    use image::{ImageDecoder, metadata::Orientation::*};
-    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
-    let (w, h) = decoder.dimensions();
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let turned = matches!(decoder.orientation().ok()?, Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH);
-    Some(if turned { (h as f32, w as f32) } else { (w as f32, h as f32) })
-}
-
-fn decode_blob(mime: &str, data: &str) -> Option<Blob> {
-    blob_from(mime, base64::engine::general_purpose::STANDARD.decode(data).ok()?)
 }
 
 /// The root's left presses, mouse moves and left releases (dropping the selection, saving a
@@ -4691,7 +4643,7 @@ mod tests {
 
     #[test]
     fn a_message_given_back_joins_what_was_typed_since() {
-        let image = |n: u32, byte: u8| Attachment { n, blob: Blob { image: image_from("image/png", vec![byte]).unwrap(), size: None } };
+        let image = |n: u32, byte: u8| Attachment { n, blob: Blob::from_bytes("image/png", vec![byte]).unwrap() };
         let images = |d: &Draft| d.1.iter().map(|a| (a.n, a.blob.image.bytes[0])).collect::<Vec<_>>();
         let back = || ("a [image-1] b [image-3]".to_owned(), vec![image(1, 11), image(3, 13)]);
         let d = rejoin(back(), (" \n".into(), vec![]));

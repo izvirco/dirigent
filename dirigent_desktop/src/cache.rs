@@ -2,7 +2,8 @@ use crate::input::Content;
 use crate::outbox::Change;
 use anyhow::Result;
 use dirigent_protocol::transcript::{Assistant, Body, Entry};
-use dirigent_protocol::{ListPoint, ModelInfo, Project, ThreadSummary};
+use dirigent_protocol::{ImageSizes, ListPoint, ModelInfo, Project, ThreadSummary};
+use dirigent_service::images::upright_size;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -28,6 +29,7 @@ CREATE TABLE IF NOT EXISTS transcript (
 CREATE TABLE IF NOT EXISTS models (host TEXT PRIMARY KEY, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS outbox (host TEXT PRIMARY KEY, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, mime TEXT NOT NULL, bytes BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS blob_sizes (id TEXT PRIMARY KEY, width INTEGER NOT NULL, height INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS seen (host TEXT NOT NULL, thread_id TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (host, thread_id));
 CREATE TABLE IF NOT EXISTS snoozed (host TEXT NOT NULL, thread_id TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (host, thread_id));
 CREATE TABLE IF NOT EXISTS pinned (host TEXT NOT NULL, thread_id TEXT NOT NULL, PRIMARY KEY (host, thread_id));
@@ -357,6 +359,18 @@ impl Cache {
 
     pub fn put_blob(&self, id: &str, mime: &str, bytes: &[u8]) -> Result<()> {
         self.conn.execute("INSERT OR IGNORE INTO blobs (id, mime, bytes) VALUES (?1, ?2, ?3)", params![id, mime, bytes])?;
+        self.put_image_sizes(&upright_size(bytes).map(|size| (id.to_owned(), size)).into_iter().collect())
+    }
+
+    pub fn image_size(&self, id: &str) -> Option<[u32; 2]> {
+        let mut stmt = self.conn.prepare_cached("SELECT width, height FROM blob_sizes WHERE id = ?1").ok()?;
+        stmt.query_row([id], |r| Ok([r.get(0)?, r.get(1)?])).optional().ok().flatten()
+    }
+
+    pub fn put_image_sizes(&self, sizes: &ImageSizes) -> Result<()> {
+        for (id, [w, h]) in sizes {
+            self.conn.execute("INSERT OR IGNORE INTO blob_sizes (id, width, height) VALUES (?1, ?2, ?3)", params![id, w, h])?;
+        }
         Ok(())
     }
 

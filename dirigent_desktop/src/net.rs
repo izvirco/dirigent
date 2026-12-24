@@ -371,8 +371,14 @@ fn update_cache(cache: &mut Cache, host: &str, msg: &ServerMessage) -> Result<()
         ServerMessage::Projects { projects, .. } => cache.set_projects(host, projects),
         ServerMessage::Models { models, .. } => cache.set_models(host, models),
         ServerMessage::Threads { threads, at, .. } => cache.set_threads(host, threads, at.clone()),
-        ServerMessage::Thread { thread_id, entries, after, .. } => cache.set_entries(host, thread_id, *after, entries),
-        ServerMessage::Entry { thread_id, entry } => cache.add_entry(host, thread_id, entry),
+        ServerMessage::Thread { thread_id, entries, after, sizes, .. } => {
+            cache.put_image_sizes(sizes)?;
+            cache.set_entries(host, thread_id, *after, entries)
+        }
+        ServerMessage::Entry { thread_id, entry, sizes } => {
+            cache.put_image_sizes(sizes)?;
+            cache.add_entry(host, thread_id, entry)
+        }
         ServerMessage::Blob { blob_id, mime_type, data, .. } => {
             let bytes = base64::Engine::decode(&base64::prelude::BASE64_STANDARD, data)?;
             cache.put_blob(blob_id, mime_type, &bytes)

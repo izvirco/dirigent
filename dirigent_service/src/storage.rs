@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use dirigent_protocol::transcript::{self, Body, Entry, Stop, Usage, text_of};
 use dirigent_protocol::{
-    Ask, EntryRef, ForkedFrom, Notify, Project, ProxySample, Report, SearchHit, Spend, ThreadSummary, UsageBucket, prompt_title,
+    Ask, EntryRef, ForkedFrom, ImageSizes, Notify, Project, ProxySample, Report, SearchHit, Spend, ThreadSummary, UsageBucket, prompt_title,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
@@ -61,6 +61,11 @@ CREATE TABLE IF NOT EXISTS blobs (
     mime TEXT NOT NULL,
     bytes BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS blob_sizes (
+    id TEXT PRIMARY KEY,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS usage (
     at INTEGER NOT NULL,
     provider TEXT NOT NULL,
@@ -827,6 +832,19 @@ impl Storage {
         let id: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
         self.conn.execute("INSERT OR IGNORE INTO blobs (id, mime, bytes) VALUES (?1, ?2, ?3)", params![id, mime, bytes])?;
         Ok(id)
+    }
+
+    pub fn image_size(&self, id: &str) -> Result<Option<[u32; 2]>> {
+        let mut stmt = self.conn.prepare_cached("SELECT width, height FROM blob_sizes WHERE id = ?1")?;
+        Ok(stmt.query_row([id], |r| Ok([r.get(0)?, r.get(1)?])).optional()?)
+    }
+
+    pub fn put_image_sizes(&self, sizes: &ImageSizes) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (id, [w, h]) in sizes {
+            tx.execute("INSERT OR IGNORE INTO blob_sizes (id, width, height) VALUES (?1, ?2, ?3)", params![id, w, h])?;
+        }
+        Ok(tx.commit()?)
     }
 
     pub fn blob(&self, id: &str) -> Result<Option<(String, Vec<u8>)>> {

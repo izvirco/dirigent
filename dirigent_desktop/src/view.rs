@@ -499,26 +499,36 @@ fn images_of(content: &[Block]) -> Vec<String> {
     blobs.collect()
 }
 
-pub fn blobs_shown(items: &[Item], expanded: &HashSet<(usize, usize)>) -> Vec<String> {
-    let mut out = vec![];
-    for (i, item) in items.iter().enumerate() {
-        match item {
-            Item::User { images, .. } => out.extend(images.iter().cloned()),
-            Item::Assistant(text) => out.extend(markdown::blob_links(text).map(str::to_owned)),
-            Item::Work(w) => {
-                for (j, step) in w.steps.iter().enumerate() {
-                    match step {
-                        Step::Text(text) => out.extend(markdown::blob_links(text).map(str::to_owned)),
-                        Step::Tool(t) if expanded.contains(&(i, j)) => out.extend(t.result.iter().flat_map(|r| r.images.iter().cloned())),
-                        Step::Steer { images, .. } => out.extend(images.iter().cloned()),
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
+pub fn item_images(item: &Item) -> Vec<String> {
+    match item {
+        Item::User { images, .. } => images.clone(),
+        Item::Assistant(text) => linked_images(text),
+        Item::Work(w) => {
+            let steers = w.steps.iter().filter_map(|s| if let Step::Steer { images, .. } = s { Some(images) } else { None });
+            steers.flatten().cloned().chain(w.latest_text().map(linked_images).unwrap_or_default()).collect()
         }
+        _ => vec![],
     }
-    out
+}
+
+pub fn message_images(item: &Item) -> Vec<String> {
+    let mut images = item_images(item);
+    if let Item::Work(w) = item {
+        images.extend(w.steps.iter().flat_map(|step| step_images(step, false)));
+    }
+    images
+}
+
+pub fn step_images(step: &Step, expanded: bool) -> Vec<String> {
+    match step {
+        Step::Text(text) => linked_images(text),
+        Step::Tool(t) if expanded => t.result.iter().flat_map(|r| r.images.iter().cloned()).collect(),
+        _ => vec![],
+    }
+}
+
+fn linked_images(text: &str) -> Vec<String> {
+    markdown::blob_links(text).map(str::to_owned).collect()
 }
 
 fn args_primary(args: Option<&Value>) -> String {
@@ -866,7 +876,7 @@ mod tests {
         assert_eq!(changed[3], Some(1));
         let Item::Work(w) = &t.items[1] else { panic!() };
         assert_eq!(w.steps[2], Step::Steer { text: "no, other way".into(), images: vec!["abc".into()], pending: None });
-        assert_eq!(blobs_shown(&t.items, &HashSet::new()), ["abc"]);
+        assert_eq!(item_images(&t.items[1]), ["abc"]);
         assert_eq!(w.tool_count(), 2);
         assert_eq!(t.items[2], Item::Assistant("done".into()));
         assert_eq!(t.items[3], Item::User { text: "next prompt".into(), images: vec![], at: 8 });
@@ -1151,8 +1161,10 @@ mod tests {
         let Item::Work(w) = &t.items[1] else { panic!() };
         let Step::Tool(c) = &w.steps[0] else { panic!() };
         assert_eq!(c.result.as_ref().unwrap().images, vec!["read1".to_owned()]);
-        assert_eq!(blobs_shown(&t.items, &HashSet::new()), vec![id.clone(), old.clone()]);
-        assert_eq!(blobs_shown(&t.items, &HashSet::from([(1, 0)])), vec!["read1".to_owned(), id.clone(), old.clone()]);
+        assert!(item_images(&t.items[1]).is_empty(), "a tool's image shows once its step is open");
+        assert!(step_images(&w.steps[0], false).is_empty());
+        assert_eq!(step_images(&w.steps[0], true), ["read1"]);
+        assert_eq!(item_images(&t.items[2]), [id, old]);
     }
 
     #[test]

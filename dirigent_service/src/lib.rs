@@ -5,6 +5,7 @@ mod dirs;
 pub mod forge;
 mod git;
 pub mod hosts;
+pub mod images;
 mod listing;
 mod live;
 mod logging;
@@ -29,8 +30,8 @@ use dirigent_agent::session::{Prompt, Session, Thread};
 use dirigent_agent::{Agent, Out};
 use dirigent_protocol::transcript::{Body, Entry, Event, Notice};
 use dirigent_protocol::{
-    ClientMessage, FirstPrompt, HostInfo, ModelInfo, Notify, PromptMode, Report, ServerMessage, Settled, Setup, ThreadSummary, TitleGen,
-    Vcs,
+    ClientMessage, FirstPrompt, HostInfo, ImageSizes, ModelInfo, Notify, PromptMode, Report, ServerMessage, Settled, Setup, ThreadSummary,
+    TitleGen, Vcs,
 };
 use listing::Listing;
 use live::Live;
@@ -152,6 +153,35 @@ impl Service {
             t.screen = t.running_since.is_some() && self.screens.has(&t.id);
         }
         Ok(threads)
+    }
+
+    fn image_sizes<'a>(&self, ids: impl IntoIterator<Item = &'a str>) -> ImageSizes {
+        const UNREADABLE: [u32; 2] = [0, 0];
+        let (mut sizes, mut measured) = (ImageSizes::new(), ImageSizes::new());
+        for id in ids {
+            if sizes.contains_key(id) {
+                continue;
+            }
+            let known = self.storage.lock().unwrap().image_size(id);
+            let size = match known {
+                Ok(Some(size)) => size,
+                _ => {
+                    let blob = self.storage.lock().unwrap().blob(id);
+                    let Ok(Some((_, bytes))) = blob else { continue };
+                    let size = images::upright_size(&bytes).unwrap_or(UNREADABLE);
+                    measured.insert(id.to_owned(), size);
+                    size
+                }
+            };
+            sizes.insert(id.to_owned(), size);
+        }
+        if !measured.is_empty()
+            && let Err(e) = self.storage.lock().unwrap().put_image_sizes(&measured)
+        {
+            error!("keep image sizes: {e:#}");
+        }
+        sizes.retain(|_, size| *size != UNREADABLE);
+        sizes
     }
 
     fn unload(&self, thread_id: &str) {
@@ -325,9 +355,9 @@ impl Service {
             }
             ClientMessage::GetThread { id, thread_id, turns: true, .. } => {
                 let entries = self.storage.lock().unwrap().get_thread(&thread_id)?.ok_or_else(|| anyhow!("no such thread"))?;
-                ServerMessage::Thread { reply_to: id, thread_id, entries: dirigent::turns(entries), after: None }
+                ServerMessage::Thread { reply_to: id, thread_id, entries: dirigent::turns(entries), after: None, sizes: Default::default() }
             }
-            ClientMessage::GetThread { id, thread_id, after, turns: false } => {
+            ClientMessage::GetThread { id, thread_id, after, turns: false, sizes_of } => {
                 let session = self.agent.session(&thread_id);
                 if let Some(session) = &session {
                     session.resend_queue();
@@ -346,8 +376,9 @@ impl Service {
                 if let Some(session) = session {
                     session.resend_stream();
                 }
+                let sizes = self.image_sizes(entries.iter().flat_map(Entry::message_images).chain(sizes_of.iter().map(String::as_str)));
                 let entries = entries.into_iter().map(Entry::for_clients).collect();
-                ServerMessage::Thread { reply_to: id, thread_id, entries, after }
+                ServerMessage::Thread { reply_to: id, thread_id, entries, after, sizes }
             }
             ClientMessage::LeaveThread { id } => ServerMessage::Ok { reply_to: id },
             ClientMessage::CreateThread {
@@ -968,7 +999,7 @@ impl Service {
                 body: Body::Notice(Notice::Info { text: notice.to_owned() }),
             };
             let entry = storage.append_entry(thread_id, entry, now())?;
-            self.push(ServerMessage::Entry { thread_id: thread_id.to_owned(), entry });
+            self.push(ServerMessage::Entry { thread_id: thread_id.to_owned(), entry, sizes: Default::default() });
         }
         drop(storage);
         {
@@ -1031,8 +1062,12 @@ impl Service {
         let thread_id = thread_id.to_owned();
         match out {
             Out::Entry(entry) => {
-                match self.storage.lock().unwrap().append_entry(&thread_id, entry, now()) {
-                    Ok(entry) => self.push(ServerMessage::Entry { thread_id, entry: entry.for_clients() }),
+                let stored = self.storage.lock().unwrap().append_entry(&thread_id, entry, now());
+                match stored {
+                    Ok(entry) => {
+                        let sizes = self.image_sizes(entry.message_images());
+                        self.push(ServerMessage::Entry { thread_id, entry: entry.for_clients(), sizes });
+                    }
                     Err(e) => error!(thread = %thread_id, "append entry: {e:#}"),
                 }
                 self.push_threads_soon();

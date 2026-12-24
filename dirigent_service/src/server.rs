@@ -513,7 +513,7 @@ mod tests {
         assert_eq!(got(&mut older).await, ["t: a"]);
 
         for (id, thread) in [(1, "u"), (2, "t")] {
-            client.send(ClientMessage::GetThread { id, thread_id: thread.into(), after: None, turns: false }).await;
+            client.send(ClientMessage::GetThread { id, thread_id: thread.into(), after: None, turns: false, sizes_of: vec![] }).await;
         }
         while !matches!(client.next().await, ServerMessage::Thread { reply_to: 2, .. }) {}
         event("t", text("a"));
@@ -578,6 +578,34 @@ mod tests {
             let ServerMessage::ThreadsChanged { threads, .. } = client.next().await else { panic!("not a change") };
             if threads.iter().any(|t| t.id == "changed once" && t.pinned) {
                 return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn images_come_with_their_sizes() {
+        use dirigent_protocol::transcript::{Block, Body, Entry};
+        let host = host(&["t"]).await;
+        let mut png = Vec::new();
+        image::RgbImage::new(7, 5).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let [sized, broken] = [&png[..], b"no png"].map(|b| host.svc.storage.lock().unwrap().put_blob("image/png", b).unwrap());
+        let image = |blob: &str| Block::Image { mime: "image/png".into(), blob: blob.into() };
+        let body = Body::User { content: vec![image(&sized), image(&broken), image("never kept")] };
+        let entry = Entry { seq: 0, id: "e".into(), parent_id: None, at: 1, body };
+        let mut client = Client::connect(&host, wire(Pushes::Changes)).await;
+        let sizes: dirigent_protocol::ImageSizes = [(sized.clone(), [7, 5])].into();
+
+        host.svc.on_out("t", dirigent_agent::Out::Entry(entry));
+        let ServerMessage::Entry { sizes: pushed, .. } = client.next().await else { panic!("not the entry") };
+        assert_eq!(pushed, sizes);
+        let held = Some(dirigent_protocol::EntryRef { seq: 0, id: "e".into() });
+        for (after, sizes_of) in [(None, vec![]), (held, vec![sized, broken])] {
+            client.send(ClientMessage::GetThread { id: 1, thread_id: "t".into(), after, turns: false, sizes_of }).await;
+            loop {
+                if let ServerMessage::Thread { sizes: replied, .. } = client.next().await {
+                    assert_eq!(replied, sizes);
+                    break;
+                }
             }
         }
     }
