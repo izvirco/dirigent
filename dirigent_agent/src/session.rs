@@ -153,7 +153,7 @@ pub struct Session {
     pub(crate) unloaded: AtomicBool,
     images: Mutex<HashMap<String, (String, String)>>,
     pub(crate) requested: watch::Sender<()>,
-    pub(crate) host_calls: watch::Sender<usize>,
+    pub(crate) may_leave_work: watch::Sender<usize>,
     prompts: watch::Sender<usize>,
     active: Mutex<std::time::Instant>,
     pub(crate) no_server_compaction: Mutex<HashSet<String>>,
@@ -226,7 +226,7 @@ impl Session {
                 unloaded: AtomicBool::new(false),
                 images: Mutex::default(),
                 requested: watch::channel(()).0,
-                host_calls: watch::channel(0).0,
+                may_leave_work: watch::channel(0).0,
                 prompts: watch::channel(0).0,
                 no_server_compaction: Mutex::default(),
                 message_thread: MessageThread::default(),
@@ -553,8 +553,11 @@ impl Session {
         let started = std::time::Instant::now();
         let waited = || crate::tools::shell::duration(started.elapsed().as_millis() as i64);
         let outcome = async {
-            let mut host_calls = self.host_calls.subscribe();
-            let _ = host_calls.wait_for(|n| *n == 0).await;
+            let mut may_leave_work = self.may_leave_work.subscribe();
+            tokio::select! {
+                _ = may_leave_work.wait_for(|n| *n == 0) => {}
+                _ = woken.recv() => {}
+            }
             let busy = !self.jobs.awaited().is_empty() || self.env.host.children_busy(&self.env.thread_id);
             let (now, later) = {
                 let state = self.state.lock().unwrap();
@@ -956,6 +959,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_message_ends_a_wait_while_a_call_beside_it_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = Does("slow", || async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            ToolOutput::text("ok")
+        });
+        let wait = call("c2", "async_bash", json!({"action": "wait", "timeout": 1}));
+        let script = Script::new(vec![Step::Say(vec![call("c1", "slow", json!({})), wait]), Step::Say(vec![text("done")])]);
+        let (host, session) = session_with(dir.path(), script, vec![Arc::new(slow)]);
+        session.prompt(prompt("go")).await.unwrap();
+        host.until(|outs| outs.contains(&Out::Event(Event::ToolStart { id: "c2".into() }))).await;
+        session.prompt(Prompt { mode: Some(PromptMode::Steer), ..prompt("this way") }).await.unwrap();
+        host.settled(1).await;
+        let said = "result: Already queued for you (in full in the next message):\na message came in";
+        assert_eq!(host.transcript()[2..], ["result: ok", said, "user: this way", "assistant: done"]);
+    }
+
+    #[tokio::test]
     async fn a_wait_is_not_held_by_the_hosts_calls_and_leaves_nothing_behind() {
         let dir = tempfile::tempdir().unwrap();
         let hang = Does("hang", std::future::pending::<ToolOutput>);
@@ -965,7 +986,7 @@ mod tests {
             let call = Call { id: "c".into(), cancel: CancellationToken::new(), script: true };
             async move { session.call_tool(&session.tool("hang").unwrap(), "hang", json!({}), &call).await }
         });
-        session.host_calls.subscribe().wait_for(|n| *n == 1).await.unwrap();
+        session.may_leave_work.subscribe().wait_for(|n| *n == 1).await.unwrap();
         let (soon, late) = (Duration::from_millis(50), Duration::from_secs(60));
         let end = |timeout, cancel: CancellationToken| {
             let session = session.clone();

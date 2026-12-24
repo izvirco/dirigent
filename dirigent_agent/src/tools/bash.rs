@@ -1,6 +1,6 @@
 use super::shell::{Job, Tell};
 use super::truncate;
-use crate::session::Session;
+use crate::session::{Counted, Session};
 use crate::tool::{Call, Tool, ToolOutput, ToolSpec};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -87,6 +87,7 @@ impl Tool for Bash {
         }
         let job = session.jobs.spawn(&session.env, &input.command, &session.env.cwd, Some(timeout))?;
         let may_background = timeout > BASH_GRACE && !call.script && session.is_on("async_bash") && session.is_on("bash_background");
+        let _may_leave_work = may_background.then(|| Counted::new(&session.may_leave_work));
         let grace = async {
             match may_background {
                 true => tokio::time::sleep(BASH_GRACE).await,
@@ -108,6 +109,7 @@ impl Tool for Bash {
                      A server or watcher you leave running belongs in async_bash with `notify: \"never\"`, which has none.",
                     BASH_GRACE.as_secs(), job.id, job.log.display(), timeout.as_secs_f64()
                 );
+                let session = session.clone();
                 tokio::spawn(async move {
                     job.exited().await;
                     if !job.killed() {
@@ -383,6 +385,7 @@ async fn start(session: &Arc<Session>, command: &str, tell: Tell, timeout: Optio
     if cancel.is_cancelled() {
         bail!("Command aborted");
     }
+    let _may_leave_work = Counted::new(&session.may_leave_work);
     let job = session.jobs.spawn(&session.env, command, &session.env.cwd, timeout)?;
     tokio::select! {
         _ = job.exited() => {}
@@ -658,6 +661,25 @@ mod tests {
         let limited = start(json!({"command": "sleep 30", "notify": "never", "timeout": 60})).await.unwrap().as_text();
         assert!(limited.contains("Its timeout stops it 60s after its start"), "{limited}");
         session.jobs.kill_now();
+    }
+
+    #[tokio::test]
+    async fn a_wait_called_beside_the_command_it_is_for_waits_for_it() {
+        let started = call("c1", "async_bash", json!({"command": "sleep 3; echo late", "timeout": 60}));
+        let moved = call("c1", "bash", json!({"command": "sleep 1; echo late"}));
+        for command in [started, moved] {
+            let dir = tempfile::tempdir().unwrap();
+            let wait = call("c2", "async_bash", json!({"action": "wait"}));
+            let script = Script::new(vec![Step::Say(vec![command, wait]), Step::Say(vec![text("done")])]);
+            let (host, session) = session(dir.path(), script);
+            let tools = Some(vec!["async_bash".into(), "bash_background".into()]);
+            session.prompt(crate::session::Prompt { tools, ..prompt("go") }).await.unwrap();
+            host.settled(1).await;
+            let transcript = host.transcript();
+            assert!(transcript[3].starts_with("result: Woke after "), "{transcript:#?}");
+            assert!(transcript[4].starts_with("notice: job ") && transcript[4].trim_end().ends_with("\nlate"), "{transcript:#?}");
+            assert_eq!(transcript[5..], ["assistant: done"]);
+        }
     }
 
     #[tokio::test]

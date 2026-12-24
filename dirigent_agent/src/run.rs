@@ -389,7 +389,7 @@ impl Session {
     }
 
     pub(crate) async fn call_tool(&self, tool: &Arc<dyn Tool>, name: &str, input: Value, call: &Call) -> ToolOutput {
-        let _host_call = self.is_host_tool(name).then(|| Counted::new(&self.host_calls));
+        let _may_leave_work = self.is_host_tool(name).then(|| Counted::new(&self.may_leave_work));
         let stopped = async {
             call.cancel.cancelled().await;
             tokio::time::sleep(TOOL_STOP_GRACE).await;
