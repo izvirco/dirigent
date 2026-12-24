@@ -1,10 +1,11 @@
-use crate::app::{AskForm, Blob, Dirigent, Menu, OpenThread, Pane, PanelPart, QueuedAction, Resize, Target, ThreadAt};
+use crate::app::{AskForm, Dirigent, Menu, OpenThread, Pane, PanelPart, QueuedAction, Resize, Target, ThreadAt};
 use crate::icons::icon;
 use crate::link_menu;
 use crate::lists::{Via, breadcrumb, header};
 use crate::markdown;
 use crate::menu::{self, Side};
 use crate::picker;
+use crate::pictures::{Blob, Blobs};
 use crate::ruler;
 use crate::select::{Doc, Keys};
 use crate::theme::{self, Fonts, Status, dollars, kilo, text, u};
@@ -20,7 +21,6 @@ use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, Bounds, Context, Div, ElementId, Focusable, FontWeight, MouseButton, MouseDownEvent,
     ObjectFit, Pixels, SharedString, Stateful, Window, anchored, canvas, deferred, div, img, list, point, prelude::*, px, relative, rgba,
 };
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1158,7 +1158,7 @@ fn attachment_strip(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<Div> 
                 this.remove_attachment(n, window, cx);
             }))
             .child(icon("x", theme::t().fg).size(u(11.)));
-        thumb_box(Some(&a.blob))
+        thumb_box(a.blob.size)
             .id(ElementId::NamedInteger("att".into(), n as u64))
             .group("att")
             .cursor_pointer()
@@ -1175,12 +1175,12 @@ fn attachment_strip(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<Div> 
 const THUMB: f32 = 64.;
 const INLINE_IMAGE_H: f32 = 420.;
 
-fn inline_image<'a>(blobs: &'a HashMap<String, Blob>, seed: u64, cx: &'a Context<Dirigent>) -> impl FnMut(&str) -> AnyElement + 'a {
+fn inline_image<'a>(blobs: &'a Blobs, seed: u64, cx: &'a Context<Dirigent>) -> impl FnMut(&str) -> AnyElement + 'a {
     let mut n = 0u64;
     move |id| {
         n += 1;
         let eid = ElementId::NamedInteger("md-img".into(), seed.wrapping_shl(8) | n);
-        let Some(Blob { image, size: Some((w, h)) }) = blobs.get(id) else {
+        let Some((w, h)) = blobs.size(id) else {
             return div().w(u(THUMB * 3.)).h(u(THUMB * 2.)).rounded_md().bg(rgba(theme::t().accent)).into_any();
         };
         // The box has the bitmap's shape: as wide as the column allows, up to the natural
@@ -1189,11 +1189,11 @@ fn inline_image<'a>(blobs: &'a HashMap<String, Blob>, seed: u64, cx: &'a Context
         // parent counts it and overlaps what follows: gpui makes both its sizes definite. And
         // the box needs its plain block parent: in a flex column, taffy takes an
         // aspect-ratio item's height from its unclamped width.)
-        let box_ = div()
-            .id(eid)
-            .w_full()
-            .max_w(px(*w).min(u(w * INLINE_IMAGE_H / h)))
-            .aspect_ratio(w / h)
+        let box_ = div().id(eid).w_full().max_w(px(w).min(u(w * INLINE_IMAGE_H / h))).aspect_ratio(w / h);
+        let Some(Blob { image, .. }) = blobs.get(id) else {
+            return div().child(box_.rounded_md().bg(rgba(theme::t().accent))).into_any();
+        };
+        let box_ = box_
             .cursor_pointer()
             .on_click(cx.listener({
                 let image = image.clone();
@@ -1229,10 +1229,10 @@ fn raised(b: Stateful<Div>) -> Stateful<Div> {
     b.bg(rgba(theme::t().raised)).border_1().border_color(rgba(theme::t().line))
 }
 
-fn result_images(images: &[String], blobs: &HashMap<String, Blob>, seed: u64, cx: &mut Context<Dirigent>) -> Div {
+fn result_images(images: &[String], blobs: &Blobs, seed: u64, cx: &mut Context<Dirigent>) -> Div {
     div().flex().flex_row().flex_wrap().gap_3().children(images.iter().enumerate().map(|(i, id)| {
         let blob = blobs.get(id);
-        let box_ = thumb_box(blob)
+        let box_ = thumb_box(blobs.size(id))
             .id(ElementId::NamedInteger("result-img".into(), seed.wrapping_shl(8) | i as u64))
             .border_1()
             .border_color(rgba(theme::t().line));
@@ -1250,19 +1250,19 @@ fn result_images(images: &[String], blobs: &HashMap<String, Blob>, seed: u64, cx
     }))
 }
 
-fn thumb_w(blob: Option<&Blob>) -> f32 {
-    THUMB * blob.and_then(|b| b.size).map_or(1.5, |(w, h)| (w / h).clamp(0.5, 4.))
+fn thumb_w(size: Option<(f32, f32)>) -> f32 {
+    THUMB * size.map_or(1.5, |(w, h)| (w / h).clamp(0.5, 4.))
 }
 
-fn thumb_box(blob: Option<&Blob>) -> Div {
-    div().relative().flex_shrink_0().w(u(thumb_w(blob))).h(u(THUMB)).rounded_md()
+fn thumb_box(size: Option<(f32, f32)>) -> Div {
+    div().relative().flex_shrink_0().w(u(thumb_w(size))).h(u(THUMB)).rounded_md()
 }
 
 /// An image filling its `thumb_box`, cropped where the box's shape was clamped. With the
 /// box's aspect ratio: `img` otherwise takes the bitmap's, and taffy lays it out at that
 /// ratio even with both sizes set, overflowing a clamped box.
 fn thumb(blob: &Blob) -> gpui::Img {
-    img(blob.image.clone()).size_full().aspect_ratio(thumb_w(Some(blob)) / THUMB).rounded_md().object_fit(ObjectFit::Cover)
+    img(blob.image.clone()).size_full().aspect_ratio(thumb_w(blob.size) / THUMB).rounded_md().object_fit(ObjectFit::Cover)
 }
 
 pub fn preview(image: Arc<gpui::Image>, cx: &mut Context<Dirigent>) -> Stateful<Div> {
@@ -1421,7 +1421,7 @@ fn render_timeline_item(
     t: &OpenThread,
     bubble: u32,
     idle: bool,
-    blobs: &HashMap<String, Blob>,
+    blobs: &Blobs,
     now: i64,
     fonts: &Fonts,
     keys: &mut Keys,
@@ -1504,15 +1504,7 @@ fn notice_line(text: impl IntoElement) -> AnyElement {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reply_block(
-    text: &str,
-    ix: usize,
-    t: &OpenThread,
-    blobs: &HashMap<String, Blob>,
-    fonts: &Fonts,
-    keys: &mut Keys,
-    cx: &mut Context<Dirigent>,
-) -> Div {
+fn reply_block(text: &str, ix: usize, t: &OpenThread, blobs: &Blobs, fonts: &Fonts, keys: &mut Keys, cx: &mut Context<Dirigent>) -> Div {
     let body = markdown::render(
         text,
         &fonts.mono,
@@ -1557,7 +1549,8 @@ fn corner_buttons(ix: usize, text: &str, t: &OpenThread, fork: bool, edit: bool,
             .tooltip(theme::tooltip("Edit and send again from here"))
     });
     let fork = fork.then(|| {
-        raised(theme::icon_button(("fork", ix), "git-fork", cx, move |this, _| this.fork_at(ix))).tooltip(theme::tooltip("Fork from here"))
+        raised(theme::icon_button(("fork", ix), "git-fork", cx, move |this, cx| this.fork_at(ix, cx)))
+            .tooltip(theme::tooltip("Fork from here"))
     });
     let pin = raised(theme::tinted_icon_button(("pin", ix), "pin", tint, cx, move |this, cx| this.toggle_pin(ix, cx)));
     let copy = raised(theme::icon_button(copy_id.clone(), if copied { "check" } else { "copy" }, cx, move |this, cx| {
@@ -1590,11 +1583,11 @@ fn image_links(text: &str, refs: &[u32], images: &[String]) -> Vec<(String, Shar
 /// way); click one to see it. `id` names the i-th: thumbnail ids must be unique across the
 /// thread, since gpui shares click state between same-id elements and drops clicks on the
 /// others. `None` without images.
-fn thumbs(images: &[String], blobs: &HashMap<String, Blob>, id: impl Fn(usize) -> ElementId, cx: &mut Context<Dirigent>) -> Option<Div> {
+fn thumbs(images: &[String], blobs: &Blobs, id: impl Fn(usize) -> ElementId, cx: &mut Context<Dirigent>) -> Option<Div> {
     (!images.is_empty()).then(|| {
         div().flex().flex_row().flex_wrap().gap_3().pt_3().children(images.iter().enumerate().map(|(i, blob_id)| {
             let blob = blobs.get(blob_id);
-            let box_ = thumb_box(blob).id(id(i));
+            let box_ = thumb_box(blobs.size(blob_id)).id(id(i));
             match blob {
                 Some(blob) => box_
                     .cursor_pointer()
@@ -1613,7 +1606,7 @@ fn thumbs(images: &[String], blobs: &HashMap<String, Blob>, id: impl Fn(usize) -
 fn user_bubble(
     text: &str,
     images: &[String],
-    blobs: &HashMap<String, Blob>,
+    blobs: &Blobs,
     ix: usize,
     t: &OpenThread,
     bubble: u32,
@@ -1713,7 +1706,7 @@ fn work_block(
     busy: Option<String>,
     t: &OpenThread,
     bubble: u32,
-    blobs: &HashMap<String, Blob>,
+    blobs: &Blobs,
     now: i64,
     fonts: &Fonts,
     keys: &mut Keys,
@@ -1749,7 +1742,7 @@ fn steer_bubble(
     key: (usize, usize),
     pending: Option<&Pending>,
     bubble: u32,
-    blobs: &HashMap<String, Blob>,
+    blobs: &Blobs,
     fonts: &Fonts,
     keys: &mut Keys,
     cx: &mut Context<Dirigent>,
@@ -1916,6 +1909,10 @@ fn log_body(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
 }
 
 pub fn render_step(this: &mut Dirigent, work: &Work, live: bool, six: usize, cx: &mut Context<Dirigent>) -> AnyElement {
+    if let Some(step) = work.steps.get(six) {
+        let expanded = this.open().is_some_and(|t| t.log.is_some_and(|key| t.expanded.contains(&(key, six))));
+        this.load_step_images(step, expanded);
+    }
     let Pane::Thread(t) = &this.pane else { return div().into_any() };
     let Some(key) = t.log else { return div().into_any() };
     let Some(step) = work.steps.get(six) else {
@@ -1983,7 +1980,7 @@ fn render_tool(
     key: (usize, usize),
     run_began: Option<i64>,
     t: &OpenThread,
-    blobs: &HashMap<String, Blob>,
+    blobs: &Blobs,
     now: i64,
     keys: &mut Keys,
     cx: &mut Context<Dirigent>,

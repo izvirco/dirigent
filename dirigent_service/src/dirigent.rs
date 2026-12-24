@@ -742,7 +742,7 @@ impl Hosts {
         let f = self.locate(id).await?;
         let thread_id = f.thread.id.clone();
         let ServerMessage::Thread { entries, .. } =
-            self.request(&f.host, |id| ClientMessage::GetThread { id, thread_id, after: None, turns: true }).await?
+            self.request(&f.host, |id| ClientMessage::GetThread { id, thread_id, after: None, turns: true, sizes_of: vec![] }).await?
         else {
             bail!("{} didn't hand over the thread", f.host.name)
         };

@@ -17,6 +17,7 @@ pub mod wire;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use transcript::{Entry, Event};
 
 /// The wire's version. Raised when a change would make an older host or client misread a
@@ -38,6 +39,10 @@ pub struct ListPoint {
     pub list: String,
     pub rev: u64,
 }
+
+/// The width and height in pixels of images, by blob id, turned the way they are drawn: what a
+/// client keeps free for one until it has it.
+pub type ImageSizes = BTreeMap<String, [u32; 2]>;
 
 /// The largest message a host or a client reads. Each message goes out as one frame, so it
 /// is the largest frame too.
@@ -99,6 +104,8 @@ pub enum ClientMessage {
     /// `turns` asks for what was said alone, to read it and not to follow it (`after` is
     /// ignored): the user's messages and the runs' closing replies on the current branch,
     /// each with the one before it as its parent. A host from before `turns` sends all entries.
+    /// `sizes_of` names images of entries the client holds already but has no size for: the
+    /// reply's `sizes` has theirs too.
     GetThread {
         id: u64,
         thread_id: String,
@@ -106,6 +113,8 @@ pub enum ClientMessage {
         after: Option<EntryRef>,
         #[serde(default)]
         turns: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sizes_of: Vec<String>,
     },
     /// The connection has no thread open any more (see `GetThread`). For a host that names a
     /// `wire` in its `Hello`; an older one doesn't know it.
@@ -544,6 +553,11 @@ pub enum ServerMessage {
         entries: Vec<Entry>,
         #[serde(default)]
         after: Option<u64>,
+        /// Of the images in the entries' messages (`Entry::message_images`) and of the request's
+        /// `sizes_of`. One without a size
+        /// is of a kind the host can't read, or the host is from before sizes.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        sizes: ImageSizes,
     },
     ThreadCreated {
         reply_to: u64,
@@ -569,6 +583,9 @@ pub enum ServerMessage {
     Entry {
         thread_id: String,
         entry: Entry,
+        /// As in `Thread`.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        sizes: ImageSizes,
     },
     /// What happens in a thread between entries: a reply streaming, a tool running, a
     /// message queued.
@@ -1214,12 +1231,13 @@ mod tests {
         roundtrip(ClientMessage::RemoveProject { id: 1, project_id: "p".into() });
         let since = Some(ListPoint { list: "l".into(), rev: 3 });
         roundtrip(ClientMessage::ListThreads { id: 1, since, only: Some("t".into()) });
-        roundtrip(ClientMessage::GetThread { id: 2, thread_id: "t".into(), after: None, turns: true });
+        roundtrip(ClientMessage::GetThread { id: 2, thread_id: "t".into(), after: None, turns: true, sizes_of: vec![] });
         roundtrip(ClientMessage::GetThread {
             id: 2,
             thread_id: "t".into(),
             after: Some(EntryRef { seq: 4, id: "e".into() }),
             turns: false,
+            sizes_of: vec!["ab".into()],
         });
         roundtrip(ClientMessage::LeaveThread { id: 2 });
         roundtrip(ClientMessage::CreateThread {
@@ -1365,7 +1383,7 @@ mod tests {
         let l: ClientMessage = serde_json::from_value(json!({"type":"list_threads","id":1})).unwrap();
         assert_eq!(l, ClientMessage::ListThreads { id: 1, since: None, only: None });
         let g: ClientMessage = serde_json::from_value(json!({"type":"get_thread","id":1,"thread_id":"t"})).unwrap();
-        assert_eq!(g, ClientMessage::GetThread { id: 1, thread_id: "t".into(), after: None, turns: false });
+        assert_eq!(g, ClientMessage::GetThread { id: 1, thread_id: "t".into(), after: None, turns: false, sizes_of: vec![] });
         let c: ClientMessage = serde_json::from_value(json!({"type":"cancel_queued","id":1,"thread_id":"t","text":"x"})).unwrap();
         assert_eq!(c, ClientMessage::CancelQueued { id: 1, thread_id: "t".into(), text: "x".into(), queued_id: None });
         let q: Event = serde_json::from_value(json!({"type":"queue","steering":["s"],"follow_up":[]})).unwrap();
@@ -1473,10 +1491,25 @@ mod tests {
         let at = ListPoint { list: "l".into(), rev: 3 };
         roundtrip(ServerMessage::Threads { reply_to: None, threads: vec![t.clone()], at: Some(at.clone()) });
         roundtrip(ServerMessage::ThreadsChanged { reply_to: Some(1), threads: vec![t.clone()], gone: vec!["u".into()], from: 2, at });
-        roundtrip(ServerMessage::Thread { reply_to: 1, thread_id: "t".into(), entries: vec![e.clone()], after: None });
-        roundtrip(ServerMessage::Thread { reply_to: 1, thread_id: "t".into(), entries: vec![e.clone()], after: Some(3) });
+        roundtrip(ServerMessage::Thread {
+            reply_to: 1,
+            thread_id: "t".into(),
+            entries: vec![e.clone()],
+            after: None,
+            sizes: [("ab".to_owned(), [640, 480])].into(),
+        });
+        roundtrip(ServerMessage::Thread {
+            reply_to: 1,
+            thread_id: "t".into(),
+            entries: vec![e.clone()],
+            after: Some(3),
+            sizes: ImageSizes::new(),
+        });
         let old: ServerMessage = serde_json::from_value(json!({"type":"thread","reply_to":1,"thread_id":"t","entries":[]})).unwrap();
-        assert_eq!(old, ServerMessage::Thread { reply_to: 1, thread_id: "t".into(), entries: vec![], after: None });
+        assert_eq!(
+            old,
+            ServerMessage::Thread { reply_to: 1, thread_id: "t".into(), entries: vec![], after: None, sizes: ImageSizes::new() }
+        );
         roundtrip(ServerMessage::ThreadCreated { reply_to: 2, thread: Box::new(t) });
         roundtrip(ServerMessage::Title {
             reply_to: 3,
@@ -1507,7 +1540,7 @@ mod tests {
         });
         roundtrip(ServerMessage::ThreadSettled { reply_to: 11, thread_id: "t".into(), settled: None });
         roundtrip(ServerMessage::Error { reply_to: Some(4), message: "boom".into() });
-        roundtrip(ServerMessage::Entry { thread_id: "t".into(), entry: e });
+        roundtrip(ServerMessage::Entry { thread_id: "t".into(), entry: e, sizes: ImageSizes::new() });
         roundtrip(ServerMessage::Event { thread_id: "t".into(), event: Event::RunStart });
         roundtrip(ServerMessage::Blob { reply_to: 5, blob_id: "abc".into(), mime_type: "image/png".into(), data: "AAAA".into() });
         roundtrip(ServerMessage::Screen {

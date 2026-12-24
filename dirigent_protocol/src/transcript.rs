@@ -28,6 +28,21 @@ pub struct Entry {
 pub const SHOWN_RESULT_CHARS: usize = 20_000;
 
 impl Entry {
+    /// The blob ids of the images a client shows with the message itself. Those of a tool's
+    /// result are not among them: they show once the user opens it.
+    pub fn message_images(&self) -> Vec<&str> {
+        match &self.body {
+            Body::User { content } => {
+                content.iter().filter_map(|b| if let Block::Image { blob, .. } = b { Some(blob.as_str()) } else { None }).collect()
+            }
+            Body::Assistant(reply) => {
+                let texts = reply.content.iter().filter_map(|b| if let Block::Text { blobs, .. } = b { Some(blobs) } else { None });
+                texts.flat_map(|blobs| blobs.values().map(String::as_str)).collect()
+            }
+            _ => vec![],
+        }
+    }
+
     /// The entry as clients get it, without what they have no use for: a reasoning block's
     /// signature, which only its provider reads, and a tool result's text past what is shown
     /// (but for one more character, which tells that there is more).
