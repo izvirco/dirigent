@@ -259,7 +259,7 @@ async fn talk(
                         let since = cache.lock().unwrap().list_point(name);
                         requests.extend([
                             ClientMessage::ListProjects { id: CONNECT_LIST_ID },
-                            ClientMessage::ListThreads { id: CONNECT_LIST_ID, since },
+                            ClientMessage::ListThreads { id: CONNECT_LIST_ID, since, only: None },
                             ClientMessage::ListModels { id: CONNECT_LIST_ID },
                         ]);
                     }
@@ -267,7 +267,7 @@ async fn talk(
                         Ok(msg) => {
                             let _ = ui.unbounded_send(Incoming::Message { host: name.to_owned(), msg: Box::new(msg) });
                         }
-                        Err(id) => requests.push(ClientMessage::ListThreads { id, since: None }),
+                        Err(id) => requests.push(ClientMessage::ListThreads { id, since: None, only: None }),
                     }
                 }
             }
@@ -445,7 +445,7 @@ mod tests {
             asked.await.unwrap(),
             [
                 ClientMessage::ListProjects { id: refresh },
-                ClientMessage::ListThreads { id: refresh, since: None },
+                ClientMessage::ListThreads { id: refresh, since: None, only: None },
                 ClientMessage::ListModels { id: refresh },
                 ClientMessage::ListModels { id: 8 }
             ]

@@ -270,7 +270,7 @@ impl Storage {
         }
         let mut stmt = self.conn.prepare(
             "SELECT t.id, p.id, t.cwd, t.name, t.model, t.effort, t.created_at, t.updated_at,
-                    (SELECT COUNT(*) FROM entries e WHERE e.thread_id = t.id), t.archived_at IS NOT NULL, t.last_run_ms, t.workspace,
+                    (SELECT COALESCE(MAX(e.seq) + 1, 0) FROM entries e WHERE e.thread_id = t.id), t.archived_at IS NOT NULL, t.last_run_ms, t.workspace,
                     t.parent_id, t.snoozed_at IS NOT NULL AND t.updated_at <= t.snoozed_at, t.prompted_at, t.pinned, t.seen_at,
                     t.spend_cost, t.spend_input, t.spend_output, t.spend_cached, t.forked_from, t.forked_at, t.locked, t.parent_service
              FROM threads t LEFT JOIN projects p ON p.id = t.project_id AND p.deleted_at IS NULL

@@ -5,13 +5,13 @@ use crate::storage::{Awaited, RemoteChild};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use dirigent_agent::tool::{Call, Tool, ToolOutput, ToolSpec};
-use dirigent_protocol::transcript::{Body, Stop, branch, text_of};
+use dirigent_protocol::transcript::{Body, Entry, Stop, branch, text_of};
 use dirigent_protocol::{
     ClientMessage, FirstPrompt, HostInfo, Notify, Project, PromptMode, Report, SearchHit, ServerMessage, ThreadSummary,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 
 const LOCAL: &str = "local";
@@ -340,13 +340,14 @@ struct Hosts {
     this: HostInfo,
     hosts: Option<(Vec<HostInfo>, Option<String>)>,
     remotes: HashMap<String, Arc<Remote>>,
+    projects: HashMap<String, Vec<Project>>,
     next: u64,
 }
 
 impl Hosts {
     fn new(svc: Arc<Service>, me: &str) -> Self {
         let this = HostInfo { name: LOCAL.into(), url: String::new(), bearer: None, error: None };
-        Self { svc, me: me.to_owned(), this, hosts: None, remotes: HashMap::new(), next: 0 }
+        Self { svc, me: me.to_owned(), this, hosts: None, remotes: HashMap::new(), projects: HashMap::new(), next: 0 }
     }
 
     async fn request(&mut self, host: &HostInfo, request: impl FnOnce(u64) -> ClientMessage) -> Result<ServerMessage> {
@@ -419,7 +420,16 @@ impl Hosts {
     }
 
     async fn threads(&mut self, host: &HostInfo) -> Result<Vec<ThreadSummary>> {
-        let ServerMessage::Threads { threads, .. } = self.request(host, |id| ClientMessage::ListThreads { id, since: None }).await? else {
+        self.list_threads(host, None).await
+    }
+
+    async fn thread(&mut self, host: &HostInfo, thread_id: &str) -> Result<Option<ThreadSummary>> {
+        Ok(self.list_threads(host, Some(thread_id.to_owned())).await?.into_iter().find(|t| t.id == thread_id))
+    }
+
+    async fn list_threads(&mut self, host: &HostInfo, only: Option<String>) -> Result<Vec<ThreadSummary>> {
+        let ServerMessage::Threads { threads, .. } = self.request(host, |id| ClientMessage::ListThreads { id, since: None, only }).await?
+        else {
             bail!("{} didn't list its threads", host.name)
         };
         for t in &threads {
@@ -443,8 +453,11 @@ impl Hosts {
     }
 
     async fn found(&mut self, host: &HostInfo, thread: ThreadSummary, snippet: Option<String>) -> Found {
-        let projects = self.projects(host).await.unwrap_or_default();
-        let project = projects.into_iter().find(|p| Some(&p.id) == thread.project_id.as_ref());
+        if !self.projects.contains_key(&host.name) {
+            let projects = self.projects(host).await.unwrap_or_default();
+            self.projects.insert(host.name.clone(), projects);
+        }
+        let project = self.projects[&host.name].iter().find(|p| Some(&p.id) == thread.project_id.as_ref()).cloned();
         Found { host: host.clone(), thread, project, snippet }
     }
 
@@ -456,12 +469,9 @@ impl Hosts {
         }
         let mut errors = vec![];
         for host in hosts {
-            match self.threads(&host).await {
-                Ok(threads) => {
-                    if let Some(thread) = threads.into_iter().find(|t| t.id == id) {
-                        return Ok(self.found(&host, thread, None).await);
-                    }
-                }
+            match self.thread(&host, &id).await {
+                Ok(Some(thread)) => return Ok(self.found(&host, thread, None).await),
+                Ok(None) => {}
                 Err(e) => errors.push(format!("{}: {e:#}", host.name)),
             }
         }
@@ -475,7 +485,7 @@ impl Hosts {
     async fn me(&mut self) -> Result<ThreadSummary> {
         let local = self.this.clone();
         let me = self.me.clone();
-        self.threads(&local).await?.into_iter().find(|t| t.id == me).ok_or_else(|| anyhow!("no thread {me} here"))
+        self.thread(&local, &me).await?.ok_or_else(|| anyhow!("no thread {me} here"))
     }
 
     async fn check_model(&mut self, host: &HostInfo, model: &str) -> Result<()> {
@@ -635,11 +645,9 @@ impl Hosts {
             Ok(host) => host,
             Err(e) => return format!("- {fallback} host={}: not reached ({e:#})", kid.host),
         };
-        match self.threads(&host).await {
-            Ok(threads) => match threads.into_iter().find(|t| t.id == kid.thread_id) {
-                Some(thread) => self.found(&host, thread, None).await.describe(),
-                None => format!("- {fallback} host={}: gone (deleted there)", kid.host),
-            },
+        match self.thread(&host, &kid.thread_id).await {
+            Ok(Some(thread)) => self.found(&host, thread, None).await.describe(),
+            Ok(None) => format!("- {fallback} host={}: gone (deleted there)", kid.host),
             Err(e) => format!("- {fallback} host={}: not reached ({e:#})", kid.host),
         }
     }
@@ -734,7 +742,7 @@ impl Hosts {
         let f = self.locate(id).await?;
         let thread_id = f.thread.id.clone();
         let ServerMessage::Thread { entries, .. } =
-            self.request(&f.host, |id| ClientMessage::GetThread { id, thread_id, after: None }).await?
+            self.request(&f.host, |id| ClientMessage::GetThread { id, thread_id, after: None, turns: true }).await?
         else {
             bail!("{} didn't hand over the thread", f.host.name)
         };
@@ -819,6 +827,50 @@ impl Hosts {
     }
 }
 
+pub fn turns(entries: Vec<Entry>) -> Vec<Entry> {
+    let current = entries.last().map(|last| branch(&entries, &last.id)).unwrap_or_default();
+    let turn = |e: &&&Entry| match &e.body {
+        Body::User { .. } => true,
+        Body::Assistant(reply) => reply.stop != Stop::ToolUse,
+        _ => false,
+    };
+    let ids: HashSet<String> = current.iter().filter(turn).map(|e| e.id.clone()).collect();
+    let mut before = None;
+    let turns = entries.into_iter().filter(|e| ids.contains(&e.id));
+    turns.map(|e| Entry { parent_id: before.replace(e.id.clone()), ..e.for_clients() }).collect()
+}
+
 fn may_have(e: anyhow::Error, maybe: &str) -> anyhow::Error {
     if e.is::<NoReply>() { anyhow!("{e:#}; {maybe}") } else { e }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turns_are_the_current_branch_without_its_work() {
+        let entry = |id: &str, parent: Option<&str>, body: Value| Entry {
+            seq: 0,
+            id: id.into(),
+            parent_id: parent.map(str::to_owned),
+            at: 1,
+            body: serde_json::from_value(body).unwrap(),
+        };
+        let user = json!({"type": "user", "content": []});
+        let reply = |stop: &str| json!({"type": "assistant", "content": [], "model": "m", "api": "anthropic", "stop": stop});
+        let result = json!({"type": "tool_result", "call_id": "c", "tool": "bash", "content": []});
+        let entries = vec![
+            entry("ask", None, user.clone()),
+            entry("works", Some("ask"), reply("tool_use")),
+            entry("result", Some("works"), result),
+            entry("answers", Some("result"), reply("end")),
+            entry("edited away", Some("answers"), user.clone()),
+            entry("asks again", Some("answers"), user),
+            entry("fails", Some("asks again"), reply("error")),
+        ];
+        let turns = turns(entries);
+        assert_eq!(turns.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["ask", "answers", "asks again", "fails"]);
+        assert_eq!(branch(&turns, "fails").len(), 4, "a branch by itself");
+    }
 }
