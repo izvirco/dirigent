@@ -717,10 +717,10 @@ impl Service {
     async fn prompt(self: &Arc<Self>, thread_id: &str, mode: PromptMode, p: &FirstPrompt, edit: Option<&str>) -> Result<()> {
         self.takes_messages(thread_id)?;
         let idle = self.live.running_since(thread_id).is_none();
-        let mode = if idle { PromptMode::Prompt } else { mode };
+        let new_turn = idle || mode == PromptMode::Prompt;
         let unarchived = self.storage.lock().unwrap().unarchive(thread_id)?;
         let before = self.storage.lock().unwrap().thread_model(thread_id)?;
-        if mode == PromptMode::Prompt {
+        if new_turn {
             {
                 let storage = self.storage.lock().unwrap();
                 storage.set_prompted(thread_id, p.model.as_deref(), p.effort.as_deref(), now())?;
@@ -728,7 +728,7 @@ impl Service {
             }
             self.live.begin_run(thread_id);
         }
-        if mode == PromptMode::Prompt || unarchived {
+        if new_turn || unarchived {
             self.push_threads();
         }
         let sent = self.deliver(thread_id, mode, p, edit).await;

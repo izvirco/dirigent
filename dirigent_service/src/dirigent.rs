@@ -53,7 +53,6 @@ struct Input {
     report: Option<Report>,
     notify: Option<Notify>,
     text: Option<String>,
-    mode: Option<PromptMode>,
     model: Option<String>,
     effort: Option<String>,
     workspace: Option<bool>,
@@ -110,11 +109,6 @@ impl Tool for Dirigent {
                             "description": "When the result reaches you: \"asap\" (default) after your current tool calls, \"when_idle\" once your turn has ended.",
                         },
                         "text": string("send: the message."),
-                        "mode": {
-                            "type": "string",
-                            "enum": ["steer", "follow_up"],
-                            "description": "send, when the thread is running: interrupt it (steer, default) or wait for its turn to end.",
-                        },
                         "model": string("spawn / new: a model's id; default: your own model."),
                         "effort": string("spawn / new: reasoning effort; default: your own."),
                         "workspace": boolean("spawn / new: give it its own git worktree / jj workspace (from `base`, default HEAD) instead of your directory (spawn) or the project's (new). Use it when it edits files while others work in the same checkout. On by default for a spawn on another host in a repo."),
@@ -172,7 +166,7 @@ impl Tool for Dirigent {
                 )
             }
             "send" => {
-                let f = d.send(&need(&p.thread_id, "thread_id")?, &need(&p.text, "text")?, p.mode.unwrap_or(PromptMode::Steer)).await?;
+                let f = d.send(&need(&p.thread_id, "thread_id")?, &need(&p.text, "text")?).await?;
                 format!("Sent to {}.", f.link())
             }
             "read" => {
@@ -713,12 +707,20 @@ impl Hosts {
         }
     }
 
-    async fn send(&mut self, id: &str, text: &str, mode: PromptMode) -> Result<Found> {
+    async fn send(&mut self, id: &str, text: &str) -> Result<Found> {
         let f = self.locate(id).await?;
-        let mode = if f.thread.running_since.is_some() { mode } else { PromptMode::Prompt };
         let (thread_id, text) = (f.thread.id.clone(), text.to_owned());
-        let prompt =
-            |id| ClientMessage::Prompt { id, thread_id, text, mode, model: None, effort: None, images: vec![], title: None, tools: None };
+        let prompt = |id| ClientMessage::Prompt {
+            id,
+            thread_id,
+            text,
+            mode: PromptMode::Steer,
+            model: None,
+            effort: None,
+            images: vec![],
+            title: None,
+            tools: None,
+        };
         let sent = self.request(&f.host, prompt).await;
         if sent.as_ref().is_ok() || sent.as_ref().is_err_and(|e| e.is::<NoReply>()) {
             remote::sent(&self.svc, &f.thread.id);
