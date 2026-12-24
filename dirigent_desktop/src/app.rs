@@ -586,7 +586,7 @@ impl Dirigent {
         })
         .detach();
 
-        let composer = cx.new(|cx| TextInput::new(cx, "Break - Another Life", false));
+        let composer = cx.new(|cx| TextInput::new(cx, "IMANU x Flux Pavilion - Kintsugi (feat. Tasha Baxter)", false));
         let path_input = cx.new(|cx| TextInput::new(cx, "~/path/to/project", true));
         cx.subscribe_in(&composer, window, |this, _, s: &Submitted, window, cx| this.send(*s == Submitted::ShiftEnter, window, cx))
             .detach();
