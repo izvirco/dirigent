@@ -6,7 +6,7 @@ use crate::tool::{Call, Tool, ToolOutput, ToolSpec};
 use crate::tools::bash::{AskUser, AsyncBash, Bash};
 use crate::tools::computer::{COMPUTER, Computer};
 use crate::tools::files::{Edit, Read, Write};
-use crate::tools::shell::Jobs;
+use crate::tools::shell::{Job, Jobs};
 use crate::tools::{Env, images};
 use crate::{Host, Llm, Out};
 use anyhow::{Result, anyhow, bail, ensure};
@@ -137,6 +137,29 @@ impl Drop for Waiting<'_> {
     }
 }
 
+struct AwaitsShell<'a>(&'a Session);
+
+impl<'a> AwaitsShell<'a> {
+    fn new(session: &'a Session) -> Self {
+        let mut commands = session.await_shell.lock().unwrap();
+        *commands += 1;
+        if *commands == 1 {
+            session.emit(Out::NixShell(true));
+        }
+        Self(session)
+    }
+}
+
+impl Drop for AwaitsShell<'_> {
+    fn drop(&mut self) {
+        let mut commands = self.0.await_shell.lock().unwrap();
+        *commands -= 1;
+        if *commands == 0 {
+            self.0.emit(Out::NixShell(false));
+        }
+    }
+}
+
 pub struct Session {
     pub env: Arc<Env>,
     pub(crate) llm: Arc<dyn Llm>,
@@ -149,7 +172,8 @@ pub struct Session {
     pub(crate) state: Mutex<State>,
     streaming: Mutex<Streaming>,
     waiters: Mutex<Vec<mpsc::UnboundedSender<String>>>,
-    ready: watch::Sender<bool>,
+    shell_ready: watch::Sender<bool>,
+    await_shell: Mutex<usize>,
     pub(crate) unloaded: AtomicBool,
     images: Mutex<HashMap<String, (String, String)>>,
     pub(crate) requested: watch::Sender<()>,
@@ -222,7 +246,8 @@ impl Session {
                 state: Mutex::new(state),
                 streaming: Mutex::default(),
                 waiters: Mutex::default(),
-                ready: watch::channel(!nix).0,
+                shell_ready: watch::channel(!nix).0,
+                await_shell: Mutex::default(),
                 unloaded: AtomicBool::new(false),
                 images: Mutex::default(),
                 requested: watch::channel(()).0,
@@ -234,15 +259,13 @@ impl Session {
         });
         tokio::spawn(crate::warm::keep(Arc::downgrade(&session), session.requested.subscribe()));
         if nix {
-            session.emit(Out::NixShell(true));
             let this = session.clone();
             tokio::spawn(async move {
                 match nix_env(&this.env.cwd).await {
                     Ok(env) => *this.env.shell_env.write().unwrap() = env,
                     Err(e) => this.warn(format!("nix develop failed: {e}")),
                 }
-                this.emit(Out::NixShell(false));
-                this.ready.send_replace(true);
+                this.shell_ready.send_replace(true);
             });
         }
         session
@@ -306,9 +329,19 @@ impl Session {
         self.specs(true).into_iter().filter(|spec| !(scripts && spec.deferred)).collect()
     }
 
-    pub(crate) async fn shell_ready(&self) {
-        let mut ready = self.ready.subscribe();
-        let _ = ready.wait_for(|ready| *ready).await;
+    pub(crate) async fn spawn(&self, command: &str, timeout: Option<Duration>, cancel: &CancellationToken) -> Result<Arc<Job>> {
+        let shell = async {
+            if !*self.shell_ready.borrow() {
+                let _awaits = AwaitsShell::new(self);
+                let _ = self.shell_ready.subscribe().wait_for(|ready| *ready).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Command aborted"),
+            _ = shell => {}
+        }
+        self.jobs.spawn(&self.env, command, &self.env.cwd, timeout)
     }
 
     pub(crate) fn append(&self, state: &mut State, body: Body) -> Entry {
@@ -529,10 +562,9 @@ impl Session {
     }
 
     /// Whether the session has to stay loaded: it has a run, jobs or a message on its way to
-    /// the model, or is still capturing the project's dev shell.
+    /// the model.
     pub fn busy(&self) -> bool {
-        let taking_in = *self.prompts.borrow() > 0 || !*self.ready.borrow();
-        taking_in || self.state.lock().unwrap().run.is_some() || self.jobs.running() != (0, 0)
+        *self.prompts.borrow() > 0 || self.state.lock().unwrap().run.is_some() || self.jobs.running() != (0, 0)
     }
 
     pub(crate) fn report_jobs(&self) {
@@ -917,44 +949,91 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_message_is_in_the_thread_before_the_dev_shell_its_run_waits_for() {
-        let dir = tempfile::tempdir().unwrap();
-        let script = Script::new(vec![Step::Say(vec![text("done")])]);
-        let (host, session) = session(dir.path(), script.clone());
-        session.ready.send_replace(false);
-        session.prompt(prompt("go")).await.unwrap();
-        session.prompt(Prompt { mode: Some(PromptMode::Steer), ..prompt("this way") }).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        assert_eq!(host.transcript(), ["user: go"]);
-        assert!(script.requests.lock().unwrap().is_empty());
-        session.ready.send_replace(true);
-        host.settled(1).await;
-        assert_eq!(host.transcript(), ["user: go", "user: this way", "assistant: done"]);
+    fn capturing(session: &Session) {
+        session.shell_ready.send_replace(false);
+    }
+
+    fn captured(session: &Session) {
+        *session.env.shell_env.write().unwrap() = [("FROM_THE_FLAKE".to_owned(), "yes".to_owned())].into();
+        session.shell_ready.send_replace(true);
+    }
+
+    fn awaits_shell(outs: &[Out]) -> Vec<bool> {
+        outs.iter().filter_map(|out| if let Out::NixShell(waits) = out { Some(*waits) } else { None }).collect()
     }
 
     #[tokio::test]
-    async fn a_run_can_be_stopped_while_it_waits_for_the_dev_shell() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, session) = session(dir.path(), Script::new(vec![]));
-        session.ready.send_replace(false);
-        session.prompt(prompt("go")).await.unwrap();
-        session.abort();
-        host.settled(1).await;
-        assert_eq!(host.transcript(), ["user: go", "assistant: [aborted]"]);
+    async fn the_model_answers_before_the_dev_shell_is_there_and_its_commands_wait_for_it() {
+        let print = "echo from the flake: $FROM_THE_FLAKE";
+        let script = format!("return (await tools.bash({{ command: '{print}' }})).output");
+        let commands = [
+            ("bash", json!({ "command": print })),
+            ("async_bash", json!({ "command": print, "timeout": 60 })),
+            ("codemode", json!({ "code": script })),
+        ];
+        for (tool, input) in commands {
+            let dir = tempfile::tempdir().unwrap();
+            let steps = vec![Step::Say(vec![text("hi")]), Step::Say(vec![call("c1", tool, input)]), Step::Say(vec![text("done")])];
+            let (host, session) = session(dir.path(), Script::new(steps));
+            capturing(&session);
+            session.prompt(prompt("hello")).await.unwrap();
+            host.settled(1).await;
+            assert_eq!(host.transcript(), ["user: hello", "assistant: hi"]);
+            assert!(awaits_shell(&host.outs.lock().unwrap()).is_empty(), "nothing waits for the shell yet");
+
+            let tools = Some(vec!["async_bash".into(), CODEMODE.into()]);
+            session.prompt(Prompt { tools, ..prompt("go") }).await.unwrap();
+            host.until(|outs| awaits_shell(outs) == [true]).await;
+            session.prompt(Prompt { mode: Some(PromptMode::Steer), ..prompt("this way") }).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(host.transcript().len(), 4, "{tool} did not wait: {:#?}", host.transcript());
+            captured(&session);
+            host.settled(2).await;
+            let transcript = host.transcript();
+            assert!(transcript[4].contains("from the flake: yes"), "{transcript:#?}");
+            assert_eq!(transcript[5..], ["user: this way", "assistant: done"]);
+            assert_eq!(awaits_shell(&host.outs.lock().unwrap()), [true, false]);
+        }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_run_that_waits_for_the_dev_shell_ends_with_its_session() {
+    #[tokio::test]
+    async fn a_command_that_waits_for_the_dev_shell_ends_with_its_run_or_its_session() {
+        for unload in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let touch = |id: &str, file: &str| call(id, "bash", json!({ "command": format!("touch {file}") }));
+            let script = Script::new(vec![Step::Say(vec![touch("c1", "one"), touch("c2", "two")])]);
+            let (host, session) = session(dir.path(), script);
+            capturing(&session);
+            session.prompt(prompt("go")).await.unwrap();
+            host.until(|outs| awaits_shell(outs) == [true]).await;
+            if unload {
+                session.unload();
+            } else {
+                session.abort();
+                host.settled(1).await;
+                assert_eq!(host.transcript()[2..], ["result!: Command aborted", "result!: Command aborted", "assistant: [aborted]"]);
+                assert_eq!(awaits_shell(&host.outs.lock().unwrap()), [true, false]);
+            }
+            captured(&session);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!dir.path().join("one").exists() && !dir.path().join("two").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_beside_a_command_that_waits_for_the_dev_shell_is_for_that_command() {
+        let command = call("c1", "async_bash", json!({ "command": "sleep 2.5; echo late", "timeout": 60 }));
+        let wait = call("c2", "async_bash", json!({ "action": "wait" }));
         let dir = tempfile::tempdir().unwrap();
-        let script = Script::new(vec![Step::Say(vec![text("done")])]);
-        let (_, session) = session(dir.path(), script.clone());
-        session.ready.send_replace(false);
+        let script = Script::new(vec![Step::Say(vec![command, wait]), Step::Say(vec![text("done")])]);
+        let (host, session) = session(dir.path(), script);
+        capturing(&session);
         session.prompt(prompt("go")).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        session.unload();
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        assert!(script.requests.lock().unwrap().is_empty());
+        host.until(|outs| awaits_shell(outs) == [true]).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        captured(&session);
+        host.settled(1).await;
+        assert!(host.transcript()[3].starts_with("result: Woke after "), "{:#?}", host.transcript());
     }
 
     #[tokio::test]

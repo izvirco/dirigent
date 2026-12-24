@@ -1130,8 +1130,7 @@ pub struct ThreadSummary {
     /// and forked from before them, but takes no message.
     #[serde(default)]
     pub locked: bool,
-    /// The step its host is setting it up with, before it can take a message. Runtime
-    /// state, never stored.
+    /// What its host is still setting up for it. Runtime state, never stored.
     #[serde(default)]
     pub setup: Option<Setup>,
     /// Unix millis its host started compacting the thread's context, while it does. Runtime
@@ -1158,10 +1157,11 @@ pub struct ForkedFrom {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Setup {
-    /// Its isolated workspace is being made (`CreateThread::workspace`).
+    /// Its isolated workspace is being made (`CreateThread::workspace`): it takes no message yet.
     Workspace,
-    /// Its session is capturing the project's nix dev shell (`nix develop`); its run waits
-    /// for it. Every load of a session in a project with a `flake.nix` does this (not on Windows).
+    /// A command its model runs waits for the project's nix dev shell (`nix develop`), which every
+    /// load of a session in a project with a `flake.nix` captures (not on Windows). An older host's
+    /// whole run waits for it.
     NixShell,
 }
 
