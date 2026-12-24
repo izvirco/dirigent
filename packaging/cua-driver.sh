@@ -28,7 +28,8 @@ trap 'rm -rf "$tmp"' EXIT
 curl -fsSL -o "$tmp/$archive" "https://github.com/trycua/cua/releases/download/cua-driver-rs-v$version/cua-driver-rs-$version-$archive"
 echo "$sha256  $tmp/$archive" | sha256sum -c >/dev/null
 case $archive in
-  *.zip) unzip -q "$tmp/$archive" "$file" -d "$tmp" ;;
+  # Git Bash's GNU tar can't read a zip, and it may lack unzip: https://github.com/git-for-windows/git/issues/6585
+  *.zip) "$SYSTEMROOT/System32/tar.exe" -xf "$tmp/$archive" -C "$tmp" "$file" ;;
   *) tar -xzf "$tmp/$archive" -C "$tmp" "./$file" 2>/dev/null || tar -xzf "$tmp/$archive" -C "$tmp" "$file" ;;
 esac
 install -m 755 "$tmp/$file" "$dest/$file"
