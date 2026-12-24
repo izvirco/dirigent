@@ -25,6 +25,9 @@ pub struct Wire {
     pub pushes: Pushes,
     /// The client reads zstd frames, and the host that says so back does too.
     pub zstd: bool,
+    /// The client fetches threads ahead, and the host that says so back sends them in pieces
+    /// (`ClientMessage::GetThread`'s `piece`).
+    pub pieces: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

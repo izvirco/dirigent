@@ -81,7 +81,10 @@ scripts/ui.sh log 400 | grep 'bench scroll'
   `DIRIGENT_PORT`, without `DIRIGENT_THREAD_ID`, `DIRIGENT_URL` and `DIRIGENT_DATA_DIR`), named in
   `<session>/config/hosts.toml` under `[hosts]` (`remote = "ws://127.0.0.1:<port>/ws"`), then `start`. Fill it over
   `node scripts/ui-rpc.mjs <port> JSON`. Kill it and the host is offline; `data/desktop.db`'s `outbox` has what the
-  app changed meanwhile.
+  app changed meanwhile. As `ws://[::ffff:127.0.0.1]:<port>/ws` it counts as a host over a network: the wire is zstd.
+- **A link that dies without a word** (a laptop that slept or changed networks): a TCP proxy of your own between the
+  app and that service, which stops forwarding what is open and takes new connections: the app is on a new one within
+  seconds. `kill -STOP` the service instead for a host too busy to answer anyone: offline after some 12 s.
 - **`ssh://` hosts**: a fake `ssh` in a `UI_PATH` directory (put before `PATH`) that forwards
   `-L 127.0.0.1:L:127.0.0.1:R` to a test service. Always name the port (`ssh://…/<port>`): 7777 is Seb's.
 - **Workspaces**: to see `Creating a workspace…` / `Activating nix dev shell…`, `sleep` in the test repo's

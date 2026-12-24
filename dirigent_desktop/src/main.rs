@@ -58,6 +58,7 @@ use dirigent_protocol::release;
 use dirigent_service::hosts;
 use gpui::{App, AppContext, Context, Focusable, Keystroke, QuitMode, TitlebarOptions, Window, WindowOptions};
 use gpui_platform::application;
+use std::sync::{Arc, Mutex};
 
 fn main() {
     // gpui-fast can keep a list's rows over a scroll and only paint them again. Not for this
@@ -145,6 +146,9 @@ fn start(open: Option<String>, launches: Option<futures::channel::mpsc::Unbounde
     // A translucent theme needs the window created see-through; `Dirigent` toasts a bad theme.
     let window_background = theme::load(&config.theme).map(|t| theme::background(&t)).unwrap_or_default();
     let window_bounds = placement::initial(&cache, cx);
+    // Before `open_window`, which blocks until the GPU is set up: the hosts answer meanwhile.
+    let cache = Arc::new(Mutex::new(cache));
+    let started = net::start(cache.clone());
     let window = cx.open_window(
         WindowOptions {
             window_bounds: Some(window_bounds),
@@ -157,7 +161,7 @@ fn start(open: Option<String>, launches: Option<futures::channel::mpsc::Unbounde
             }),
             ..Default::default()
         },
-        |window, cx| cx.new(|cx| Dirigent::new(cache, config, window, cx)),
+        |window, cx| cx.new(|cx| Dirigent::new(cache, started, config, window, cx)),
     );
     cx.spawn(async move |cx| {
         let show = |view: &mut Dirigent, window: &mut Window, cx: &mut Context<Dirigent>| {

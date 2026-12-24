@@ -6,7 +6,7 @@ use crate::input::{self, Arrow, ImagePasted, Submitted, TextInput, image_token};
 use crate::island::{Islands, Part};
 use crate::mcp;
 pub use crate::net::HostStatus;
-use crate::net::{CONNECT_LIST_ID, Incoming, Net};
+use crate::net::{CONNECT_LIST_ID, Incoming, Net, Started};
 use crate::orchestra::{self, LineageNode};
 use crate::outbox::{Change, Outbox};
 use crate::pictures::{Blob, Blobs};
@@ -43,6 +43,8 @@ actions!(
 
 pub const KEY_CONTEXT: &str = "Dirigent";
 const VCS_REFRESH_SECS: u64 = 2;
+const VCS_AT_REST_REFRESH_SECS: u64 = 15;
+const SUSPENDED_MS: i64 = 5000;
 const LAST_MODEL_KEY: &str = "last_model";
 const LAST_EFFORT_KEY: &str = "last_effort";
 const LAST_TARGET_KEY: &str = "last_target";
@@ -530,15 +532,9 @@ pub struct Dirigent {
 }
 
 impl Dirigent {
-    pub fn new(cache: Cache, config: config::Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut hosts = vec![(hosts::LOCAL.to_owned(), hosts::Host::new(format!("ws://127.0.0.1:{}/ws", dirigent_service::port())))];
-        let hosts_error = match hosts::load() {
-            Ok(remote) => {
-                hosts.extend(remote);
-                None
-            }
-            Err(e) => Some(format!("{e:#}")),
-        };
+    pub fn new(shared: Arc<Mutex<Cache>>, started: Started, config: config::Config, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let Started { net, mut incoming, hosts, hosts_error } = started;
+        let cache = shared.lock().unwrap();
         let updated = changelog::after_update(&cache);
         let onboard = onboarding::needed(&cache);
         let host_states = hosts.iter().map(|(name, host)| host_state(&cache, name, host)).collect();
@@ -566,18 +562,24 @@ impl Dirigent {
         };
         let forge = account::State::new();
         let leaderboard = leaderboard::State::new(&cache);
-        let cache = Arc::new(Mutex::new(cache));
+        drop(cache);
 
-        let (tx, mut rx) = futures::channel::mpsc::unbounded();
-        let net = Net::start(hosts, cache.clone(), tx);
         cx.spawn(async move |this, cx| {
-            while let Some(msg) = rx.next().await {
+            while let Some(msg) = incoming.next().await {
                 if this.update(cx, |this, cx| this.on_incoming(msg, cx)).is_err() {
                     break;
                 }
             }
         })
         .detach();
+        cx.observe_window_activation(window, |this, window, _| {
+            if window.is_window_active() {
+                this.net.wake();
+                this.refresh_vcs();
+            }
+        })
+        .detach();
+        cx.observe_keystrokes(|this, _, _, _| this.last_input.set(Instant::now())).detach();
         // A focused input the frame no longer draws (an edited message scrolled out of the list) takes keys out of
         // every context; the root takes the focus back.
         cx.on_focus_lost(window, |this, _, cx| {
@@ -712,7 +714,7 @@ impl Dirigent {
             updater: update::State::default(),
             open_folder: None,
             net,
-            cache,
+            cache: shared,
             next_id: 1,
             focus_handle: cx.focus_handle(),
             window: window.window_handle(),
@@ -759,6 +761,9 @@ impl Dirigent {
         h.outbox.push(change);
         self.save_outbox(host);
         self.send_changes(host);
+        if !self.connected(host) {
+            self.net.wake();
+        }
     }
 
     fn save_outbox(&self, host: &str) {
@@ -801,6 +806,11 @@ impl Dirigent {
 
     pub fn connected(&self, host: &str) -> bool {
         self.host(host).is_some_and(|h| h.status == HostStatus::Connected)
+    }
+
+    pub fn toast_offline_and_reconnect(&mut self, host: &str, cx: &mut Context<Self>) {
+        self.net.wake();
+        self.toast(format!("{host} is offline"), cx);
     }
 
     pub fn composer_offline(&self) -> bool {
@@ -1106,7 +1116,14 @@ impl Dirigent {
                     for p in lost {
                         self.unsend_draft(p, cx);
                     }
-                    self.prompts.retain(|_, p| p.host != host);
+                    let mut lost: Vec<_> = self.prompts.extract_if(|_, p| p.host == host).collect();
+                    if !lost.is_empty() {
+                        self.toast(format!("{host}: connection lost, the message is back in the draft"), cx);
+                    }
+                    lost.sort_by_key(|(sent, _)| std::cmp::Reverse(*sent));
+                    for (_, p) in lost {
+                        self.unsend_prompt(p, cx);
+                    }
                 }
                 if status == HostStatus::Connected && matches!(self.pane, Pane::Draft { .. }) {
                     self.refresh_draft_vcs();
@@ -1680,15 +1697,22 @@ impl Dirigent {
 
     fn fetch_open(&mut self) {
         let Some(host) = self.open().map(|t| t.host.clone()) else { return };
-        if self.host(&host).is_none_or(|h| h.status != HostStatus::Connected) {
-            return;
+        if !self.connected(&host) {
+            return self.net.wake();
         }
         let (rid, sizes_of) = (self.next_id(), self.unsized_images());
         let Pane::Thread(t) = &mut self.pane else { return };
         t.fetching = Some(Fetch { request: rid, last_held: t.entries.last().map(|e| e.seq) });
         self.net.send(
             &host,
-            ClientMessage::GetThread { id: rid, thread_id: t.id.clone(), after: end_of_readable_run(&t.entries), turns: false, sizes_of },
+            ClientMessage::GetThread {
+                id: rid,
+                thread_id: t.id.clone(),
+                after: end_of_readable_run(&t.entries),
+                turns: false,
+                sizes_of,
+                piece: false,
+            },
         );
     }
 
@@ -1715,6 +1739,28 @@ impl Dirigent {
     fn request_thread_vcs(&mut self, host: &str, id: &str) {
         for dir in self.thread_dirs(host, id) {
             self.request_vcs(host, &dir);
+        }
+    }
+
+    fn refresh_vcs(&mut self) {
+        match &self.pane {
+            Pane::Draft { .. } => self.refresh_draft_vcs(),
+            Pane::Thread(t) => {
+                let (host, id) = (t.host.clone(), t.id.clone());
+                self.request_thread_vcs(&host, &id);
+            }
+            _ => {}
+        }
+    }
+
+    fn vcs_in_sight(&self) -> bool {
+        match &self.pane {
+            Pane::Draft { .. } => true,
+            Pane::Thread(t) => match self.summary(&t.host, &t.id) {
+                Some(s) if s.workspace.is_none() => !s.running(),
+                _ => matches!(self.menu, Some(Menu::Workspace | Menu::ConfirmArchive { .. })),
+            },
+            _ => false,
         }
     }
 
@@ -1815,7 +1861,7 @@ impl Dirigent {
 
     pub fn archive_with_workspace(&mut self, host: &str, thread_id: &str, detach: bool, cx: &mut Context<Self>) {
         if !self.connected(host) {
-            return self.toast(format!("{host} is offline"), cx);
+            return self.toast_offline_and_reconnect(host, cx);
         }
         self.remove_workspace(host, thread_id, detach, cx);
         if let Some(t) = self.host_mut(host).and_then(|h| h.threads.iter_mut().find(|t| t.id == thread_id)) {
@@ -1833,6 +1879,10 @@ impl Dirigent {
                     let woke_early = second == this.clock;
                     if woke_early {
                         return;
+                    }
+                    let was_suspended = second - this.clock > SUSPENDED_MS;
+                    if was_suspended {
+                        this.net.wake();
                     }
                     this.clock = second;
                     this.ticks += 1;
@@ -1866,15 +1916,9 @@ impl Dirigent {
                     this.tick_update(cx);
                     let rested = this.rested();
                     this.redraw_field(rested && this.ticks.is_multiple_of(ambient::CLOCK_SECS), cx);
-                    if this.ticks.is_multiple_of(VCS_REFRESH_SECS) {
-                        match &this.pane {
-                            Pane::Draft { .. } => this.refresh_draft_vcs(),
-                            Pane::Thread(t) => {
-                                let (host, id) = (t.host.clone(), t.id.clone());
-                                this.request_thread_vcs(&host, &id);
-                            }
-                            _ => {}
-                        }
+                    let vcs_every = if !rested && this.vcs_in_sight() { VCS_REFRESH_SECS } else { VCS_AT_REST_REFRESH_SECS };
+                    if this.ticks.is_multiple_of(vcs_every) {
+                        this.refresh_vcs();
                     }
                     if rested {
                         cx.notify();
@@ -3498,8 +3542,7 @@ impl Dirigent {
                 return;
             }
             if !self.connected(&target.host) {
-                self.toast(format!("{} is offline", target.host), cx);
-                return;
+                return self.toast_offline_and_reconnect(&target.host, cx);
             }
             let workspace = self.isolate && self.draft_vcs().is_some_and(|(_, _, v)| v.is_some_and(|v| v.vcs.is_some()));
             let base = self.base.clone().filter(|_| workspace);
@@ -3571,8 +3614,7 @@ impl Dirigent {
                 return;
             }
             if !self.connected(&t.host) {
-                self.toast(format!("{} is offline", t.host), cx);
-                return;
+                return self.toast_offline_and_reconnect(&t.host.clone(), cx);
             }
             let (host, thread_id) = (t.host.clone(), t.id.clone());
             let mode = match (self.is_running(), queued) {
@@ -4033,7 +4075,7 @@ impl Dirigent {
             return self.toast(why, cx);
         }
         if !self.connected(&t.host) {
-            return self.toast(format!("{} is offline", t.host), cx);
+            return self.toast_offline_and_reconnect(&t.host.clone(), cx);
         }
         let id = self.next_id();
         let Pane::Thread(t) = &mut self.pane else { return };
@@ -4470,12 +4512,6 @@ fn note_input(last: Rc<Cell<Instant>>) -> impl IntoElement {
             note::<MouseMoveEvent>(window, &last);
             note::<gpui::MouseDownEvent>(window, &last);
             note::<gpui::ScrollEvent>(window, &last);
-            let last = last.clone();
-            window.on_key_event(move |_: &gpui::KeyDownEvent, phase, _, _| {
-                if phase == gpui::DispatchPhase::Capture {
-                    last.set(Instant::now());
-                }
-            });
         },
     )
     .absolute()

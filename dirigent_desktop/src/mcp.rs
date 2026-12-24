@@ -271,7 +271,7 @@ impl Dirigent {
     fn change_mcp(&mut self, name: &str, failure: String, make: impl FnOnce(u64, String) -> ClientMessage, cx: &mut Context<Self>) {
         let host = self.shown_host.host.clone();
         if !self.connected(&host) {
-            return self.toast(format!("{host} is offline"), cx);
+            return self.toast_offline_and_reconnect(&host, cx);
         }
         let id = self.request(&host, |id| make(id, name.to_owned()));
         self.mcp.changes.insert(id, Change { server: name.to_owned(), failure });
@@ -280,7 +280,7 @@ impl Dirigent {
 
     fn save_mcp_entry(&mut self, name: &str, config: Value, failure: String, cx: &mut Context<Self>) {
         if !self.connected(&self.shown_host.host) {
-            return self.toast(format!("{} is offline", self.shown_host.host), cx);
+            return self.toast_offline_and_reconnect(&self.shown_host.host.clone(), cx);
         }
         if let List::Listed { servers, .. } = &mut self.mcp.list
             && let Some(s) = servers.iter_mut().find(|s| s.name == name)
@@ -317,7 +317,7 @@ impl Dirigent {
     pub fn start_mcp_login(&mut self, name: &str, cx: &mut Context<Self>) {
         let host = self.shown_host.host.clone();
         if !self.connected(&host) {
-            return self.toast(format!("{host} is offline"), cx);
+            return self.toast_offline_and_reconnect(&host, cx);
         }
         self.cancel_login(cx);
         self.drop_mcp_form();

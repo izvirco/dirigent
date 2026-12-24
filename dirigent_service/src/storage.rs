@@ -116,6 +116,8 @@ CREATE TABLE IF NOT EXISTS remote_children (
 CREATE INDEX IF NOT EXISTS remote_children_parent ON remote_children (parent_id);
 ";
 
+pub const PIECE: usize = 128 << 10;
+
 const WRITES_THAT_CHANGE_SUMMARIES: &[(&str, &str)] = &[
     ("INSERT ON threads", "VALUES (new.id)"),
     ("UPDATE ON threads", "VALUES (new.id)"),
@@ -174,7 +176,6 @@ pub struct Storage {
 
 pub struct ForClients {
     pub entries: Vec<StoredEntry>,
-    /// They are the ones after this `seq`; `None`: all of them.
     pub after: Option<u64>,
     pub images: Vec<String>,
 }
@@ -768,9 +769,7 @@ impl Storage {
         Ok(Some(entries.collect::<rusqlite::Result<_>>()?))
     }
 
-    /// The thread's entries after `after`, when its entry at `after.seq` has `after.id`, else all
-    /// of them; `None` when there is no such thread.
-    pub fn for_clients(&self, thread_id: &str, after: Option<&EntryRef>) -> Result<Option<ForClients>> {
+    pub fn for_clients(&self, thread_id: &str, after: Option<&EntryRef>, bytes: usize) -> Result<Option<ForClients>> {
         if self.thread_cwd(thread_id)?.is_none() {
             return Ok(None);
         }
@@ -782,9 +781,12 @@ impl Storage {
         let mut stmt =
             self.conn.prepare("SELECT seq, id, parent_id, at, kind, json FROM entries WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq")?;
         let mut rows = stmt.query(params![thread_id, after.map_or(-1, |seq| seq as i64)])?;
-        let (mut entries, mut images) = (vec![], vec![]);
-        while let Some(r) = rows.next()? {
+        let (mut entries, mut images, mut read) = (vec![], vec![], 0);
+        while read < bytes
+            && let Some(r) = rows.next()?
+        {
             let (kind, json) = (r.get_ref(4)?.as_str()?, r.get_ref(5)?.as_str()?);
+            read += json.len();
             let body = match stored_for_clients(kind, json) {
                 Some(body) => body,
                 None => {
@@ -1165,14 +1167,14 @@ mod tests {
         assert_eq!((threads[0].entry_count, threads[0].updated_at, threads[0].locked), (4, 12, false));
         assert!(s.get_thread("nope").unwrap().is_none());
         let after = |seq, id: &str| {
-            let sent = s.for_clients("t1", Some(&EntryRef { seq, id: id.into() })).unwrap().unwrap();
+            let sent = s.for_clients("t1", Some(&EntryRef { seq, id: id.into() }), usize::MAX).unwrap().unwrap();
             (sent.after, sent.entries.into_iter().map(|e| e.id).collect::<Vec<_>>().concat())
         };
         assert_eq!(after(1, "b"), (Some(1), "cd".into()));
         assert_eq!(after(3, "d"), (Some(3), String::new()));
         assert_eq!(after(1, "a"), (None, "abcd".into()), "another entry at that seq");
         assert_eq!(after(4, "e"), (None, "abcd".into()), "no entry at that seq");
-        assert!(s.for_clients("nope", Some(&EntryRef { seq: 0, id: "a".into() })).unwrap().is_none());
+        assert!(s.for_clients("nope", Some(&EntryRef { seq: 0, id: "a".into() }), usize::MAX).unwrap().is_none());
         s.set_title_unless_renamed("t1", "Greeting").unwrap();
         assert_eq!(s.list_threads().unwrap()[0].name.as_deref(), Some("Greeting"));
         s.append_entry("t1", entry("w", Some("d"), 21, Body::Store { values: [("k".to_owned(), json!(1))].into() }), 21).unwrap();
@@ -1222,7 +1224,7 @@ mod tests {
         let stored = sent.map(|e| s.append_entry("t", e, 1).unwrap());
         s.conn.execute("INSERT INTO entries VALUES ('t', 5, 'f', 'e', 6, 'hologram', '{\"type\":\"hologram\"}')", []).unwrap();
         s.conn.execute("INSERT INTO entries VALUES ('t', 6, 'g', 'f', 7, 'assistant', 'no json')", []).unwrap();
-        let got = s.for_clients("t", None).unwrap().unwrap();
+        let got = s.for_clients("t", None, usize::MAX).unwrap().unwrap();
         assert_eq!(got.images, ["attached", "linked"], "a tool's images show once it is opened");
         let got: Vec<Entry> = serde_json::from_str(&serde_json::to_string(&got.entries).unwrap()).unwrap();
         let unread =

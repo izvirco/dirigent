@@ -1,8 +1,9 @@
 use crate::input::Content;
 use crate::outbox::Change;
 use anyhow::Result;
+use dirigent_protocol::release::VERSION;
 use dirigent_protocol::transcript::{Assistant, Body, Entry};
-use dirigent_protocol::{ImageSizes, ListPoint, ModelInfo, Project, ThreadSummary};
+use dirigent_protocol::{EntryRef, ImageSizes, ListPoint, ModelInfo, Project, ThreadSummary};
 use dirigent_service::images::upright_size;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
@@ -22,6 +23,7 @@ CREATE TABLE IF NOT EXISTS threads (
     archived INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (host, id)
 );
+CREATE TABLE IF NOT EXISTS list_points (host TEXT PRIMARY KEY, list TEXT NOT NULL, rev INTEGER NOT NULL, version TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS transcript (
     host TEXT NOT NULL, thread_id TEXT NOT NULL, seq INTEGER NOT NULL, json TEXT NOT NULL,
     PRIMARY KEY (host, thread_id, seq)
@@ -49,8 +51,20 @@ pub type DraftImage = (u32, String, Vec<u8>);
 
 const PER_THREAD: [&str; 3] = ["transcript", "drafts", "draft_images"];
 
-const HOST_TABLES: [&str; 11] =
-    ["projects", "links", "threads", "transcript", "models", "outbox", "seen", "snoozed", "pinned", "drafts", "draft_images"];
+const HOST_TABLES: [&str; 12] = [
+    "projects",
+    "links",
+    "threads",
+    "list_points",
+    "transcript",
+    "models",
+    "outbox",
+    "seen",
+    "snoozed",
+    "pinned",
+    "drafts",
+    "draft_images",
+];
 
 const COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "workspace", "TEXT"),
@@ -63,6 +77,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "spend", "TEXT"),
     ("threads", "forked_from", "TEXT"),
     ("threads", "parent_service", "TEXT"),
+    ("threads", "summary", "TEXT"),
 ];
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
@@ -79,6 +94,11 @@ pub struct Cache {
     listed: HashMap<String, Listed>,
 }
 
+#[derive(Debug, PartialEq)]
+pub struct Gap {
+    pub after: Option<EntryRef>,
+}
+
 struct Listed {
     threads: Vec<ThreadSummary>,
     at: Option<ListPoint>,
@@ -93,6 +113,11 @@ impl Cache {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         Self::init(conn)
+    }
+
+    #[cfg(test)]
+    pub fn fill_the_disk(&self) {
+        self.conn.execute_batch("PRAGMA max_page_count = 1").unwrap();
     }
 
     #[cfg(test)]
@@ -220,8 +245,23 @@ impl Cache {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn list_point(&self, host: &str) -> Option<ListPoint> {
+    pub fn list_point(&mut self, host: &str) -> Option<ListPoint> {
+        if !self.listed.contains_key(host)
+            && let Some(listed) = self.list_this_version_stored_whole(host)
+        {
+            self.listed.insert(host.to_owned(), listed);
+        }
         self.listed.get(host)?.at.clone()
+    }
+
+    fn list_this_version_stored_whole(&self, host: &str) -> Option<Listed> {
+        let point = "SELECT list, rev FROM list_points WHERE host = ?1 AND version = ?2";
+        let at = |r: &rusqlite::Row| Ok(ListPoint { list: r.get(0)?, rev: r.get::<_, i64>(1)? as u64 });
+        let at = self.conn.query_row(point, params![host, VERSION], at).ok()?;
+        let mut stmt = self.conn.prepare("SELECT summary FROM threads WHERE host = ?1 ORDER BY updated_at DESC").ok()?;
+        let summaries = stmt.query_map([host], |r| r.get::<_, String>(0)).ok()?;
+        let threads = summaries.map(|json| serde_json::from_str(&json.ok()?).ok()).collect::<Option<_>>()?;
+        Some(Listed { threads, at: Some(at) })
     }
 
     pub fn change_threads(
@@ -256,8 +296,8 @@ impl Cache {
         }
         {
             let mut put = tx.prepare(
-                "INSERT OR REPLACE INTO threads (host, id, project_id, cwd, name, model, thinking_level, created_at, updated_at, entry_count, archived, last_run_ms, workspace, parent_id, snoozed, prompted_at, pinned, seen_at, pinned_entries, spend, forked_from, parent_service)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+                "INSERT OR REPLACE INTO threads (host, id, project_id, cwd, name, model, thinking_level, created_at, updated_at, entry_count, archived, last_run_ms, workspace, parent_id, snoozed, prompted_at, pinned, seen_at, pinned_entries, spend, forked_from, parent_service, summary)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
             )?;
             for t in threads.iter().filter(|t| known.get(t.id.as_str()).is_none_or(|k| k != t)) {
                 put.execute(params![
@@ -282,7 +322,8 @@ impl Cache {
                     serde_json::to_string(&t.pinned_entries)?,
                     serde_json::to_string(&t.spend)?,
                     t.forked_from.as_ref().map(serde_json::to_string).transpose()?,
-                    t.parent_service
+                    t.parent_service,
+                    serde_json::to_string(t)?
                 ])?;
             }
         }
@@ -294,6 +335,13 @@ impl Cache {
                 )?;
             }
         }
+        tx.execute("DELETE FROM list_points WHERE host = ?1", [host])?;
+        if let Some(at) = &at {
+            tx.execute(
+                "INSERT INTO list_points (host, list, rev, version) VALUES (?1, ?2, ?3, ?4)",
+                params![host, at.list, at.rev as i64, VERSION],
+            )?;
+        }
         tx.commit()?;
         self.listed.insert(host.to_owned(), Listed { threads: threads.to_vec(), at });
         Ok(())
@@ -303,6 +351,33 @@ impl Cache {
         let mut stmt = self.conn.prepare("SELECT json FROM transcript WHERE host = ?1 AND thread_id = ?2 ORDER BY seq")?;
         let rows = stmt.query_map(params![host, thread_id], |r| r.get::<_, String>(0))?;
         Ok(rows.filter_map(|r| r.ok()).filter_map(|s| serde_json::from_str(&s).ok()).collect())
+    }
+
+    pub fn threads_behind(&self, host: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM threads t WHERE host = ?1 AND archived = 0
+                AND (pinned OR parent_id IS NULL
+                    OR parent_service IS NOT NULL AND NOT EXISTS (SELECT 1 FROM threads WHERE id = t.parent_id))
+                AND entry_count > (SELECT COUNT(*) FROM transcript WHERE host = t.host AND thread_id = t.id)
+             ORDER BY updated_at DESC LIMIT 20",
+        )?;
+        Ok(stmt.query_map([host], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn first_gap(&self, host: &str, thread_id: &str) -> Result<Option<Gap>> {
+        let entries = "SELECT entry_count FROM threads WHERE host = ?1 AND id = ?2";
+        let Some(entries) = self.conn.query_row(entries, params![host, thread_id], |r| r.get::<_, i64>(0)).optional()? else {
+            return Ok(None);
+        };
+        let mut stmt = self.conn.prepare("SELECT seq FROM transcript WHERE host = ?1 AND thread_id = ?2 ORDER BY seq")?;
+        let seqs = stmt.query_map(params![host, thread_id], |r| r.get::<_, i64>(0))?;
+        let held = seqs.zip(0..).take_while(|(seq, n)| seq.as_ref().is_ok_and(|seq| seq == n)).count() as i64;
+        if held >= entries {
+            return Ok(None);
+        }
+        let last = "SELECT json_extract(json, '$.id') FROM transcript WHERE host = ?1 AND thread_id = ?2 AND seq = ?3";
+        let last = self.conn.query_row(last, params![host, thread_id, held - 1], |r| r.get(0)).optional()?;
+        Ok(Some(Gap { after: last.map(|id| EntryRef { seq: held as u64 - 1, id }) }))
     }
 
     pub fn last_reply(&self, host: &str, thread_id: &str) -> Option<(i64, Assistant)> {
@@ -687,6 +762,31 @@ mod tests {
     }
 
     #[test]
+    fn a_list_outlives_the_app_only_whole() {
+        let restart = |cache: Cache| Cache::init(cache.conn).unwrap();
+        let at = |rev| ListPoint { list: "l".into(), rev };
+        let running = ThreadSummary { running_since: Some(3), jobs: 2, updated_at: 9, ..thread("running") };
+        let mut cache = Cache::in_memory().unwrap();
+        cache.set_threads("h", &[thread("a"), running.clone()], Some(at(4))).unwrap();
+        cache.set_threads("from_before_points", &[thread("b")], None).unwrap();
+
+        let mut cache = restart(cache);
+        assert_eq!(cache.list_point("from_before_points"), None);
+        assert_eq!(cache.list_point("h"), Some(at(4)));
+        let changed = cache.change_threads("h", vec![thread("new")], &["a".into()], 4, at(6)).unwrap().unwrap();
+        assert_eq!(changed, [running, thread("new")]);
+
+        let mut cache = restart(cache);
+        assert_eq!(cache.list_point("h"), Some(at(6)));
+        cache.conn.execute("UPDATE threads SET summary = NULL WHERE id = 'new'", []).unwrap();
+        let mut cache = restart(cache);
+        assert_eq!(cache.list_point("h"), None, "an older build wrote a row");
+        cache.set_threads("h", &[thread("a")], Some(at(7))).unwrap();
+        cache.conn.execute("UPDATE list_points SET version = '0.0.1'", []).unwrap();
+        assert_eq!(restart(cache).list_point("h"), None, "another version wrote the list");
+    }
+
+    #[test]
     fn thread_state_round_trips() {
         let mut cache = Cache::in_memory().unwrap();
         let mut t = thread("t");
@@ -724,6 +824,39 @@ mod tests {
         assert_eq!(ids(&cache), ["e0", "h1", "e2"], "only those after `after`, up to the last");
         cache.set_entries("h", "t", Some(2), &[]).unwrap();
         assert_eq!(ids(&cache), ["e0", "h1", "e2"]);
+    }
+
+    #[test]
+    fn a_thread_with_a_gap_is_behind() {
+        let mut cache = Cache::in_memory().unwrap();
+        let body = || Body::User { content: vec![] };
+        let entry = |seq: u64| Entry { seq, id: format!("e{seq}"), parent_id: None, at: 0, body: body() };
+        let with = |id: &str, updated_at| ThreadSummary { entry_count: 4, updated_at, ..thread(id) };
+        let child = |id: &str, parent: &str| ThreadSummary { parent_id: Some(parent.into()), ..with(id, 0) };
+        let elsewhere = |id: &str, parent: &str| ThreadSummary { parent_service: Some("s".into()), ..child(id, parent) };
+        let threads = [
+            with("empty", 1),
+            with("gap", 2),
+            with("whole", 3),
+            ThreadSummary { archived: true, ..with("archived", 4) },
+            child("child", "empty"),
+            ThreadSummary { pinned: true, updated_at: 5, ..child("pinned", "empty") },
+            elsewhere("known_parent", "p"),
+            ThreadSummary { updated_at: 6, ..elsewhere("unknown_parent", "nowhere") },
+        ];
+        cache.set_threads("h", &threads, None).unwrap();
+        cache.set_threads("other", &[with("p", 1)], None).unwrap();
+        for (id, seqs) in [("whole", vec![0, 1, 2, 3]), ("gap", vec![0, 1, 3])] {
+            seqs.into_iter().for_each(|seq| cache.add_entry("h", id, &entry(seq)).unwrap());
+        }
+        assert_eq!(cache.threads_behind("h").unwrap(), ["unknown_parent", "pinned", "gap", "empty"]);
+        let gap = |cache: &Cache, id| cache.first_gap("h", id).unwrap();
+        assert_eq!(gap(&cache, "gap"), Some(Gap { after: Some(EntryRef { seq: 1, id: "e1".into() }) }));
+        assert_eq!(gap(&cache, "empty"), Some(Gap { after: None }));
+        assert_eq!(gap(&cache, "whole"), None);
+        assert_eq!(gap(&cache, "deleted"), None);
+        cache.add_entry("h", "gap", &entry(2)).unwrap();
+        assert_eq!(gap(&cache, "gap"), None);
     }
 
     #[test]

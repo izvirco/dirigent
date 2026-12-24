@@ -106,6 +106,11 @@ pub enum ClientMessage {
     /// each with the one before it as its parent. A host from before `turns` sends all entries.
     /// `sizes_of` names images of entries the client holds already but has no size for: the
     /// reply's `sizes` has theirs too.
+    /// `piece` fetches a thread before anyone opens it: the reply has only the next entries, some
+    /// 100 KB of them, and is sent once nothing else waits to be. The connection's open thread
+    /// stays the one it was. The client asks again, after the last of them, until it holds the
+    /// thread's `entry_count`. Only for a host that says `wire::Wire::pieces`: an older one sends
+    /// the whole thread, and takes it for opened.
     GetThread {
         id: u64,
         thread_id: String,
@@ -115,6 +120,8 @@ pub enum ClientMessage {
         turns: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sizes_of: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        piece: bool,
     },
     /// The connection has no thread open any more (see `GetThread`). For a host that names a
     /// `wire` in its `Hello`; an older one doesn't know it.
@@ -1245,13 +1252,14 @@ mod tests {
         roundtrip(ClientMessage::RemoveProject { id: 1, project_id: "p".into() });
         let since = Some(ListPoint { list: "l".into(), rev: 3 });
         roundtrip(ClientMessage::ListThreads { id: 1, since, only: Some("t".into()) });
-        roundtrip(ClientMessage::GetThread { id: 2, thread_id: "t".into(), after: None, turns: true, sizes_of: vec![] });
+        roundtrip(ClientMessage::GetThread { id: 2, thread_id: "t".into(), after: None, turns: true, sizes_of: vec![], piece: false });
         roundtrip(ClientMessage::GetThread {
             id: 2,
             thread_id: "t".into(),
             after: Some(EntryRef { seq: 4, id: "e".into() }),
             turns: false,
             sizes_of: vec!["ab".into()],
+            piece: true,
         });
         roundtrip(ClientMessage::LeaveThread { id: 2 });
         roundtrip(ClientMessage::CreateThread {
@@ -1397,7 +1405,7 @@ mod tests {
         let l: ClientMessage = serde_json::from_value(json!({"type":"list_threads","id":1})).unwrap();
         assert_eq!(l, ClientMessage::ListThreads { id: 1, since: None, only: None });
         let g: ClientMessage = serde_json::from_value(json!({"type":"get_thread","id":1,"thread_id":"t"})).unwrap();
-        assert_eq!(g, ClientMessage::GetThread { id: 1, thread_id: "t".into(), after: None, turns: false, sizes_of: vec![] });
+        assert_eq!(g, ClientMessage::GetThread { id: 1, thread_id: "t".into(), after: None, turns: false, sizes_of: vec![], piece: false });
         let c: ClientMessage = serde_json::from_value(json!({"type":"cancel_queued","id":1,"thread_id":"t","text":"x"})).unwrap();
         assert_eq!(c, ClientMessage::CancelQueued { id: 1, thread_id: "t".into(), text: "x".into(), queued_id: None });
         let q: Event = serde_json::from_value(json!({"type":"queue","steering":["s"],"follow_up":[]})).unwrap();
@@ -1498,7 +1506,7 @@ mod tests {
             at: 1,
             body: transcript::Body::User { content: vec![transcript::Block::text("hi")] },
         };
-        let wire = Some(wire::Wire { pushes: wire::Pushes::Changes, zstd: true });
+        let wire = Some(wire::Wire { pushes: wire::Pushes::Changes, zstd: true, pieces: true });
         roundtrip(ServerMessage::Hello { host_name: "h".into(), version: "0".into(), service_id: "s".into(), protocol: PROTOCOL, wire });
         let old: ServerMessage = serde_json::from_value(json!({"type":"hello","host_name":"h","version":"0.0.10"})).unwrap();
         assert!(matches!(old, ServerMessage::Hello { protocol: 1, wire: None, .. }));
