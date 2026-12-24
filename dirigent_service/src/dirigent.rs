@@ -418,7 +418,7 @@ impl Hosts {
     }
 
     async fn threads(&mut self, host: &HostInfo) -> Result<Vec<ThreadSummary>> {
-        let ServerMessage::Threads { threads, .. } = self.request(host, |id| ClientMessage::ListThreads { id }).await? else {
+        let ServerMessage::Threads { threads, .. } = self.request(host, |id| ClientMessage::ListThreads { id, since: None }).await? else {
             bail!("{} didn't list its threads", host.name)
         };
         for t in &threads {

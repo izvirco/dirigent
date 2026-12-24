@@ -1,6 +1,7 @@
 use crate::cache::Cache;
 use crate::hosts::{Host, LOCAL};
 use anyhow::Result;
+use dirigent_protocol::wire::{self, Pushes, Wire};
 use dirigent_protocol::{ClientMessage, MAX_MESSAGE, ServerMessage};
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
@@ -16,6 +17,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::{error, info, warn};
 
 pub const CONNECT_LIST_ID: u64 = 0;
+
+const RELIST_ID: u64 = u64::MAX;
 
 const UNFIT_RETRY: Duration = Duration::from_secs(60);
 
@@ -148,6 +151,7 @@ impl Net {
 async fn connect(host: &Host) -> Result<WebSocket> {
     let endpoint = host.endpoint().await?;
     let mut request = endpoint.url.as_str().into_client_request()?;
+    request.headers_mut().insert(wire::HEADER, Wire { pushes: Pushes::Changes }.header().parse()?);
     if let Some(bearer) = &endpoint.bearer {
         request.headers_mut().insert(AUTHORIZATION, format!("Bearer {bearer}").parse()?);
     }
@@ -226,18 +230,24 @@ async fn host_loop(
                                     if !std::mem::replace(&mut greeted, true) {
                                         drop_unsent_requests(&mut rx);
                                         status(HostStatus::Connected, None);
+                                        let since = cache.lock().unwrap().list_point(&name);
                                         for req in [
                                             ClientMessage::ListProjects { id: CONNECT_LIST_ID },
-                                            ClientMessage::ListThreads { id: CONNECT_LIST_ID },
+                                            ClientMessage::ListThreads { id: CONNECT_LIST_ID, since },
                                             ClientMessage::ListModels { id: CONNECT_LIST_ID },
                                         ] {
                                             let _ = sink.send(Message::Text(serde_json::to_string(&req).unwrap().into())).await;
                                         }
                                     }
-                                    if let Err(e) = update_cache(&cache, &name, &msg) {
-                                        error!(host = %name, "cache: {e:#}");
+                                    match keep(&cache, &name, msg) {
+                                        Ok(msg) => {
+                                            let _ = ui.unbounded_send(Incoming::Message { host: name.clone(), msg: Box::new(msg) });
+                                        }
+                                        Err(id) => {
+                                            let req = ClientMessage::ListThreads { id, since: None };
+                                            let _ = sink.send(Message::Text(serde_json::to_string(&req).unwrap().into())).await;
+                                        }
                                     }
-                                    let _ = ui.unbounded_send(Incoming::Message { host: name.clone(), msg: Box::new(msg) });
                                 }
                                 Err(e) => warn!(host = %name, "bad message ({e}): {}", &text[..text.floor_char_boundary(200)]),
                             },
@@ -292,12 +302,29 @@ fn drop_unsent_requests(rx: &mut mpsc::UnboundedReceiver<ClientMessage>) {
     while rx.try_recv().is_ok() {}
 }
 
-fn update_cache(cache: &Mutex<Cache>, host: &str, msg: &ServerMessage) -> Result<()> {
+fn keep(cache: &Mutex<Cache>, host: &str, msg: ServerMessage) -> Result<ServerMessage, u64> {
     let mut cache = cache.lock().unwrap();
+    if let ServerMessage::ThreadsChanged { reply_to, threads, gone, from, at } = msg {
+        let threads = cache.change_threads(host, threads, &gone, from, at).unwrap_or_else(|e| {
+            error!(%host, "cache: {e:#}");
+            None
+        });
+        return match threads {
+            Some(threads) => Ok(ServerMessage::Threads { reply_to, threads, at: None }),
+            None => Err(reply_to.unwrap_or(RELIST_ID)),
+        };
+    }
+    if let Err(e) = update_cache(&mut cache, host, &msg) {
+        error!(%host, "cache: {e:#}");
+    }
+    Ok(msg)
+}
+
+fn update_cache(cache: &mut Cache, host: &str, msg: &ServerMessage) -> Result<()> {
     match msg {
         ServerMessage::Projects { projects, .. } => cache.set_projects(host, projects),
         ServerMessage::Models { models, .. } => cache.set_models(host, models),
-        ServerMessage::Threads { threads, .. } => cache.set_threads(host, threads),
+        ServerMessage::Threads { threads, at, .. } => cache.set_threads(host, threads, at.clone()),
         ServerMessage::Thread { thread_id, entries, after, .. } => cache.set_entries(host, thread_id, *after, entries),
         ServerMessage::Entry { thread_id, entry } => cache.add_entry(host, thread_id, entry),
         ServerMessage::Blob { blob_id, mime_type, data, .. } => {
@@ -372,7 +399,7 @@ mod tests {
             asked.await.unwrap(),
             [
                 ClientMessage::ListProjects { id: refresh },
-                ClientMessage::ListThreads { id: refresh },
+                ClientMessage::ListThreads { id: refresh, since: None },
                 ClientMessage::ListModels { id: refresh },
                 ClientMessage::ListModels { id: 8 }
             ]

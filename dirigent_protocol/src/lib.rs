@@ -13,6 +13,7 @@ pub mod leaderboard;
 pub mod release;
 pub mod transcript;
 pub mod visuals;
+pub mod wire;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -28,6 +29,14 @@ pub const PROTOCOL: u32 = 2;
 pub struct EntryRef {
     pub seq: u64,
     pub id: String,
+}
+
+/// Where a host's thread list stood when the client got it: the list's id, new each time
+/// the service starts, and its revision, which goes up when a thread changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListPoint {
+    pub list: String,
+    pub rev: u64,
 }
 
 /// The largest message a host or a client reads. Each message goes out as one frame, so it
@@ -68,8 +77,13 @@ pub enum ClientMessage {
         id: u64,
         project_id: String,
     },
+    /// `since` is what the client holds of the list (the `at` it last got). A connection that
+    /// takes changes (`wire::Pushes::Changes`) then gets a `ThreadsChanged` with what changed
+    /// after it, when the host still has that list; any other reply is the whole list.
     ListThreads {
         id: u64,
+        #[serde(default)]
+        since: Option<ListPoint>,
     },
     /// `after` is the last entry of the unbroken run the client holds from seq 0. When the
     /// host's entry at `after.seq` has `after.id`, the reply has only the entries after it;
@@ -481,10 +495,25 @@ pub enum ServerMessage {
         reply_to: u64,
         dirs: Vec<Dir>,
     },
-    /// Reply to `ListThreads`, or pushed (`reply_to: None`) whenever a thread changes.
+    /// Reply to `ListThreads`, or pushed (`reply_to: None`) whenever a thread changes, to a
+    /// connection that takes no changes. Newest `updated_at` first.
     Threads {
         reply_to: Option<u64>,
         threads: Vec<ThreadSummary>,
+        /// What to ask for the changes since with. `None` from a host before `ListPoint`.
+        #[serde(default)]
+        at: Option<ListPoint>,
+    },
+    /// What changed in the thread list after the revision `from`: `threads` are new or replace
+    /// the ones with their ids, `gone` are the ids of deleted ones. Pushed, or the reply to a
+    /// `ListThreads` with a `since`. A client whose list is older than `from`, or another one,
+    /// asks for it whole. Only for `wire::Pushes::Changes`.
+    ThreadsChanged {
+        reply_to: Option<u64>,
+        threads: Vec<ThreadSummary>,
+        gone: Vec<String>,
+        from: u64,
+        at: ListPoint,
     },
     /// Reply to `GetThread`: the thread's entries in `seq` order. All of them when `after` is
     /// `None`; with `after` (the request's `after.seq`, when that entry matched) only those
@@ -1163,7 +1192,7 @@ mod tests {
         roundtrip(ClientMessage::AddProject { id: 1, path: "/x".into() });
         roundtrip(ClientMessage::ListDirs { id: 1, path: "~/".into() });
         roundtrip(ClientMessage::RemoveProject { id: 1, project_id: "p".into() });
-        roundtrip(ClientMessage::ListThreads { id: 1 });
+        roundtrip(ClientMessage::ListThreads { id: 1, since: Some(ListPoint { list: "l".into(), rev: 3 }) });
         roundtrip(ClientMessage::GetThread { id: 2, thread_id: "t".into(), after: None });
         roundtrip(ClientMessage::GetThread { id: 2, thread_id: "t".into(), after: Some(EntryRef { seq: 4, id: "e".into() }) });
         roundtrip(ClientMessage::CreateThread {
@@ -1306,6 +1335,8 @@ mod tests {
         assert_eq!(s, Settled::default());
         let s: ClientMessage = serde_json::from_value(json!({"type":"search_threads","id":1,"query":"x"})).unwrap();
         assert_eq!(s, ClientMessage::SearchThreads { id: 1, query: "x".into(), limit: 20 });
+        let l: ClientMessage = serde_json::from_value(json!({"type":"list_threads","id":1})).unwrap();
+        assert_eq!(l, ClientMessage::ListThreads { id: 1, since: None });
         let g: ClientMessage = serde_json::from_value(json!({"type":"get_thread","id":1,"thread_id":"t"})).unwrap();
         assert_eq!(g, ClientMessage::GetThread { id: 1, thread_id: "t".into(), after: None });
         let c: ClientMessage = serde_json::from_value(json!({"type":"cancel_queued","id":1,"thread_id":"t","text":"x"})).unwrap();
@@ -1411,7 +1442,9 @@ mod tests {
         roundtrip(ServerMessage::Hello { host_name: "h".into(), version: "0".into(), service_id: "s".into(), protocol: PROTOCOL });
         let old: ServerMessage = serde_json::from_value(json!({"type":"hello","host_name":"h","version":"0.0.10"})).unwrap();
         assert!(matches!(old, ServerMessage::Hello { protocol: 1, .. }));
-        roundtrip(ServerMessage::Threads { reply_to: None, threads: vec![t.clone()] });
+        let at = ListPoint { list: "l".into(), rev: 3 };
+        roundtrip(ServerMessage::Threads { reply_to: None, threads: vec![t.clone()], at: Some(at.clone()) });
+        roundtrip(ServerMessage::ThreadsChanged { reply_to: Some(1), threads: vec![t.clone()], gone: vec!["u".into()], from: 2, at });
         roundtrip(ServerMessage::Thread { reply_to: 1, thread_id: "t".into(), entries: vec![e.clone()], after: None });
         roundtrip(ServerMessage::Thread { reply_to: 1, thread_id: "t".into(), entries: vec![e.clone()], after: Some(3) });
         let old: ServerMessage = serde_json::from_value(json!({"type":"thread","reply_to":1,"thread_id":"t","entries":[]})).unwrap();
