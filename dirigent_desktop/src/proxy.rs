@@ -28,6 +28,7 @@ pub struct State {
     key: Entity<TextInput>,
     management: Entity<TextInput>,
     shown: Option<Result<Proxy, String>>,
+    pub declared: bool,
     request: Option<u64>,
     saving: bool,
 }
@@ -46,7 +47,7 @@ impl State {
         for input in [&url, &key, &management] {
             cx.subscribe(input, |this, _, _: &Submitted, cx| this.save_proxy(cx)).detach();
         }
-        Self { url, key, management, shown: None, request: None, saving: false }
+        Self { url, key, management, shown: None, declared: false, request: None, saving: false }
     }
 }
 
@@ -64,7 +65,11 @@ impl Dirigent {
             self.show_host(hosts::LOCAL.to_owned());
         }
         self.request_proxy_settings(cx);
-        self.focus(self.proxy.key.focus_handle(cx), cx);
+        if self.proxy.declared {
+            self.focus_root(cx);
+        } else {
+            self.focus(self.proxy.key.focus_handle(cx), cx);
+        }
     }
 
     pub(crate) fn proxy_open(&self) -> bool {
@@ -115,11 +120,21 @@ impl Dirigent {
             self.request(&host, |id| ClientMessage::ListModels { id });
         }
         if let Ok(proxy) = &outcome {
+            self.proxy.declared = proxy.declared;
             self.set_input(&self.proxy.url, if proxy.url.is_empty() { DEFAULT_URL } else { &proxy.url }, cx);
             let keys = [(&self.proxy.key, proxy.key, KEY_UNSET), (&self.proxy.management, proxy.management_key, MANAGEMENT_UNSET)];
             for (input, held, unset) in keys {
                 self.set_input(input, "", cx);
-                input.update(cx, |key, cx| key.set_placeholder(if held { KEY_SET } else { unset }, cx));
+                let placeholder = match (held, proxy.declared) {
+                    (true, true) => "Set",
+                    (false, true) => "Not set",
+                    (true, false) => KEY_SET,
+                    (false, false) => unset,
+                };
+                input.update(cx, |key, cx| key.set_placeholder(placeholder, cx));
+            }
+            if proxy.declared && self.proxy_open() {
+                self.focus_root(cx);
             }
         }
         self.proxy.shown = Some(outcome.map_err(explain_unknown_request));
@@ -132,7 +147,8 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> Vec<Div> {
         "Dirigent reaches every model through a CLIProxyAPI you run. Point each host at its proxy: the models it serves are \
          the ones that host's threads can use.",
     );
-    vec![section("CLIProxyAPI", theme::stack().gap_3().child(about).child(body(this, cx)))]
+    let note = this.proxy.declared.then(settings::declared_note);
+    note.into_iter().chain([section("CLIProxyAPI", theme::stack().gap_3().child(about).child(body(this, cx)))]).collect()
 }
 
 pub fn body(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
@@ -146,6 +162,7 @@ pub fn body(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
         div().min_w_0().flex().flex_row().items_center().gap_2().child(mark).child(line)
     };
     let set = matches!(&p.shown, Some(Ok(proxy)) if !proxy.url.is_empty());
+    let unreadable = p.declared && matches!(&p.shown, Some(Ok(proxy)) if proxy.url.is_empty());
     let status: Vec<Div> = match &p.shown {
         _ if p.saving => vec![note("Asking the proxy…".into(), t.fg_2)],
         None if this.host(host).is_none_or(|h| h.status != HostStatus::Connected) => {
@@ -153,7 +170,7 @@ pub fn body(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
         }
         None => vec![note("Loading…".into(), t.fg_2)],
         Some(Err(e)) => vec![note(e.clone().into(), t.error)],
-        Some(Ok(proxy)) if proxy.url.is_empty() => vec![],
+        Some(Ok(proxy)) if proxy.url.is_empty() && proxy.models_error.is_none() => vec![],
         Some(Ok(proxy)) => {
             let models = match &proxy.models_error {
                 Some(e) => note(e.clone().into(), t.error),
@@ -181,11 +198,13 @@ pub fn body(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
         .pt_2()
         .child(primary_button("proxy-save", "Save").on_click(cx.listener(|this, _, _, cx| this.save_proxy(cx))))
         .when(set, |d| d.child(text_button("proxy-remove", "Remove").on_click(cx.listener(|this, _, _, cx| this.remove_proxy(cx)))));
-    theme::stack()
-        .children((this.hosts.len() > 1).then(|| row("Host", host_chip(this, cx))))
+    let fields = theme::stack()
         .child(row("Address", field(p.url.clone())))
         .child(row("API key", field(p.key.clone())))
-        .child(row("Management key", field(p.management.clone())))
-        .child(actions)
+        .child(row("Management key", field(p.management.clone())));
+    theme::stack()
+        .children((this.hosts.len() > 1).then(|| row("Host", host_chip(this, cx))))
+        .children((!unreadable).then(|| settings::locked(p.declared, fields)))
+        .children((!p.declared).then_some(actions))
         .child(theme::stack().gap_1().pt_2().children(status))
 }

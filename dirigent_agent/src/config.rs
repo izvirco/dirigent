@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -64,6 +64,30 @@ pub struct ModelConfig {
     pub reserve: Option<u64>,
 }
 
+/// sops-nix and agenix decrypt secrets to `/run`.
+const MADE_BY_NIX: [&str; 2] = ["/nix/store", "/run"];
+
+/// udisks mounts removable drives here.
+const DRIVES: &str = "/run/media";
+
+/// Whether the nix config makes the file at `path`: a link at it, or at a directory above it,
+/// ends in `/nix/store` or `/run`. One that ends elsewhere (home-manager's
+/// `mkOutOfStoreSymlink`, a removable drive) doesn't count.
+pub fn declared(path: &Path) -> bool {
+    MADE_BY_NIX.iter().any(|root| is_linked_into(path, Path::new(root))) && !is_linked_into(path, Path::new(DRIVES))
+}
+
+fn is_linked_into(path: &Path, root: &Path) -> bool {
+    let nearest = path.ancestors().find_map(|p| p.canonicalize().ok());
+    !path.starts_with(root) && nearest.is_some_and(|file| file.starts_with(root))
+}
+
+/// Fails if `path` is `declared`, with an error that says where to change it.
+pub fn refuse_declared(path: &Path) -> Result<()> {
+    ensure!(!declared(path), "{} is set by your nix config: change it there", named(path, &follow_symlinks(path)));
+    Ok(())
+}
+
 static WRITING: Mutex<()> = Mutex::new(());
 
 fn writing() -> MutexGuard<'static, ()> {
@@ -94,6 +118,7 @@ impl Config {
     }
 
     fn write(&self, dirs: &Dirs) -> Result<()> {
+        refuse_declared(&dirs.config_file())?;
         let text = format!("# Dirigent's agent. Also edited from Settings in the app.\n\n{}", toml::to_string(self)?);
         write_whole(&dirs.config_file(), &text)
     }
@@ -130,6 +155,7 @@ impl Proxy {
 
     fn write(&self, dirs: &Dirs) -> Result<()> {
         let path = dirs.proxy_file();
+        refuse_declared(&path)?;
         if *self != Self::default() {
             return write_whole(&path, &serde_json::to_string_pretty(self)?);
         }
@@ -377,6 +403,30 @@ mod tests {
         assert!(set.starts_with(&format!("write {}", named(dirs.proxy_file(), "proxy.json"))), "{set}");
         assert!(removed.starts_with(&format!("remove {}", named(dirs.proxy_file(), "proxy.json"))), "{removed}");
         assert_eq!(Proxy::load(&dirs).unwrap(), proxy("http://p:1", "k", ""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_declared_if_its_link_ends_in_the_store() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (store, home) = (root.join("store"), root.join("home"));
+        let declared = |path: &Path| is_linked_into(path, &store);
+        std::fs::create_dir_all(store.join("config")).unwrap();
+        std::fs::create_dir_all(home.join("dotfiles")).unwrap();
+        std::fs::write(store.join("config/agent.toml"), "").unwrap();
+        std::fs::write(home.join("dotfiles/agent.toml"), "").unwrap();
+
+        assert!(!declared(&home.join("dotfiles/agent.toml")) && !declared(&home.join("none/agent.toml")));
+        symlink(store.join("config/agent.toml"), home.join("file")).unwrap();
+        assert!(declared(&home.join("file")));
+        symlink(store.join("config"), home.join("dir")).unwrap();
+        assert!(declared(&home.join("dir/agent.toml")) && declared(&home.join("dir/not-there.toml")));
+        symlink(home.join("dotfiles/agent.toml"), store.join("out")).unwrap();
+        symlink(store.join("out"), home.join("out-of-store")).unwrap();
+        assert!(!declared(&home.join("out-of-store")));
+        assert!(!declared(&store.join("config/agent.toml")), "no link leads there");
     }
 
     fn proxy(url: &str, api_key: &str, management_key: &str) -> Proxy {

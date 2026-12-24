@@ -6,7 +6,7 @@ use crate::icons::icon;
 use crate::lists::scroll;
 use crate::projects::Group;
 use crate::theme::{self, Theme, text, u};
-use crate::{add_project, proxy, settings, titlebar};
+use crate::{add_project, config, proxy, settings, titlebar};
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, Font, FontWeight, Image, ImageFormat, Pixels, SharedString, Stateful, Window,
     actions, div, font, img, prelude::*, rgba,
@@ -415,24 +415,32 @@ fn look(this: &Dirigent, s: &State, cx: &mut Context<Dirigent>) -> Div {
             .on_click(cx.listener(move |this, _, _, cx| this.set_background(p, cx)))
     });
     let size = div().flex().flex_row().ml(-u(6.)).child(settings::text_size(this.config.fonts.size(), cx));
-    div().flex().flex_col().gap_6().pb_2().child(labeled("Theme", div().flex().flex_row().flex_wrap().gap_3().children(swatches))).child(
-        div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap_x_8()
-            .gap_y_6()
-            .child(labeled("Background", div().flex().flex_row().gap_1().children(patterns)))
-            .child(labeled("Text size", size)),
-    )
+    let declared = config::declared();
+    let themes = labeled("Theme", div().flex().flex_row().flex_wrap().gap_3().children(swatches));
+    let background_and_size = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap_x_8()
+        .gap_y_6()
+        .child(labeled("Background", div().flex().flex_row().gap_1().children(patterns)))
+        .child(labeled("Text size", size));
+    div()
+        .flex()
+        .flex_col()
+        .gap_6()
+        .pb_2()
+        .children(declared.then(settings::declared_note))
+        .child(settings::locked(declared, div().flex().flex_col().gap_6().child(themes).child(background_and_size)))
 }
 
 fn proxy_step(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
-    let about = div().text_color(rgba(theme::t().fg_1)).child(
-        "Dirigent reaches its models through a CLIProxyAPI you run, with the accounts you signed in to there. Enter its \
-         address and one of its API keys.",
-    );
-    div().flex().flex_col().gap_4().pb_2().child(about).child(proxy::body(this, cx))
+    let declared = this.proxy.declared;
+    let about = "Dirigent reaches its models through a CLIProxyAPI you run, with the accounts you signed in to there.";
+    let ask = if declared { "" } else { " Enter its address and one of its API keys." };
+    let about = div().text_color(rgba(theme::t().fg_1)).child(format!("{about}{ask}"));
+    let note = declared.then(settings::declared_note);
+    div().flex().flex_col().gap_4().pb_2().children(note).child(about).child(proxy::body(this, cx))
 }
 
 fn swatch(name: &str, p: &Theme, selected: bool, cx: &mut Context<Dirigent>) -> Stateful<Div> {

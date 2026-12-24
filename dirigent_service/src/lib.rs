@@ -22,6 +22,7 @@ pub mod vcs;
 
 use anyhow::{Result, anyhow};
 use dirigent_agent::config::Dirs as AgentDirs;
+pub use dirigent_agent::config::declared;
 use dirigent_agent::proxy::Proxy;
 use dirigent_agent::session::{Prompt, Session, Thread};
 use dirigent_agent::{Agent, Out};
@@ -474,7 +475,7 @@ impl Service {
             }
             ClientMessage::ListMcpServers { id } => {
                 let (servers, path) = dirigent_agent::mcp::list(&self.agent.dirs)?;
-                ServerMessage::McpServers { reply_to: id, servers, path }
+                ServerMessage::McpServers { reply_to: id, servers, path, declared: declared(&self.agent.dirs.config_file()) }
             }
             ClientMessage::CheckMcpServer { id, name } => {
                 ServerMessage::McpStatus { reply_to: id, status: dirigent_agent::mcp::check(&self.agent.dirs, &name).await? }

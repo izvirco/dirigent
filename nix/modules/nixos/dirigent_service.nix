@@ -41,7 +41,7 @@ in
       description = ''
         {file}`agent.toml` (compaction, MCP servers; `dirigent_agent/src/config.rs`). `null` leaves
         it to Settings. Set, it deletes the file and links one in the store in its place, which
-        Settings can't change: a save there fails, naming the link. The store is world-readable: for a key, name
+        Settings shows and can't change. The store is world-readable: for a key, name
         a command that prints it (`!cat /run/agenix/token`) or an environment variable (`''${TOKEN}`).
       '';
     };

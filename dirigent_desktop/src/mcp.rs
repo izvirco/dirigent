@@ -3,7 +3,7 @@ use crate::input::{self, Submitted, TextInput};
 use crate::login::{Login, action, explain_unknown_request, hint, host_chip, login_panel};
 use crate::menu::{self, Side};
 use crate::net::HostStatus;
-use crate::settings::{self, field, saved_to, section, switch};
+use crate::settings::{self, field, kept_in, locked, section, switch};
 use crate::theme::{self, text, u};
 use dirigent_protocol::{ClientMessage, McpServer, McpServerStatus, McpState};
 use dirigent_service::hosts;
@@ -44,7 +44,7 @@ pub struct State {
 
 enum List {
     Unlisted,
-    Listed { servers: Vec<McpServer>, path: String },
+    Listed { servers: Vec<McpServer>, path: String, declared: bool },
     Failed(String),
 }
 
@@ -170,12 +170,20 @@ impl Dirigent {
         cx.notify();
     }
 
-    pub(crate) fn on_mcp_servers(&mut self, host: &str, reply_to: u64, servers: Vec<McpServer>, path: String, cx: &mut Context<Self>) {
+    pub(crate) fn on_mcp_servers(
+        &mut self,
+        host: &str,
+        reply_to: u64,
+        servers: Vec<McpServer>,
+        path: String,
+        declared: bool,
+        cx: &mut Context<Self>,
+    ) {
         if host != self.shown_host.host || self.mcp.list_request.take_if(|r| *r == reply_to).is_none() {
             return;
         }
         self.mcp.checks.retain(|name, _| servers.iter().any(|s| s.name == *name));
-        self.mcp.list = List::Listed { servers, path };
+        self.mcp.list = List::Listed { servers, path, declared };
         self.check_servers();
         cx.notify();
     }
@@ -571,11 +579,11 @@ fn join_words(words: &[String]) -> String {
 }
 
 pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> Vec<Div> {
-    let mut out = vec![section("MCP servers", body(this, cx))];
-    if let List::Listed { path, .. } = &this.mcp.list {
-        out.push(saved_to(Path::new(path)));
+    let sections = vec![section("MCP servers", body(this, cx))];
+    match &this.mcp.list {
+        List::Listed { path, declared, .. } => kept_in(Path::new(path), *declared, sections),
+        _ => sections,
     }
-    out
 }
 
 fn body(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
@@ -586,7 +594,7 @@ fn body(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
         (None, List::Unlisted) if !this.connected(host) => hint(format!("{host} is offline")),
         (None, List::Unlisted) => hint("Loading…"),
         (None, List::Failed(e)) => div().text_size(text::sm()).text_color(rgba(theme::t().error)).child(e.clone()),
-        (None, List::Listed { servers, .. }) => list(servers, this, cx),
+        (None, List::Listed { servers, declared, .. }) => list(servers, *declared, this, cx),
     };
     let chip = this.hosts.len() > 1 && login.is_none();
     let header = div()
@@ -600,7 +608,7 @@ fn body(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
     theme::stack().gap_3().child(header).child(content)
 }
 
-fn list(servers: &[McpServer], this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
+fn list(servers: &[McpServer], declared: bool, this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
     let m = &this.mcp;
     let form = m.form.as_ref();
     let editing = form.and_then(|f| f.editing.as_ref()).map(|s| s.name.as_str());
@@ -609,9 +617,9 @@ fn list(servers: &[McpServer], this: &Dirigent, cx: &mut Context<Dirigent>) -> D
         match form {
             Some(f) if editing == Some(s.name.as_str()) => rows.push(form_card(this, f, cx).into_any_element()),
             _ => {
-                rows.push(row(this, s, cx).into_any_element());
+                rows.push(row(this, s, declared, cx).into_any_element());
                 if m.open.as_ref() == Some(&s.name) {
-                    rows.push(details(this, s, cx).into_any_element());
+                    rows.push(details(this, s, declared, cx).into_any_element());
                 }
             }
         }
@@ -621,6 +629,7 @@ fn list(servers: &[McpServer], this: &Dirigent, cx: &mut Context<Dirigent>) -> D
         match form {
             Some(f) if !in_rows => Some(form_card(this, f, cx).mt_2()),
             Some(_) => None,
+            None if declared => None,
             None => Some(div().flex().flex_row().pt_3().child(
                 theme::button("mcp-add", "plus", "Add server").on_click(cx.listener(|this, _, _, cx| this.open_mcp_form(None, cx))),
             )),
@@ -629,12 +638,16 @@ fn list(servers: &[McpServer], this: &Dirigent, cx: &mut Context<Dirigent>) -> D
     theme::stack().children(empty).children(rows).children(below)
 }
 
-fn row(this: &Dirigent, s: &McpServer, cx: &mut Context<Dirigent>) -> Stateful<Div> {
+fn row(this: &Dirigent, s: &McpServer, declared: bool, cx: &mut Context<Dirigent>) -> Stateful<Div> {
     let t = theme::t();
     let (dot, word, color) = state(&this.mcp, s);
     let open = this.mcp.open.as_ref() == Some(&s.name);
     let needs_auth = matches!(this.mcp.found(&s.name), Some(Ok(c)) if c.state == McpState::NeedsAuth);
     let (name, sign_in, server) = (s.name.clone(), s.name.clone(), s.clone());
+    let on = switch(SharedString::from(format!("mcp-on/{}", s.name)), enabled(&s.config), cx, move |this, cx| {
+        cx.stop_propagation();
+        this.toggle_mcp(&server, cx)
+    });
     div()
         .id(SharedString::from(format!("mcp/{name}")))
         .flex()
@@ -667,10 +680,7 @@ fn row(this: &Dirigent, s: &McpServer, cx: &mut Context<Dirigent>) -> Stateful<D
                 this.start_mcp_login(&sign_in, cx)
             }))
         }))
-        .child(switch(SharedString::from(format!("mcp-on/{}", s.name)), enabled(&s.config), cx, move |this, cx| {
-            cx.stop_propagation();
-            this.toggle_mcp(&server, cx)
-        }))
+        .child(locked(declared, div().flex_shrink_0().child(on)))
 }
 
 fn state(m: &State, s: &McpServer) -> (u32, String, u32) {
@@ -701,7 +711,7 @@ fn state(m: &State, s: &McpServer) -> (u32, String, u32) {
     }
 }
 
-fn details(this: &Dirigent, s: &McpServer, cx: &mut Context<Dirigent>) -> Div {
+fn details(this: &Dirigent, s: &McpServer, declared: bool, cx: &mut Context<Dirigent>) -> Div {
     let t = theme::t();
     let mono = this.fonts.mono.clone();
     let check = this.mcp.found(&s.name);
@@ -727,13 +737,15 @@ fn details(this: &Dirigent, s: &McpServer, cx: &mut Context<Dirigent>) -> Div {
     });
     let name = s.name.clone();
     let can_check = s.error.is_none() && enabled(&s.config);
-    let mut actions: Vec<AnyElement> = vec![exposure_chip(this, s, cx).into_any_element()];
+    let mut actions: Vec<AnyElement> = vec![locked(declared, div().child(exposure_chip(this, s, cx))).into_any_element()];
     let (edit, recheck, sign_out, remove) = (s.clone(), name.clone(), name.clone(), name.clone());
-    actions.push(
-        action(format!("mcp-edit/{name}"), "Edit", None)
-            .on_click(cx.listener(move |this, _, _, cx| this.open_mcp_form(Some(edit.clone()), cx)))
-            .into_any_element(),
-    );
+    if !declared {
+        actions.push(
+            action(format!("mcp-edit/{name}"), "Edit", None)
+                .on_click(cx.listener(move |this, _, _, cx| this.open_mcp_form(Some(edit.clone()), cx)))
+                .into_any_element(),
+        );
+    }
     if can_check {
         actions.push(
             action(format!("mcp-check/{name}"), "Check again", None)
@@ -748,11 +760,13 @@ fn details(this: &Dirigent, s: &McpServer, cx: &mut Context<Dirigent>) -> Div {
                 .into_any_element(),
         );
     }
-    actions.push(
-        action(format!("mcp-remove/{name}"), "Remove", None)
-            .on_click(cx.listener(move |this, _, _, cx| this.remove_mcp(&remove, cx)))
-            .into_any_element(),
-    );
+    if !declared {
+        actions.push(
+            action(format!("mcp-remove/{name}"), "Remove", None)
+                .on_click(cx.listener(move |this, _, _, cx| this.remove_mcp(&remove, cx)))
+                .into_any_element(),
+        );
+    }
     theme::stack()
         .gap_3()
         .mt_1()

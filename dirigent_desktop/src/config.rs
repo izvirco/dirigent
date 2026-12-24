@@ -1,7 +1,7 @@
 use crate::ambient::{Pattern, Reach};
 use crate::notifications::{Channel, Kind};
 use crate::theme::Fonts;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use dirigent_protocol::TitleGen;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -179,6 +179,10 @@ pub fn path() -> PathBuf {
     dir().join("config.toml")
 }
 
+pub fn declared() -> bool {
+    dirigent_service::declared(&path())
+}
+
 pub fn load_or_write() -> Result<Config> {
     let path = path();
     match std::fs::read_to_string(&path) {
@@ -209,6 +213,7 @@ fn upgrade(config: &mut Config) -> bool {
 }
 
 pub fn save(config: &Config) -> Result<()> {
+    ensure!(!declared(), "config.toml is set by your nix config");
     let path = path();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -298,7 +303,15 @@ fn resolve_family(pattern: &str, cx: &gpui::App) -> Option<String> {
 }
 
 pub struct Watch {
-    stamp: Vec<(PathBuf, Option<SystemTime>)>,
+    stamp: Vec<Stamp>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Stamp {
+    path: PathBuf,
+    // Every file in the nix store has the same modification time, so `modified` misses a switch.
+    leads_to: Option<PathBuf>,
+    modified: Option<SystemTime>,
 }
 
 impl Watch {
@@ -313,8 +326,7 @@ impl Watch {
         changed
     }
 
-    fn stamp() -> Vec<(PathBuf, Option<SystemTime>)> {
-        let mtime = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    fn stamp() -> Vec<Stamp> {
         let mut files = vec![path()];
         if let Ok(entries) = std::fs::read_dir(crate::theme::dir()) {
             files.extend(entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "toml")));
@@ -322,9 +334,10 @@ impl Watch {
         files.sort();
         files
             .into_iter()
-            .map(|p| {
-                let m = mtime(&p);
-                (p, m)
+            .map(|path| Stamp {
+                leads_to: path.canonicalize().ok(),
+                modified: std::fs::metadata(&path).and_then(|m| m.modified()).ok(),
+                path,
             })
             .collect()
     }

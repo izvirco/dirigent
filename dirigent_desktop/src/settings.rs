@@ -131,12 +131,14 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
         .border_color(rgba(t.line_soft))
         .child(div().h(u(32.)).px_2().flex().items_center().font_weight(FontWeight::MEDIUM).child("Settings"))
         .children(Tab::ALL.map(|tab| nav_item(tab, tab == open, cx)));
+    let declared = config::declared();
+    let in_config = |sections: Vec<Div>| kept_in(&config::path(), declared, sections);
     let sections = match open {
-        Tab::General => vec![appearance(this, cx), saved_to(&config::path())],
-        Tab::Notifications => crate::notifications::render(this, cx),
+        Tab::General => in_config(vec![locked(declared, appearance(this, cx))]),
+        Tab::Notifications => in_config(vec![locked(declared, crate::notifications::render(this, cx))]),
         Tab::Proxy => crate::proxy::render(this, cx),
-        Tab::Titles => vec![titles(this, cx), saved_to(&config::path())],
-        Tab::Agent => vec![tools(this, cx), compaction(this, cx), message_threads(this, cx), saved_to(&config::path())],
+        Tab::Titles => in_config(vec![titles(this, declared, cx)]),
+        Tab::Agent => in_config([tools(this, cx), compaction(this, cx), message_threads(this, cx)].map(|s| locked(declared, s)).into()),
         Tab::Mcp => crate::mcp::render(this, cx),
         Tab::Hosts => hosts_tab::render(this, cx),
         Tab::Forge => crate::account::render(this, cx),
@@ -168,7 +170,35 @@ pub fn section(title: &'static str, body: impl IntoElement) -> Div {
 }
 
 pub fn saved_to(path: &Path) -> Div {
-    div().text_size(text::sm()).text_color(rgba(theme::t().fg_2)).child(format!("Saved to {}", path.display()))
+    footnote(format!("Saved to {}", path.display()))
+}
+
+fn read_from(path: &Path) -> Div {
+    let under_home = std::env::home_dir().and_then(|home| Some(Path::new("~").join(path.strip_prefix(home).ok()?)));
+    footnote(format!("Read from {}", under_home.as_deref().unwrap_or(path).display()))
+}
+
+fn footnote(text: String) -> Div {
+    div().text_size(text::sm()).text_color(rgba(theme::t().fg_2)).child(text)
+}
+
+pub fn kept_in(path: &Path, declared: bool, mut sections: Vec<Div>) -> Vec<Div> {
+    if declared {
+        sections.insert(0, declared_note());
+        sections.push(read_from(path));
+    } else {
+        sections.push(saved_to(path));
+    }
+    sections
+}
+
+pub fn declared_note() -> Div {
+    let t = theme::t();
+    div().flex().flex_row().items_center().gap_2().text_color(rgba(t.fg)).child(icon("lock", t.warn)).child("Set by your nix config")
+}
+
+pub fn locked(declared: bool, controls: Div) -> Div {
+    controls.when(declared, |d| d.relative().opacity(0.7).child(div().absolute().inset_0().block_mouse_except_scroll()))
 }
 
 pub fn row(label: &'static str, control: impl IntoElement) -> Div {
@@ -268,7 +298,7 @@ pub fn text_size(size: f32, cx: &mut Context<Dirigent>) -> Div {
         .child(step("text-bigger", "plus", 1., format!("Bigger ({} =)", input::MOD), cx))
 }
 
-fn titles(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
+fn titles(this: &Dirigent, declared: bool, cx: &mut Context<Dirigent>) -> Div {
     let t = theme::t();
     let s = &this.settings;
     let models = this.host(hosts::LOCAL).map(|h| h.models.clone()).unwrap_or_default();
@@ -346,14 +376,13 @@ fn titles(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
             .child(div().flex().flex_row().items_center().gap_2().child(run).children(test_result(s)))
     });
 
+    let fields = theme::stack()
+        .child(row("Model", model_chip))
+        .child(row("Reasoning", effort_chip))
+        .child(theme::stack().gap_1().py_2().child(div().text_color(rgba(t.fg_1)).child("Prompt")).child(field(s.prompt.clone())));
     section(
         "Thread titles",
-        theme::stack()
-            .child(row("Model", model_chip))
-            .child(row("Reasoning", effort_chip))
-            .child(theme::stack().gap_1().py_2().child(div().text_color(rgba(t.fg_1)).child("Prompt")).child(field(s.prompt.clone())))
-            .child(div().flex().flex_row().pt_2().child(test_button))
-            .children(test),
+        theme::stack().child(locked(declared, fields)).child(div().flex().flex_row().pt_2().child(test_button)).children(test),
     )
 }
 

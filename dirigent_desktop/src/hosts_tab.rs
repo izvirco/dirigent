@@ -4,7 +4,7 @@ use crate::input::{self, Submitted, TextInput};
 use crate::menu::{self, Side};
 use crate::net::HostStatus;
 use crate::projects::HostState;
-use crate::settings::{self, field, saved_to, section};
+use crate::settings::{self, field, kept_in, section};
 use crate::theme::{self, text, u};
 use dirigent_service::hosts::{self, Auth, Host};
 use gpui::{AnyElement, Context, Div, Entity, Focusable, FontWeight, SharedString, Stateful, div, prelude::*, rgba};
@@ -235,6 +235,8 @@ fn put(list: &mut BTreeMap<String, Host>, editing: Option<&str>, name: String, h
 }
 
 pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> Vec<Div> {
+    let path = hosts::path();
+    let declared = dirigent_service::declared(&path);
     let form = this.hosts_tab.form.as_ref();
     let editing = form.and_then(|f| f.editing.as_deref());
     let rows: Vec<AnyElement> = this
@@ -242,22 +244,22 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> Vec<Div> {
         .iter()
         .map(|h| match form {
             Some(f) if editing == Some(h.name.as_str()) => form_card(this, f, cx).into_any_element(),
-            _ => row(this, h, cx).into_any_element(),
+            _ => row(this, h, h.name != hosts::LOCAL && !declared, cx).into_any_element(),
         })
         .collect();
     let in_rows = editing.is_some_and(|e| this.hosts.iter().any(|h| h.name == e));
     let below = match form {
         Some(f) if !in_rows => Some(form_card(this, f, cx).mt_2()),
         Some(_) => None,
+        None if declared => None,
         None => Some(div().flex().flex_row().pt_3().child(add_button(this, cx))),
     };
-    vec![section("Hosts", theme::stack().children(rows).children(below)), saved_to(&hosts::path())]
+    kept_in(&path, declared, vec![section("Hosts", theme::stack().children(rows).children(below))])
 }
 
-fn row(this: &Dirigent, h: &HostState, cx: &mut Context<Dirigent>) -> Stateful<Div> {
+fn row(this: &Dirigent, h: &HostState, editable: bool, cx: &mut Context<Dirigent>) -> Stateful<Div> {
     let t = theme::t();
     let name = h.name.clone();
-    let local = name == hosts::LOCAL;
     let state = state(this, h, cx);
     let auth = HostAuth::of(&h.config).tag();
     let edit = name.clone();
@@ -271,7 +273,7 @@ fn row(this: &Dirigent, h: &HostState, cx: &mut Context<Dirigent>) -> Stateful<D
         .h(u(ROW_H))
         .px_2()
         .rounded_md()
-        .when(!local, |d| {
+        .when(editable, |d| {
             d.cursor_pointer().hover(|d| d.bg(rgba(t.hover))).on_click(cx.listener(move |this, _, _, cx| this.edit_host_form(&edit, cx)))
         })
         .child(theme::dot(state.dot))
@@ -297,7 +299,7 @@ fn row(this: &Dirigent, h: &HostState, cx: &mut Context<Dirigent>) -> Stateful<D
                 .child(state.word)
                 .when_some(state.tooltip, |d, tooltip| d.tooltip(theme::tooltip(tooltip))),
         )
-        .child(actions(&name, local, cx))
+        .child(actions(&name, editable, cx))
 }
 
 struct RowState {
@@ -321,7 +323,7 @@ fn state(this: &Dirigent, h: &HostState, cx: &mut Context<Dirigent>) -> RowState
     }
 }
 
-fn actions(name: &str, local: bool, cx: &mut Context<Dirigent>) -> Div {
+fn actions(name: &str, editable: bool, cx: &mut Context<Dirigent>) -> Div {
     let t = theme::t();
     let button = |id: String, icon_name: &'static str| {
         div()
@@ -336,7 +338,7 @@ fn actions(name: &str, local: bool, cx: &mut Context<Dirigent>) -> Div {
             .child(icon(icon_name, t.fg_1))
     };
     let (edit, remove) = (name.to_owned(), name.to_owned());
-    div().w(u(48.)).flex_shrink_0().flex().flex_row().opacity(0.).group_hover("host-row", |d| d.opacity(1.)).when(!local, |d| {
+    div().w(u(48.)).flex_shrink_0().flex().flex_row().opacity(0.).group_hover("host-row", |d| d.opacity(1.)).when(editable, |d| {
         d.child(button(format!("edit-host/{name}"), "pencil").tooltip(theme::tooltip("Edit")).on_click(cx.listener(
             move |this, _, _, cx| {
                 cx.stop_propagation();

@@ -28,6 +28,7 @@
 - Screenshots take much less room in what is sent to the model: a PNG goes into a thread as a JPEG of the same width and height when that is smaller, about a fifth of the size for a game capture or a render. In the thread you see that JPEG too. The file on disk and the pictures in replies stay as they are, and a PNG with transparency is sent as before ([#299])
 - Fixed: a message from one agent to another often came too late, once the other one had finished its work. A working agent now always gets it after its current tool calls ([#300])
 - Fixed: an agent that waited for a command in the same reply that started it was told "Nothing to wait for", and had to call `wait` again ([#301])
+- Settings that your nix config sets (a config file that links into the nix store, or to a sops-nix or agenix secret) are shown, but can't be edited in the app: a change there failed, or was gone after the next switch. The app also notices a switch while it runs ([#302])
 
 [#267]: https://forge.sebba.dev/izvir/dirigent/changes/267
 [#271]: https://forge.sebba.dev/izvir/dirigent/changes/271
@@ -52,6 +53,7 @@
 [#299]: https://forge.sebba.dev/izvir/dirigent/changes/299
 [#300]: https://forge.sebba.dev/izvir/dirigent/changes/300
 [#301]: https://forge.sebba.dev/izvir/dirigent/changes/301
+[#302]: https://forge.sebba.dev/izvir/dirigent/changes/302
 
 ## 0.0.12
 

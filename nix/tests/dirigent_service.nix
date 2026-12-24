@@ -49,7 +49,9 @@ module: {
         return next(m for m in map(json.loads, out.splitlines()) if m.get("reply_to") == request["id"])
 
     proxy = ask({"type": "list_proxy", "id": 1, "since": 0, "until": 0, "bucket_ms": 1})["proxy"]
-    assert proxy["url"] == "http://127.0.0.1:8317" and proxy["key"], proxy
+    assert proxy["url"] == "http://127.0.0.1:8317" and proxy["key"] and proxy["declared"], proxy
+
+    assert ask({"type": "list_mcp_servers", "id": 6})["declared"]
 
     said = ask({"type": "save_mcp_server", "id": 2, "name": "x", "config": {"command": "true"}})
     assert said["type"] == "error" and "(a link to /nix/store/" in said["message"], said

@@ -532,10 +532,13 @@ pub enum ServerMessage {
         models: Vec<ModelInfo>,
     },
     /// Reply to `ListMcpServers`: by name; `path` is the file they are in (`agent.toml`).
+    /// `declared`: the host's nix config makes that file, and a change to it is refused.
     McpServers {
         reply_to: u64,
         servers: Vec<McpServer>,
         path: String,
+        #[serde(default)]
+        declared: bool,
     },
     /// Reply to `CheckMcpServer`.
     McpStatus {
@@ -827,6 +830,9 @@ pub struct UsageBucket {
 pub struct Proxy {
     /// The proxy's address; empty: the host has none set.
     pub url: String,
+    /// The host's nix config sets it: a change to it is refused.
+    #[serde(default)]
+    pub declared: bool,
     /// The host holds an API key for it: its threads can run.
     #[serde(default)]
     pub key: bool,
@@ -1374,6 +1380,7 @@ mod tests {
             reply_to: 3,
             servers: vec![McpServer { name: "fs".into(), config: json!({"command": "npx"}), error: None, signed_in: false }],
             path: "/home/x/.config/dirigent/agent.toml".into(),
+            declared: true,
         });
         let status: McpServerStatus =
             serde_json::from_value(json!({"state":"needs_auth","tools":[{"name":"search"}],"error":"401"})).unwrap();
@@ -1480,6 +1487,7 @@ mod tests {
             reply_to: 7,
             proxy: Proxy {
                 url: "http://127.0.0.1:8317".into(),
+                declared: true,
                 key: true,
                 management_key: true,
                 models: 20,

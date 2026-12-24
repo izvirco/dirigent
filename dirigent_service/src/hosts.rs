@@ -120,6 +120,7 @@ fn parse(text: &str) -> Result<BTreeMap<String, Host>> {
 
 pub fn save(hosts: &BTreeMap<String, Host>) -> Result<()> {
     let path = path();
+    dirigent_agent::config::refuse_declared(&path)?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
