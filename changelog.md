@@ -25,6 +25,7 @@
 - Fixed: the work log went blank after a reply that called no tools ([#296])
 - Settings › Agent › Send Claude only the new messages (beta, off by default): Claude's API holds a thread's conversation for some minutes, and a request sends what is new instead of all of it. Token counts and prices stay the same. Behind a Claude login, leave it off while your proxy is CLIProxyAPI 8.1.37 or older: after a pause of 5 minutes or more, a thread could write its whole context to the prompt cache again ([#298])
 - After a compaction on Anthropic's side, the reply is a request of its own, about half a second later. A connection that breaks in between no longer loses the summary ([#298])
+- Screenshots take much less room in what is sent to the model: a PNG goes into a thread as a JPEG of the same width and height when that is smaller, about a fifth of the size for a game capture or a render. In the thread you see that JPEG too. The file on disk and the pictures in replies stay as they are, and a PNG with transparency is sent as before ([#299])
 
 [#267]: https://forge.sebba.dev/izvir/dirigent/changes/267
 [#271]: https://forge.sebba.dev/izvir/dirigent/changes/271
@@ -46,6 +47,7 @@
 [#296]: https://forge.sebba.dev/izvir/dirigent/changes/296
 [#297]: https://forge.sebba.dev/izvir/dirigent/changes/297
 [#298]: https://forge.sebba.dev/izvir/dirigent/changes/298
+[#299]: https://forge.sebba.dev/izvir/dirigent/changes/299
 
 ## 0.0.12
 

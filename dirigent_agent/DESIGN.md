@@ -72,6 +72,12 @@ Host (service)                          dirigent_agent
 - A request is built from the branch every turn (`context`): notices become user messages,
   images are loaded from the host's blobs, a tool call left without a result (a crash, an
   abort) gets one saying so, in the request and not in the stored history.
+- An image is made small once, when it enters the thread (`tools/images.rs`), and its blob stays
+  as it is from then on: other bytes would miss Claude's prompt cache and end the message thread.
+  A PNG becomes a JPEG of the same width and height when that is smaller, unless it has
+  transparency, which JPEG lacks. A JPEG, WebP or GIF stays as it came. Every other format, and
+  whatever is past 2000 px a side or 4.5 MB of base64, is encoded as the smaller of PNG and JPEG.
+  An image that had to be scaled for that gets a note with the factor.
 - A run that never ended (the app or the service was killed or quit while it ran) gets its end
   when the next run starts: a failed stand-in reply, dated at the branch's last entry, goes in
   before the message (`Session::start`, `transcript::open_run`). Without it the new run reads
