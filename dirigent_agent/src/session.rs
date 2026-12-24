@@ -1,6 +1,7 @@
 use crate::codemode::{Namespace, ScriptHost};
 use crate::mcp::Servers;
 use crate::prompt::Prompt as SystemPrompt;
+use crate::proxy::MessageThread;
 use crate::tool::{Call, Tool, ToolOutput, ToolSpec};
 use crate::tools::bash::{AskUser, AsyncBash, Bash};
 use crate::tools::computer::{COMPUTER, Computer};
@@ -25,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 const SWITCHED: [&str; 5] = ["async_bash", "ask_user", "dirigent", COMPUTER, CODEMODE];
 pub(crate) const CODEMODE: &str = "codemode";
 pub(crate) const SERVER_COMPACTION: &str = "server_compaction";
+pub(crate) const MESSAGE_THREADS: &str = "message_threads";
 const SERVERS_WAIT: Duration = Duration::from_secs(10);
 const MAX_LINKED_IMAGE: u64 = 16 * 1024 * 1024;
 const INTERRUPTED: &str = "The run was interrupted when Dirigent stopped";
@@ -38,8 +40,8 @@ pub struct Thread {
     /// The model (its id) and reasoning effort it last ran with, if it ran.
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// The tool switches that are on (of `SWITCHED`) and the options `bash_background` and
-    /// `server_compaction`.
+    /// The tool switches that are on (of `SWITCHED`) and the options `bash_background`,
+    /// `server_compaction` and `message_threads`.
     pub tools: Vec<String>,
 }
 
@@ -155,6 +157,7 @@ pub struct Session {
     prompts: watch::Sender<usize>,
     active: Mutex<std::time::Instant>,
     pub(crate) no_server_compaction: Mutex<HashSet<String>>,
+    pub(crate) message_thread: MessageThread,
 }
 
 impl Session {
@@ -226,6 +229,7 @@ impl Session {
                 host_calls: watch::channel(0).0,
                 prompts: watch::channel(0).0,
                 no_server_compaction: Mutex::default(),
+                message_thread: MessageThread::default(),
             }
         });
         tokio::spawn(crate::warm::keep(Arc::downgrade(&session), session.requested.subscribe()));

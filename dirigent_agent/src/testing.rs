@@ -132,7 +132,7 @@ pub fn line(entry: &Entry) -> String {
 
 pub enum Step {
     Say(Vec<Block>),
-    Compact(&'static str, Vec<Block>),
+    Compact(&'static str),
     /// A token, after writing this many to the prompt cache.
     Write(u64),
     Fail(Failure, &'static str),
@@ -153,6 +153,7 @@ pub struct Script {
     pub requests: Mutex<Vec<(String, String, Vec<String>)>>,
     pub compact_at: Mutex<Vec<Option<u64>>>,
     pub max_output: Mutex<Vec<Option<u64>>>,
+    pub message_threads: Mutex<Vec<bool>>,
     pub context_window: u64,
 }
 
@@ -167,6 +168,7 @@ impl Script {
             requests: Mutex::default(),
             compact_at: Mutex::default(),
             max_output: Mutex::default(),
+            message_threads: Mutex::default(),
             context_window,
         })
     }
@@ -197,9 +199,10 @@ impl Llm for Script {
         self.requests.lock().unwrap().push((format!("{:?}", request.messages), request.system.to_owned(), tools));
         self.compact_at.lock().unwrap().push(request.compact_at);
         self.max_output.lock().unwrap().push(request.max_output);
+        self.message_threads.lock().unwrap().push(request.message_thread.is_some());
         let step = self.steps.lock().unwrap().pop_front().expect("the model was asked more often than scripted");
         let compaction = match &step {
-            Step::Compact(summary, _) => {
+            Step::Compact(summary) => {
                 let cost = Cost { input: 0.25, ..Cost::default() };
                 Some(Compaction { summary: (*summary).into(), usage: Usage { input: 1000, output: 50, cost, ..Usage::default() } })
             }
@@ -217,7 +220,10 @@ impl Llm for Script {
             duration_ms: 0,
         };
         match step {
-            Step::Say(content) | Step::Compact(_, content) => {
+            Step::Compact(_) => {
+                Reply { message: Assistant { usage: Usage::default(), ..message(vec![], Stop::End, None) }, failure: None, compaction }
+            }
+            Step::Say(content) => {
                 on(Chunk::Start);
                 for (index, block) in content.iter().enumerate() {
                     match block {

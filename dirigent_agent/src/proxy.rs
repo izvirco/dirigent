@@ -10,10 +10,12 @@ mod codex;
 mod failure;
 #[cfg(test)]
 mod live;
+mod message_thread;
 mod pricing;
 mod sse;
 
 pub use failure::Error;
+pub use message_thread::MessageThread;
 
 use crate::config::{self, Dirs};
 use crate::tool::ToolSpec;
@@ -103,9 +105,12 @@ pub struct Request<'a> {
     /// Names the conversation to the provider's prompt cache: the thread's id. Empty: it has
     /// no name.
     pub cache_key: &'a str,
-    /// Have the provider compact the conversation when its prompt reaches this many tokens,
-    /// before it replies (`Reply::compaction`). Claude's only; the other wire ignores it.
+    /// Have the provider compact the conversation instead of replying when its prompt reaches
+    /// this many tokens (`Reply::compaction`). Claude's only; the other wire ignores it.
     pub compact_at: Option<u64>,
+    /// Have the provider hold the conversation from one request to the next, and send only what
+    /// is new to it. Claude's only; the other wire ignores it.
+    pub message_thread: Option<&'a MessageThread>,
 }
 
 /// A piece of a reply as it streams. `index` is the block's place in the reply's content
@@ -149,16 +154,15 @@ pub struct Reply {
     pub message: Assistant,
     /// Why it failed, for the caller to act on; the words are in `message.error`.
     pub failure: Option<Failure>,
-    /// The provider compacted the conversation before it replied (`Request::compact_at`):
-    /// the reply answers the summary, which stands for every message of the request. An
-    /// empty summary: it tried, wrote none, and the reply answers the whole conversation.
+    /// The provider compacted the conversation and did not reply (`Request::compact_at`): the
+    /// summary stands for every message of the request. An empty one: it tried, and wrote none.
     pub compaction: Option<Compaction>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Compaction {
     pub summary: String,
-    /// What writing the summary took; `Reply::message`'s usage is the reply's alone.
+    /// What writing the summary took; `Reply::message`'s usage has nothing of it.
     pub usage: Usage,
 }
 
@@ -213,28 +217,58 @@ impl Proxy {
 
     /// Stream one reply: `on` gets it piece by piece, the `Reply` has the whole. Never fails:
     /// what went wrong is in the `Reply` (the content up to there, `Stop::Error`,
-    /// `message.error`, `failure`), and trying again is the caller's to decide. `cancel` ends
-    /// it with what came so far (`Stop::Aborted`).
+    /// `message.error`, `failure`), and trying again is the caller's to decide, but for a
+    /// message thread the API won't go on with: the whole conversation is sent at once.
+    /// `cancel` ends it with what came so far (`Stop::Aborted`).
     pub async fn stream(&self, request: &Request<'_>, on: &mut (dyn FnMut(Chunk) + Send), cancel: &CancellationToken) -> Reply {
-        let (path, headers, body, mut wire): (_, _, _, Box<dyn Wire>) = match request.model.api {
-            Api::Anthropic => {
-                (anthropic::PATH, anthropic::headers(request), anthropic::body(request), Box::new(anthropic::Stream::default()))
+        let mut body = match request.model.api {
+            Api::Anthropic => anthropic::body(request),
+            Api::Codex => codex::body(request),
+        };
+        let Some(thread) = request.message_thread.filter(|_| request.model.api == Api::Anthropic) else {
+            return self.send(request, &body, on, cancel).await.0;
+        };
+        if let Some(new) = thread.go_on(&body) {
+            let (reply, id) = self.send(request, &new, on, cancel).await;
+            let turned_down = id.is_none() && matches!(reply.failure, Some(Failure::Other | Failure::NoServerCompaction));
+            if !turned_down {
+                thread.hold(&body, &reply, id);
+                return reply;
             }
-            Api::Codex => (codex::PATH, codex::headers(request), codex::body(request), Box::new(codex::Stream::default())),
+            tracing::info!(thread = request.cache_key, "sending the whole conversation again: {}", reply.message.error.unwrap_or_default());
+        }
+        body["thread"] = serde_json::json!({"type": "create"});
+        let (reply, id) = self.send(request, &body, on, cancel).await;
+        thread.hold(&body, &reply, id);
+        reply
+    }
+
+    async fn send(
+        &self,
+        request: &Request<'_>,
+        body: &Value,
+        on: &mut (dyn FnMut(Chunk) + Send),
+        cancel: &CancellationToken,
+    ) -> (Reply, Option<String>) {
+        let (path, headers, mut wire): (_, _, Box<dyn Wire>) = match request.model.api {
+            Api::Anthropic => (anthropic::PATH, anthropic::headers(request), Box::new(anthropic::Stream::default())),
+            Api::Codex => (codex::PATH, codex::headers(request), Box::new(codex::Stream::default())),
         };
         let outcome = tokio::select! {
             biased;
             () = cancel.cancelled() => None,
             outcome = self.run(path, headers, body, wire.as_mut(), on) => Some(outcome),
         };
-        reply(request.model, wire.take(), outcome)
+        let mut partial = wire.take();
+        let id = partial.id.take();
+        (reply(request.model, partial, outcome), id)
     }
 
     async fn run(
         &self,
         path: &str,
         headers: Vec<(&'static str, String)>,
-        body: Value,
+        body: &Value,
         wire: &mut dyn Wire,
         on: &mut (dyn FnMut(Chunk) + Send),
     ) -> Result<(), Error> {
@@ -333,6 +367,7 @@ const STILL_STREAMING: Value = Value::Null;
 
 #[derive(Default)]
 struct Partial {
+    id: Option<String>,
     content: Vec<Block>,
     usage: Usage,
     cache_write_1h: u64,
@@ -350,7 +385,7 @@ struct Summary {
 }
 
 fn reply(model: &Model, partial: Partial, outcome: Option<Result<(), Error>>) -> Reply {
-    let Partial { mut content, mut usage, cache_write_1h, stop, compaction } = partial;
+    let Partial { id: _, mut content, mut usage, cache_write_1h, stop, compaction } = partial;
     content.retain(|block| match block {
         Block::ToolCall { input, .. } => *input != STILL_STREAMING,
         Block::Text { text, .. } => !text.is_empty(),
@@ -630,6 +665,7 @@ mod tests {
             max_output: None,
             cache_key: "",
             compact_at: None,
+            message_thread: None,
         };
         let never = CancellationToken::new();
 
@@ -674,6 +710,86 @@ mod tests {
         let reply = proxy.stream(&ask("stall"), &mut on, &stop).await;
         assert_eq!((reply.message.stop, &reply.message.error, reply.failure), (Stop::Aborted, &None, None));
         assert!(matches!(reply.message.content.as_slice(), [Block::Thinking { .. }, Block::Text { text, .. }] if !text.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_message_thread_is_sent_what_is_new_to_it() {
+        let whole = include_str!("proxy/fixtures/anthropic_tools.sse");
+        let id = whole.split_once(r#""id":""#).unwrap().1.split('"').next().unwrap();
+        let sent = Arc::new(std::sync::Mutex::new(vec![]));
+        let url = serve({
+            let sent = sent.clone();
+            move |_, body| {
+                let body: Value = serde_json::from_str(body).unwrap();
+                let said =
+                    body["messages"].as_array().unwrap().last().unwrap()["content"].as_array().unwrap().last().unwrap()["text"].clone();
+                let goes_on = body["thread"]["type"] == "continue";
+                sent.lock().unwrap().push(body);
+                let error = json!({"type": "error", "error": {"type": "not_found_error", "message": "No thread state was found"}});
+                match said.as_str().unwrap() {
+                    "after a while" if goes_on => return Answer::json(404, &error),
+                    "after a wait at the proxy" if goes_on => return Answer::stream(&format!(": keep-alive\n\ndata: {error}\n\n"), false),
+                    _ => {}
+                }
+                let until = if said == "break off" { whole.find("event: message_delta").unwrap() } else { whole.len() };
+                Answer::stream(&whole[..until], false)
+            }
+        })
+        .await;
+        let (_tmp, dirs) = dirs();
+        point_at(&dirs, &url, "key");
+        let proxy = Proxy::new(dirs);
+        let model = model("claude-haiku-5-5", Api::Anthropic);
+        let (system, _, tools) = request_parts();
+        let thread = MessageThread::default();
+        let result = |id: &str| Message::ToolResult { call_id: id.into(), content: vec![Part::Text("hi".into())], is_error: false };
+        let mut messages = vec![];
+        let steps: [(&str, &str, &[&str]); 8] = [
+            ("go", "low", &["all"]),
+            ("and on", "low", &["new"]),
+            ("at another effort", "high", &["all"]),
+            ("after a while", "high", &["new", "all"]),
+            ("after a wait at the proxy", "high", &["new", "all"]),
+            ("break off", "high", &["new"]),
+            ("again", "high", &["all"]),
+            ("and on", "high", &["new"]),
+        ];
+        for (says, effort, expected) in steps {
+            messages.push(Message::User(vec![Part::Text(says.into())]));
+            let request = Request {
+                model: &model,
+                system,
+                messages: &messages,
+                tools: &tools,
+                effort: Some(effort),
+                max_output: None,
+                cache_key: "",
+                compact_at: None,
+                message_thread: Some(&thread),
+            };
+            let reply = proxy.stream(&request, &mut |_| {}, &CancellationToken::new()).await;
+            assert_eq!(reply.failure.is_some(), says == "break off", "{says}: {:?}", reply.message.error);
+            let conversation = anthropic::body(&request)["messages"].as_array().unwrap().clone();
+            let sent = std::mem::take(&mut *sent.lock().unwrap());
+            assert_eq!(sent.len(), expected.len(), "{says}: {sent:#?}");
+            for (body, expected) in sent.iter().zip(expected) {
+                let sent = body["messages"].as_array().unwrap().as_slice();
+                let kept_by_the_thread = [body.get("system"), body.get("tools")];
+                if *expected == "all" {
+                    assert_eq!((sent, &body["thread"]), (conversation.as_slice(), &json!({"type": "create"})), "{says}");
+                    assert!(kept_by_the_thread.iter().all(Option::is_some));
+                } else {
+                    assert_eq!(sent, &conversation[conversation.len() - 1..], "{says}");
+                    assert_eq!(body["thread"], json!({"type": "continue", "previous_message_id": id}));
+                    assert_eq!(kept_by_the_thread, [None, None]);
+                }
+                assert_eq!(body["output_config"], json!({"effort": effort}));
+            }
+            if reply.failure.is_none() {
+                messages.push(Message::Assistant { content: reply.message.content, api: Api::Anthropic });
+                messages.extend(["toolu_01X7XGwb3oqsCFGLzg8KVBCi", "toolu_01LB45y32WUz2JMR2jm9JUxG"].map(result));
+            }
+        }
     }
 
     fn done(stop: Stop) -> Partial {
@@ -740,6 +856,7 @@ mod tests {
             max_output: None,
             cache_key: "",
             compact_at: None,
+            message_thread: None,
         };
         for url in [mute, endless] {
             point_at(&dirs, &url, "key");
@@ -779,6 +896,7 @@ mod tests {
             max_output: None,
             cache_key: "",
             compact_at: None,
+            message_thread: None,
         };
         fn sendable<T: Send>(future: T) -> T {
             future

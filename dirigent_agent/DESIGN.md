@@ -53,7 +53,7 @@ Host (service)                          dirigent_agent
                                    the message in → Out::Entry
                                    run: wait for the project's nix dev shell, then loop {
                                      steers / notices in  → Out::Entry
-                                     compact if the context is near the window (Claude: as it answers)
+                                     compact if the context is near the window
                                      llm.stream(request) → Out::Event (deltas) → Out::Entry (the reply)
                                      tool calls, side by side → Out::Event, Out::Entry (results)
                                      nothing left to do and no follow-up → Event::RunEnd
@@ -88,11 +88,21 @@ Host (service)                          dirigent_agent
 - A failed request is retried when the proxy says it is worth it (`Failure::Transient`);
   one too long for the window compacts and goes again (`Failure::Overflow`).
 - Compaction: with the thread's `server_compaction` on, a Claude request asks the API to
-  compact past the window less the reserve (`Request::compact_at`); the summary it writes
-  before the reply becomes a `Compaction` entry that keeps nothing before it: no recent
-  messages verbatim, and no read and modified file lists, which the local summary has. A model that
-  turns that down (`Failure::NoServerCompaction`), the other wire, and an overflow compact
+  compact past the window less the reserve (`Request::compact_at`). The API then answers with a
+  summary in place of a reply. The summary becomes a `Compaction` entry that keeps nothing before
+  it: no recent messages verbatim, and no read and modified file lists, which the local summary
+  has. The next request, at once, gets the reply to it. A model that turns that down
+  (`Failure::NoServerCompaction`) or writes no summary, the other wire, and an overflow compact
   here instead: a model summarizes what is before the newest `keep_recent` tokens.
+- Message threads (`proxy/message_thread.rs`, beta): with the thread's `message_threads` on,
+  Claude's API holds the conversation for some minutes, and a request sends its last message
+  alone. The session keeps the id of the last reply and a digest of what was sent. A request that
+  isn't what was sent, the reply and one message more (an edit, a compaction, another model,
+  effort, tool or system prompt, a reply that failed) goes out whole and starts a new thread, and
+  so does one the API turns down, mostly because it holds the conversation no more. None of it is
+  stored. CLIProxyAPI, up to 8.1.37 at the least, adds today's date to every message it
+  forwards to a thread behind a Claude login, so the whole conversation, sent again, misses the
+  prompt cache: Seb's fork of it has the fix.
 - Claude's prompt cache keeps a thread's context for an hour after its last request. While a
   thread goes on without the user (a tool call runs, it waits for a job or a sub-agent), `warm`
   sends its last request again every 55 minutes with `max_output: 1`: a cache read, at a

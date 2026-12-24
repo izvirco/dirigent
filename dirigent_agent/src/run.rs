@@ -1,8 +1,8 @@
 use crate::Out;
 use crate::config::Config;
 use crate::context::{self, Plan};
-use crate::proxy::{Chunk, Failure, Message, Model, Reply, Request};
-use crate::session::{Counted, Queued, SERVER_COMPACTION, Session, State};
+use crate::proxy::{Chunk, Compaction, Failure, Message, Model, Reply, Request};
+use crate::session::{Counted, MESSAGE_THREADS, Queued, SERVER_COMPACTION, Session, State};
 use crate::tool::{Call, Content, Tool, ToolOutput, ToolSpec};
 use crate::tools::images;
 use anyhow::Result;
@@ -236,6 +236,7 @@ impl Session {
             max_output: None,
             cache_key: &self.env.thread_id,
             compact_at,
+            message_thread: self.is_on(MESSAGE_THREADS).then_some(&self.message_thread),
         }
     }
 
@@ -247,12 +248,12 @@ impl Session {
             let window = self.window();
             let tokens = context::tokens(&window);
             let parts = self.parts(&model, &window).await;
-            let request = self.request(&parts, &model, effort.as_deref(), on_server.then_some(limit));
+            let request = self.request(&parts, &model, effort.as_deref(), (on_server && !compacted).then_some(limit));
             let started = Instant::now();
             let retry = |attempt: u32, delay: Duration, error: &str| {
                 self.emit(Out::Event(Event::Retry { attempt, delay_ms: delay.as_millis() as u64, error: error.to_owned() }));
             };
-            let reply = with_retries(cancel, retry, || async {
+            let mut reply = with_retries(cancel, retry, || async {
                 let mut on_chunk = |chunk| {
                     self.emit(Out::Event(match chunk {
                         Chunk::Start => Event::MessageStart,
@@ -267,10 +268,20 @@ impl Session {
                 self.llm.stream(&request, &mut on_chunk, cancel).await
             })
             .await;
-            if reply.failure == Some(Failure::NoServerCompaction) && on_server {
+            let unwritten = reply.compaction.take_if(|compaction| compaction.summary.is_empty());
+            if let Some(Compaction { usage, .. }) = &unwritten {
+                self.emit(Out::Spent { provider: model.owner.clone(), model: model.id.clone(), usage: *usage });
+            }
+            if on_server && (unwritten.is_some() || reply.failure == Some(Failure::NoServerCompaction)) {
                 self.no_server_compaction.lock().unwrap().insert(model.id.clone());
                 on_server = false;
                 compacted = tokens > limit && self.compact(&model, effort.as_deref(), &config, cancel).await;
+                continue;
+            }
+            if let Some(Compaction { summary, usage }) = reply.compaction {
+                let body = Body::Compaction { summary, first_kept: String::new(), tokens_before: tokens, model: model.id.clone(), usage };
+                self.append_compaction(body);
+                compacted = true;
                 continue;
             }
             if reply.failure == Some(Failure::Overflow) && !compacted {
@@ -280,30 +291,6 @@ impl Session {
                 }
             }
             let mut message = reply.message;
-            match reply.compaction {
-                // Nothing was compacted, and the next request would try again, and pay again:
-                // the context is compacted here from now on. What the try cost goes on the reply,
-                // whose counts stay its own, as the context's size is read from them.
-                Some(compaction) if compaction.summary.is_empty() => {
-                    self.no_server_compaction.lock().unwrap().insert(model.id.clone());
-                    let (cost, tried) = (&mut message.usage.cost, compaction.usage.cost);
-                    cost.input += tried.input;
-                    cost.output += tried.output;
-                    cost.cache_read += tried.cache_read;
-                    cost.cache_write += tried.cache_write;
-                }
-                Some(compaction) => {
-                    let body = Body::Compaction {
-                        summary: compaction.summary,
-                        first_kept: String::new(),
-                        tokens_before: tokens,
-                        model: model.id.clone(),
-                        usage: compaction.usage,
-                    };
-                    self.append_compaction(body);
-                }
-                None => {}
-            }
             message.model = model.id.clone();
             message.provider = model.owner.clone();
             message.api = model.api;
@@ -773,12 +760,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn claude_compacts_as_it_answers_when_the_thread_lets_it() {
+    async fn claude_compacts_on_its_side_when_the_thread_lets_it() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("config")).unwrap();
         std::fs::write(dir.path().join("config/agent.toml"), "[compaction]\nreserve = 50\n").unwrap();
-        let steps =
-            vec![Step::Say(vec![bash("c1", "echo out")]), Step::Compact("so far", vec![text("done")]), Step::Say(vec![text("next")])];
+        let steps = vec![
+            Step::Say(vec![bash("c1", "echo out")]),
+            Step::Compact("so far"),
+            Step::Say(vec![text("done")]),
+            Step::Say(vec![text("next")]),
+        ];
         let script = Script::with_window(steps, 150);
         let (host, session) = session(dir.path(), script.clone());
         let on = Some(vec![SERVER_COMPACTION.to_owned()]);
@@ -790,60 +781,61 @@ mod tests {
             host.transcript()[2..],
             ["result: out\n", "compaction: so far (kept from )", "assistant: done", "user: and then?", "assistant: next"]
         );
-        assert_eq!(*script.compact_at.lock().unwrap(), [Some(100); 3]);
-        let last = &script.requests.lock().unwrap()[2].0;
-        assert!(last.contains("compacted into the following summary") && last.contains("so far") && !last.contains("the first question"));
+        assert_eq!(*script.compact_at.lock().unwrap(), [Some(100), Some(100), None, Some(100)], "a turn compacts once");
+        for after in &script.requests.lock().unwrap()[2..] {
+            let after = &after.0;
+            assert!(after.contains("compacted into the following summary") && after.contains("so far"), "{after}");
+            assert!(!after.contains("the first question"), "{after}");
+        }
     }
 
     #[tokio::test]
-    async fn a_summary_that_came_to_nothing_hands_compaction_back_to_the_agent() {
+    async fn a_summary_outlives_the_failure_of_the_reply_to_it() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("config")).unwrap();
-        std::fs::write(dir.path().join("config/agent.toml"), "[compaction]\nreserve = 50\nkeep_recent = 1\n").unwrap();
-        let steps = vec![
-            Step::Say(vec![bash("c1", "echo out")]),
-            Step::Compact("", vec![text("done")]),
-            Step::Say(vec![text("what was asked")]),
-            Step::Say(vec![text("next")]),
-        ];
-        let script = Script::with_window(steps, 150);
+        let steps = vec![Step::Compact("so far"), Step::Fail(Failure::Other, "refused"), Step::Say(vec![text("next")])];
+        let script = Script::new(steps);
         let (host, session) = session(dir.path(), script.clone());
         let on = Some(vec![SERVER_COMPACTION.to_owned()]);
         session.prompt(Prompt { tools: on, ..prompt("the first question") }).await.unwrap();
         host.settled(1).await;
-        let Body::Assistant(done) = &host.entries()[3].body else { panic!("{:#?}", host.transcript()) };
-        assert_eq!((done.content.as_slice(), done.usage.cost.input), ([text("done")].as_slice(), 0.25));
+        assert_eq!(host.transcript()[1..], ["compaction: so far (kept from )", "assistant: [refused]"]);
         session.prompt(prompt("and then?")).await.unwrap();
         host.settled(2).await;
-        let transcript = host.transcript();
-        assert!(transcript[5].starts_with("compaction: ") && transcript[6] == "assistant: next", "{transcript:#?}");
-        assert_eq!(*script.compact_at.lock().unwrap(), [Some(100), Some(100), None, None]);
+        let next = &script.requests.lock().unwrap()[2].0;
+        assert!(next.contains("so far") && next.contains("and then?") && !next.contains("the first question"), "{next}");
     }
 
     #[tokio::test]
-    async fn a_model_that_cannot_compact_as_it_answers_is_compacted_before() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("config")).unwrap();
-        std::fs::write(dir.path().join("config/agent.toml"), "[compaction]\nreserve = 50\nkeep_recent = 1\n").unwrap();
-        let steps = vec![
-            Step::Say(vec![bash("c1", "echo out")]),
-            Step::Fail(Failure::NoServerCompaction, "does not support compact_20260112"),
-            Step::Say(vec![text("what was asked")]),
-            Step::Say(vec![text("done")]),
-            Step::Say(vec![text("what was asked since")]),
-            Step::Say(vec![text("next")]),
-        ];
-        let script = Script::with_window(steps, 150);
-        let (host, session) = session(dir.path(), script.clone());
-        let on = Some(vec![SERVER_COMPACTION.to_owned()]);
-        session.prompt(Prompt { tools: on, ..prompt("the first question") }).await.unwrap();
-        host.settled(1).await;
-        session.prompt(prompt("and then?")).await.unwrap();
-        host.settled(2).await;
-        let transcript = host.transcript();
-        assert!(transcript[3].starts_with("compaction: ") && transcript[4] == "assistant: done", "{transcript:#?}");
-        assert!(!transcript.iter().any(|line| line.contains("does not support")), "{transcript:#?}");
-        assert_eq!(*script.compact_at.lock().unwrap(), [Some(100), Some(100), None, None, None, None]);
+    async fn a_model_that_does_not_compact_on_its_side_is_compacted_here() {
+        let refused = || Step::Fail(Failure::NoServerCompaction, "does not support compact_20260112");
+        for (tried, spent) in [(refused(), 0), (Step::Compact(""), 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("config")).unwrap();
+            std::fs::write(dir.path().join("config/agent.toml"), "[compaction]\nreserve = 50\nkeep_recent = 1\n").unwrap();
+            let steps = vec![
+                Step::Say(vec![bash("c1", "echo out")]),
+                tried,
+                Step::Say(vec![text("what was asked")]),
+                Step::Say(vec![text("done")]),
+                Step::Say(vec![text("what was asked since")]),
+                Step::Say(vec![text("next")]),
+            ];
+            let script = Script::with_window(steps, 150);
+            let (host, session) = session(dir.path(), script.clone());
+            let on = Some(vec![SERVER_COMPACTION.to_owned()]);
+            session.prompt(Prompt { tools: on, ..prompt("the first question") }).await.unwrap();
+            host.settled(1).await;
+            session.prompt(prompt("and then?")).await.unwrap();
+            host.settled(2).await;
+            let transcript = host.transcript();
+            let compacted = transcript[3].starts_with("compaction: ") && transcript[3].contains("what was asked");
+            assert!(compacted && transcript[4] == "assistant: done", "{transcript:#?}");
+            assert!(!transcript.iter().any(|line| line.contains("does not support")), "{transcript:#?}");
+            assert_eq!(*script.compact_at.lock().unwrap(), [Some(100), Some(100), None, None, None, None]);
+            let paid =
+                host.outs.lock().unwrap().iter().filter(|out| matches!(out, Out::Spent { usage, .. } if usage.cost.input == 0.25)).count();
+            assert_eq!(paid, spent, "a try that wrote no summary is paid for all the same");
+        }
     }
 
     #[tokio::test]
@@ -865,7 +857,7 @@ mod tests {
         let (transcript, kept) = (host.transcript(), host.entries()[1].id.clone());
         assert!(transcript[3].starts_with("compaction: ") && transcript[3].ends_with(&format!("(kept from {kept})")), "{transcript:#?}");
         assert_eq!(transcript[4..], ["assistant: done"]);
-        assert_eq!(*script.compact_at.lock().unwrap(), [Some(100), Some(100), None, Some(100)]);
+        assert_eq!(*script.compact_at.lock().unwrap(), [Some(100), Some(100), None, None]);
     }
 
     #[tokio::test]

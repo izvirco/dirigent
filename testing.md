@@ -104,6 +104,8 @@ scripts/ui.sh log 400 | grep 'bench scroll'
 - **Compaction** every turn: in `<session>/config/agent.toml`, `[compaction]` with `reserve = 5000000` and
   `keep_recent = 1` (the file is read for every turn, no restart), and Settings › Agent › Anthropic server side
   compaction off: Claude compacts on its side only past 50k tokens of context.
+- **A message thread the API lost**: Settings › Agent › Send Claude only the new messages on, and more than 5
+  minutes, up to an hour, between two messages. `scripts/ui.sh log` then says `sending the whole conversation again`.
 - **A failed compaction's line, a locked thread**: in `service.db`, with the app stopped:
 
   ```sql

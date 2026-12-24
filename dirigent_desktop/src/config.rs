@@ -38,6 +38,7 @@ pub struct Config {
     pub title: TitleGen,
     pub tools: ToolsConfig,
     pub compaction: CompactionConfig,
+    pub claude: ClaudeConfig,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -108,10 +109,17 @@ impl Default for CompactionConfig {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaudeConfig {
+    pub message_threads: bool,
+}
+
 impl Config {
     pub fn switches(&self) -> Vec<String> {
         let mut switches = self.tools.enabled();
         switches.extend(self.compaction.server.then(|| "server_compaction".to_owned()));
+        switches.extend(self.claude.message_threads.then(|| "message_threads".to_owned()));
         switches
     }
 }
@@ -152,6 +160,7 @@ impl Default for Config {
             title: TitleGen { model: "claude-haiku-5-5".into(), reasoning: "low".into(), prompt: DEFAULT_TITLE_PROMPT.into() },
             tools: ToolsConfig::default(),
             compaction: CompactionConfig::default(),
+            claude: ClaudeConfig::default(),
         }
     }
 }
@@ -352,6 +361,8 @@ mod tests {
         assert_eq!(c.switches(), ["async_bash", "dirigent", "codemode", "server_compaction"]);
         let c: Config = toml::from_str("[tools]\nasync_bash = false\ncodemode = false\n[compaction]\nserver = false\n").unwrap();
         assert_eq!(c.switches(), ["ask_user", "dirigent", "computer"]);
+        let c: Config = toml::from_str("[claude]\nmessage_threads = true\n").unwrap();
+        assert!(c.switches().ends_with(&["server_compaction".into(), "message_threads".into()]));
         let c: Config = toml::from_str("[fonts]\nsize = 15\n").unwrap();
         assert_eq!(c.fonts.size(), 15.);
         let c: Config = toml::from_str("[fonts]\nsize = 99\n").unwrap();
