@@ -1,11 +1,12 @@
 use crate::cache::Cache;
 use crate::hosts::{Host, LOCAL};
 use anyhow::Result;
-use dirigent_protocol::wire::{self, Pushes, Wire};
+use dirigent_protocol::wire::{self, Decoder, Encoder, Pushes, Wire};
 use dirigent_protocol::{ClientMessage, MAX_MESSAGE, ServerMessage};
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -148,10 +149,18 @@ impl Net {
     }
 }
 
+fn over_a_network(host: &Host) -> bool {
+    let rest = host.url.split_once("://").map_or(host.url.as_str(), |(_, rest)| rest);
+    let authority = rest.split('/').next().unwrap_or_default();
+    let name = authority.rsplit_once(':').map_or(authority, |(name, _)| name).trim_matches(['[', ']']);
+    let loopback = name == "localhost" || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    host.url.starts_with("ssh://") || !loopback
+}
+
 async fn connect(host: &Host) -> Result<WebSocket> {
     let endpoint = host.endpoint().await?;
     let mut request = endpoint.url.as_str().into_client_request()?;
-    request.headers_mut().insert(wire::HEADER, Wire { pushes: Pushes::Changes }.header().parse()?);
+    request.headers_mut().insert(wire::HEADER, Wire { pushes: Pushes::Changes, zstd: over_a_network(host) }.header().parse()?);
     if let Some(bearer) = &endpoint.bearer {
         request.headers_mut().insert(AUTHORIZATION, format!("Bearer {bearer}").parse()?);
     }
@@ -172,6 +181,101 @@ async fn connect(host: &Host) -> Result<WebSocket> {
 }
 
 type WebSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+struct Codec {
+    decoder: Decoder,
+    encoder: Option<Encoder>,
+}
+
+impl Codec {
+    fn new() -> Result<Self> {
+        Ok(Self { decoder: Decoder::new()?, encoder: None })
+    }
+
+    fn pack(&mut self, request: &ClientMessage) -> Result<Message> {
+        let text = serde_json::to_string(request)?;
+        Ok(match &mut self.encoder {
+            Some(encoder) => Message::Binary(encoder.frame(&text)?.into()),
+            None => Message::Text(text.into()),
+        })
+    }
+
+    fn unpack(&mut self, host: &str, frame: Message) -> Result<Vec<ServerMessage>> {
+        let text = match frame {
+            Message::Text(text) => text.to_string(),
+            Message::Binary(frame) => self.decoder.text(&frame)?,
+            _ => return Ok(vec![]),
+        };
+        let read = |text: &str| {
+            let bad = |e| warn!(%host, "bad message ({e}): {}", &text[..text.floor_char_boundary(200)]);
+            serde_json::from_str(text).map_err(bad).ok()
+        };
+        Ok(text.lines().filter_map(read).collect())
+    }
+}
+
+async fn talk(
+    name: &str,
+    ws: WebSocket,
+    rx: &mut mpsc::UnboundedReceiver<ClientMessage>,
+    cache: &Mutex<Cache>,
+    ui: &UiSender,
+) -> Option<String> {
+    let (mut sink, mut stream) = ws.split();
+    let mut codec = Codec::new().inspect_err(|e| error!(host = %name, "zstd: {e:#}")).ok()?;
+    let mut greeted = false;
+    let silent = tokio::time::sleep(HELLO_WAIT);
+    tokio::pin!(silent);
+    loop {
+        let mut requests = vec![];
+        tokio::select! {
+            () = &mut silent, if !greeted => return Some("It took the connection and said nothing".to_owned()),
+            Some(req) = rx.recv(), if greeted => requests.push(req),
+            frame = stream.next() => {
+                let messages = match frame? {
+                    Ok(frame) => codec.unpack(name, frame),
+                    Err(e) => Err(e.into()),
+                };
+                for msg in messages.inspect_err(|e| warn!(host = %name, "read: {e:#}")).ok()? {
+                    if let ServerMessage::Hello { host_name, version, protocol, wire, .. } = &msg {
+                        info!(host = %name, machine = %host_name, %version, protocol, "connected");
+                        if *protocol != dirigent_protocol::PROTOCOL {
+                            let ours = dirigent_protocol::release::VERSION;
+                            let which = if *protocol < dirigent_protocol::PROTOCOL { "that host" } else { "this app" };
+                            return Some(format!("It runs Dirigent {version}, which {ours} here can't talk to: update {which}"));
+                        }
+                        if wire.is_some_and(|wire| wire.zstd) {
+                            codec.encoder = Encoder::new().ok();
+                        }
+                    }
+                    if !std::mem::replace(&mut greeted, true) {
+                        drop_unsent_requests(rx);
+                        let _ = ui.unbounded_send(Incoming::Status { host: name.to_owned(), status: HostStatus::Connected, error: None });
+                        let since = cache.lock().unwrap().list_point(name);
+                        requests.extend([
+                            ClientMessage::ListProjects { id: CONNECT_LIST_ID },
+                            ClientMessage::ListThreads { id: CONNECT_LIST_ID, since },
+                            ClientMessage::ListModels { id: CONNECT_LIST_ID },
+                        ]);
+                    }
+                    match keep(cache, name, msg) {
+                        Ok(msg) => {
+                            let _ = ui.unbounded_send(Incoming::Message { host: name.to_owned(), msg: Box::new(msg) });
+                        }
+                        Err(id) => requests.push(ClientMessage::ListThreads { id, since: None }),
+                    }
+                }
+            }
+        }
+        for req in requests {
+            let sent = match codec.pack(&req) {
+                Ok(frame) => sink.send(frame).await.map_err(Into::into),
+                Err(e) => Err(e),
+            };
+            sent.inspect_err(|e: &anyhow::Error| warn!(host = %name, "send: {e:#}")).ok()?;
+        }
+    }
+}
 
 async fn host_loop(
     name: String,
@@ -197,69 +301,7 @@ async fn host_loop(
                 if let Some(embedded) = &mut embedded {
                     embedded.stopped = None;
                 }
-                let (mut sink, mut stream) = ws.split();
-                let mut greeted = false;
-                let mut unfit = None;
-                let silent = tokio::time::sleep(HELLO_WAIT);
-                tokio::pin!(silent);
-                loop {
-                    tokio::select! {
-                        () = &mut silent, if !greeted => {
-                            unfit = Some("It took the connection and said nothing".to_owned());
-                            break;
-                        }
-                        Some(req) = rx.recv(), if greeted => {
-                            let text = serde_json::to_string(&req).unwrap();
-                            if let Err(e) = sink.send(Message::Text(text.into())).await {
-                                warn!(host = %name, "send: {e}");
-                                break;
-                            }
-                        }
-                        item = stream.next() => match item {
-                            Some(Ok(Message::Text(text))) => match serde_json::from_str::<ServerMessage>(&text) {
-                                Ok(msg) => {
-                                    if let ServerMessage::Hello { host_name, version, protocol, .. } = &msg {
-                                        info!(host = %name, machine = %host_name, %version, protocol, "connected");
-                                        if *protocol != dirigent_protocol::PROTOCOL {
-                                            let ours = dirigent_protocol::release::VERSION;
-                                            let which = if *protocol < dirigent_protocol::PROTOCOL { "that host" } else { "this app" };
-                                            unfit = Some(format!("It runs Dirigent {version}, which {ours} here can't talk to: update {which}"));
-                                            break;
-                                        }
-                                    }
-                                    if !std::mem::replace(&mut greeted, true) {
-                                        drop_unsent_requests(&mut rx);
-                                        status(HostStatus::Connected, None);
-                                        let since = cache.lock().unwrap().list_point(&name);
-                                        for req in [
-                                            ClientMessage::ListProjects { id: CONNECT_LIST_ID },
-                                            ClientMessage::ListThreads { id: CONNECT_LIST_ID, since },
-                                            ClientMessage::ListModels { id: CONNECT_LIST_ID },
-                                        ] {
-                                            let _ = sink.send(Message::Text(serde_json::to_string(&req).unwrap().into())).await;
-                                        }
-                                    }
-                                    match keep(&cache, &name, msg) {
-                                        Ok(msg) => {
-                                            let _ = ui.unbounded_send(Incoming::Message { host: name.clone(), msg: Box::new(msg) });
-                                        }
-                                        Err(id) => {
-                                            let req = ClientMessage::ListThreads { id, since: None };
-                                            let _ = sink.send(Message::Text(serde_json::to_string(&req).unwrap().into())).await;
-                                        }
-                                    }
-                                }
-                                Err(e) => warn!(host = %name, "bad message ({e}): {}", &text[..text.floor_char_boundary(200)]),
-                            },
-                            Some(Ok(_)) => {}
-                            Some(Err(e)) => {
-                                warn!(host = %name, "read: {e}");
-                                break;
-                            }
-                            None => break,
-                        }
-                    }
-                }
+                let unfit = talk(&name, ws, &mut rx, &cache, &ui).await;
                 drop_unsent_requests(&mut rx);
                 info!(host = %name, "disconnected");
                 if let Some(embedded) = &mut embedded
@@ -273,7 +315,6 @@ async fn host_loop(
                 });
                 status(HostStatus::Disconnected, unfit);
                 if let Some(wait) = wait {
-                    drop((sink, stream));
                     tokio::time::sleep(wait).await;
                 }
             }
@@ -387,7 +428,7 @@ mod tests {
         assert_eq!(asked.await.unwrap(), []);
 
         let (host_name, version, service_id) = ("h".into(), "0".into(), "s".into());
-        let hello = ServerMessage::Hello { host_name, version, service_id, protocol: dirigent_protocol::PROTOCOL };
+        let hello = ServerMessage::Hello { host_name, version, service_id, protocol: dirigent_protocol::PROTOCOL, wire: None };
         let (url, asked) = host(serde_json::to_string(&hello).unwrap(), 4).await;
         let (mut ui, tx) = start("new", url, None);
         tx.send(queued).unwrap();
@@ -415,7 +456,7 @@ mod tests {
         }
         let started = || EMBEDDED.load(std::sync::atomic::Ordering::SeqCst);
         let (host_name, version, service_id) = ("h".into(), "0".into(), "s".into());
-        let hello = ServerMessage::Hello { host_name, version, service_id, protocol: dirigent_protocol::PROTOCOL };
+        let hello = ServerMessage::Hello { host_name, version, service_id, protocol: dirigent_protocol::PROTOCOL, wire: None };
         let (url, asked) = host(serde_json::to_string(&hello).unwrap(), 3).await;
         let (mut ui, _tx) = start(LOCAL, url, Some(embedded));
         assert_eq!(status(&mut ui).await, (HostStatus::Connecting, None));

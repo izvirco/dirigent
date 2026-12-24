@@ -7,9 +7,10 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::serve::ListenerExt;
-use dirigent_protocol::wire::{self, Pushes, Wire};
+use dirigent_protocol::wire::{self, Decoder, Encoder, Pushes, Wire};
 use dirigent_protocol::{ClientMessage, ListPoint, MAX_MESSAGE, ServerMessage};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::stream::SplitSink;
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,6 +20,8 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, warn};
 
 const PORT_RETRY: Duration = Duration::from_secs(5);
+
+const BATCH_TEXT: usize = 64 << 10;
 
 pub async fn bind(
     addrs: Vec<(SocketAddr, Option<Arc<Gate>>)>,
@@ -146,93 +149,173 @@ impl Lists {
     }
 }
 
+struct Feed {
+    rx: broadcast::Receiver<Arc<ServerMessage>>,
+    lists: Lists,
+    peer: SocketAddr,
+}
+
+impl Feed {
+    async fn next(&mut self) -> Option<Arc<ServerMessage>> {
+        loop {
+            let push = match self.rx.recv().await {
+                Ok(push) => self.lists.in_step(push),
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    warn!(peer = %self.peer, "client lagged, dropped {n} pushes");
+                    self.lists.catch_up()
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            };
+            if push.is_some() {
+                return push;
+            }
+        }
+    }
+}
+
+struct Urgent {
+    lists_asked: mpsc::UnboundedReceiver<(u64, Option<ListPoint>)>,
+    replies: mpsc::UnboundedReceiver<ServerMessage>,
+    feed: Feed,
+}
+
+impl Urgent {
+    async fn next(&mut self) -> Option<Arc<ServerMessage>> {
+        let pushes = self.feed.lists.pushes != Pushes::None;
+        tokio::select! {
+            biased;
+            Some((id, since)) = self.lists_asked.recv() => Some(self.feed.lists.reply(id, since).into()),
+            Some(reply) = self.replies.recv() => Some(reply.into()),
+            Some(push) = self.feed.next(), if pushes => Some(push),
+            else => None,
+        }
+    }
+}
+
+struct Outgoing {
+    urgent: Urgent,
+    screens: mpsc::UnboundedReceiver<ServerMessage>,
+    blobs: mpsc::UnboundedReceiver<ServerMessage>,
+}
+
+impl Outgoing {
+    async fn next(&mut self) -> Option<Arc<ServerMessage>> {
+        tokio::select! {
+            biased;
+            Some(message) = self.urgent.next() => Some(message),
+            Some(screen) = self.screens.recv() => Some(screen.into()),
+            Some(blob) = self.blobs.recv() => Some(blob.into()),
+            else => None,
+        }
+    }
+}
+
+async fn write(mut outgoing: Outgoing, mut ws: SplitSink<WebSocket, Message>, mut encoder: Option<Encoder>) -> anyhow::Result<()> {
+    let mut too_big_for_the_last_frame = None;
+    loop {
+        let mut text = match too_big_for_the_last_frame.take() {
+            Some(text) => text,
+            None => match outgoing.next().await {
+                Some(message) => serde_json::to_string(&*message)?,
+                None => return Ok(()),
+            },
+        };
+        let frame = match &mut encoder {
+            None => Message::Text(text.into()),
+            Some(encoder) => {
+                while let Some(Some(message)) = outgoing.urgent.next().now_or_never() {
+                    let more = serde_json::to_string(&*message)?;
+                    if text.len() + more.len() > BATCH_TEXT {
+                        too_big_for_the_last_frame = Some(more);
+                        break;
+                    }
+                    text.push('\n');
+                    text.push_str(&more);
+                }
+                Message::Binary(encoder.frame(&text)?.into())
+            }
+        };
+        ws.send(frame).await?;
+    }
+}
+
 async fn connection(socket: WebSocket, svc: Arc<Service>, wire: Wire, peer: SocketAddr) {
-    debug!(%peer, "client connected");
-    let (mut ws_tx, mut ws_rx) = socket.split();
-    let (out, mut out_rx) = mpsc::unbounded_channel::<ServerMessage>();
+    debug!(%peer, ?wire, "client connected");
+    let zstd = wire.zstd.then(|| anyhow::Ok((Encoder::new()?, Decoder::new()?))).transpose();
+    let (encoder, mut decoder) = match zstd {
+        Ok(zstd) => zstd.unzip(),
+        Err(e) => return warn!(%peer, "zstd: {e:#}"),
+    };
+    let (ws_tx, mut ws_rx) = socket.split();
+    let (out, replies) = mpsc::unbounded_channel::<ServerMessage>();
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let conn = Conn { id: NEXT.fetch_add(1, Ordering::Relaxed), out: out.clone(), reading: Default::default() };
-    let (blobs, mut blobs_rx) = mpsc::unbounded_channel::<ServerMessage>();
-    let (screens, mut screens_rx) = mpsc::unbounded_channel::<ServerMessage>();
-    let (asked, mut asked_rx) = mpsc::unbounded_channel::<(u64, Option<ListPoint>)>();
-    let mut push_rx = svc.push.subscribe();
+    let (blobs, blobs_rx) = mpsc::unbounded_channel::<ServerMessage>();
+    let (screens, screens_rx) = mpsc::unbounded_channel::<ServerMessage>();
+    let (asked, lists_asked) = mpsc::unbounded_channel::<(u64, Option<ListPoint>)>();
     let sent = (wire.pushes == Pushes::Lists).then(|| svc.listing.lock().unwrap().at().rev);
-    let mut lists = Lists { svc: svc.clone(), pushes: wire.pushes, sent };
-    let pushes = wire.pushes != Pushes::None;
+    let lists = Lists { svc: svc.clone(), pushes: wire.pushes, sent };
+    let feed = Feed { rx: svc.push.subscribe(), lists, peer };
+    let outgoing = Outgoing { urgent: Urgent { lists_asked, replies, feed }, screens: screens_rx, blobs: blobs_rx };
 
     let _ = out.send(ServerMessage::Hello {
         host_name: svc.host_name.clone(),
         version: dirigent_protocol::release::VERSION.into(),
         service_id: svc.service_id.clone(),
         protocol: dirigent_protocol::PROTOCOL,
+        wire: Some(wire),
     });
 
-    let writer = tokio::spawn(async move {
-        loop {
-            let msg = tokio::select! {
-                biased;
-                Some((id, since)) = asked_rx.recv() => lists.reply(id, since).into(),
-                Some(m) = out_rx.recv() => m.into(),
-                p = push_rx.recv(), if pushes => match p {
-                    Ok(m) => match lists.in_step(m) {
-                        Some(m) => m,
-                        None => continue,
-                    },
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        warn!(%peer, "client lagged, dropped {n} pushes");
-                        match lists.catch_up() {
-                            Some(m) => m,
-                            None => continue,
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                },
-                Some(m) = screens_rx.recv() => m.into(),
-                Some(m) = blobs_rx.recv() => m.into(),
-                else => break,
-            };
-            let text = serde_json::to_string(&*msg).unwrap();
-            if ws_tx.send(Message::Text(text.into())).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let mut error = None;
-    while let Some(msg) = ws_rx.next().await {
-        let msg = match msg {
-            Ok(msg) => msg,
-            Err(e) => {
-                error = Some(e);
-                break;
-            }
+    let mut writer = tokio::spawn(write(outgoing, ws_tx, encoder));
+    let error = loop {
+        let msg = tokio::select! {
+            ended = &mut writer => match ended {
+                Ok(Ok(())) => break None,
+                Ok(Err(e)) => break Some(format!("{e:#}")),
+                Err(e) => break Some(e.to_string()),
+            },
+            msg = ws_rx.next() => match msg {
+                Some(Ok(msg)) => msg,
+                Some(Err(e)) => break Some(e.to_string()),
+                None => break None,
+            },
         };
-        let text = match msg {
-            Message::Text(text) => text,
-            Message::Close(_) => break,
+        let unpacked;
+        let requests: Vec<&str> = match (&msg, &mut decoder) {
+            (Message::Text(text), _) => vec![text],
+            (Message::Binary(frame), Some(decoder)) => match decoder.text(frame) {
+                Ok(text) => {
+                    unpacked = text;
+                    unpacked.lines().collect()
+                }
+                Err(e) => break Some(e.to_string()),
+            },
+            (Message::Close(_), _) => break None,
             _ => continue,
         };
-        match serde_json::from_str::<ClientMessage>(&text) {
-            Ok(ClientMessage::ListThreads { id, since }) => drop(asked.send((id, since))),
-            Ok(req) => {
-                let (svc, conn, blobs, screens) = (svc.clone(), conn.clone(), blobs.clone(), screens.clone());
-                tokio::spawn(async move {
-                    let reply = svc.handle(req, &conn).await;
-                    let queue = match reply {
-                        ServerMessage::Blob { .. } => &blobs,
-                        ServerMessage::Screen { .. } => &screens,
-                        _ => &conn.out,
-                    };
-                    let _ = queue.send(reply);
-                });
-            }
-            Err(e) => {
-                warn!(%peer, "bad request: {e}");
-                let reply_to = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("id")?.as_u64());
-                let _ = out.send(ServerMessage::Error { reply_to, message: format!("bad request: {e}") });
+        for text in requests {
+            match serde_json::from_str::<ClientMessage>(text) {
+                Ok(ClientMessage::ListThreads { id, since }) => drop(asked.send((id, since))),
+                Ok(req) => {
+                    let (svc, conn, blobs, screens) = (svc.clone(), conn.clone(), blobs.clone(), screens.clone());
+                    tokio::spawn(async move {
+                        let reply = svc.handle(req, &conn).await;
+                        let queue = match reply {
+                            ServerMessage::Blob { .. } => &blobs,
+                            ServerMessage::Screen { .. } => &screens,
+                            _ => &conn.out,
+                        };
+                        let _ = queue.send(reply);
+                    });
+                }
+                Err(e) => {
+                    warn!(%peer, "bad request: {e}");
+                    let reply_to = serde_json::from_str::<serde_json::Value>(text).ok().and_then(|v| v.get("id")?.as_u64());
+                    let _ = out.send(ServerMessage::Error { reply_to, message: format!("bad request: {e}") });
+                }
             }
         }
-    }
+    };
     writer.abort();
     svc.disconnected(conn.id);
     match error {
@@ -269,7 +352,11 @@ mod tests {
         Host { svc, url, _dirs: dirs }
     }
 
-    struct Client(tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>);
+    struct Client {
+        ws: tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+        decoder: Decoder,
+        waiting: std::collections::VecDeque<ServerMessage>,
+    }
 
     impl Client {
         async fn connect(host: &Host, wire: Option<Wire>) -> Self {
@@ -277,18 +364,27 @@ mod tests {
             if let Some(wire) = wire {
                 request.headers_mut().insert(wire::HEADER, wire.header().parse().unwrap());
             }
-            let mut client = Self(tokio_tungstenite::connect_async(request).await.unwrap().0);
-            assert!(matches!(client.next().await, ServerMessage::Hello { .. }));
+            let ws = tokio_tungstenite::connect_async(request).await.unwrap().0;
+            let mut client = Self { ws, decoder: Decoder::new().unwrap(), waiting: Default::default() };
+            let ServerMessage::Hello { wire: told, .. } = client.next().await else { panic!("no hello") };
+            assert_eq!(told, Some(wire.unwrap_or_default()));
             client
         }
 
         async fn send(&mut self, request: ClientMessage) {
-            self.0.send(tungstenite::Message::Text(serde_json::to_string(&request).unwrap().into())).await.unwrap();
+            self.ws.send(tungstenite::Message::Text(serde_json::to_string(&request).unwrap().into())).await.unwrap();
         }
 
         async fn next(&mut self) -> ServerMessage {
-            let message = tokio::time::timeout(Duration::from_secs(10), self.0.next()).await.expect("nothing came").unwrap().unwrap();
-            serde_json::from_str(message.to_text().unwrap()).unwrap()
+            while self.waiting.is_empty() {
+                let frame = tokio::time::timeout(Duration::from_secs(10), self.ws.next()).await.expect("nothing came").unwrap().unwrap();
+                let text = match frame {
+                    tungstenite::Message::Binary(frame) => self.decoder.text(&frame).unwrap(),
+                    frame => frame.into_text().unwrap().to_string(),
+                };
+                self.waiting.extend(text.lines().map(|m| serde_json::from_str::<ServerMessage>(m).unwrap()));
+            }
+            self.waiting.pop_front().unwrap()
         }
 
         async fn list(&mut self, since: Option<ListPoint>) -> ServerMessage {
@@ -298,7 +394,7 @@ mod tests {
     }
 
     fn wire(pushes: Pushes) -> Option<Wire> {
-        Some(Wire { pushes })
+        Some(Wire { pushes, zstd: false })
     }
 
     fn sorted<'a>(ids: impl Iterator<Item = &'a String>) -> Vec<&'a str> {
@@ -340,6 +436,24 @@ mod tests {
             client.send(ClientMessage::ListProjects { id: 2 }).await;
             assert!(matches!(client.next().await, ServerMessage::Projects { .. }), "a push though nothing changed");
         }
+    }
+
+    #[tokio::test]
+    async fn zstd_goes_both_ways() {
+        let host = host(&["t"]).await;
+        let mut client = Client::connect(&host, Some(Wire { pushes: Pushes::Changes, zstd: true })).await;
+        let requests = [ClientMessage::ListProjects { id: 1 }, ClientMessage::ListThreads { id: 2, since: None }];
+        let text = requests.each_ref().map(|r| serde_json::to_string(r).unwrap()).join("\n");
+        client.ws.send(tungstenite::Message::Binary(Encoder::new().unwrap().frame(&text).unwrap().into())).await.unwrap();
+        for _ in requests {
+            match client.next().await {
+                ServerMessage::Projects { reply_to: Some(1), projects } => assert_eq!(projects[0].path, "/p"),
+                ServerMessage::Threads { reply_to: Some(2), threads, .. } => assert_eq!(threads[0].id, "t"),
+                other => panic!("{other:?}"),
+            }
+        }
+        pin(&host, "t");
+        assert!(matches!(client.next().await, ServerMessage::ThreadsChanged { .. }));
     }
 
     #[tokio::test]
