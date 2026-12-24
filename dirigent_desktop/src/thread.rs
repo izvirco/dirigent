@@ -12,7 +12,7 @@ use crate::titlebar;
 use crate::view::{Echo, Item, Pending, Stats, Step, ToolCall, Work, split_image_refs};
 use crate::visual::{Picture, Visuals};
 use crate::working;
-use dirigent_protocol::transcript::{Body, Stop};
+use dirigent_protocol::transcript::{Body, SHOWN_RESULT_CHARS, Stop};
 use dirigent_protocol::visuals::WIDTH;
 use dirigent_protocol::{PromptMode, Setup, ThreadSummary};
 use dirigent_service::vcs::default_base;
@@ -25,7 +25,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub const TAIL: usize = usize::MAX;
-const MAX_RESULT_CHARS: usize = 20_000;
 const ROW_H: f32 = 22.;
 pub const LOG_WIDTH: f32 = 400.;
 
@@ -2011,7 +2010,7 @@ fn render_tool(
             b = b.child(div().text_color(rgba(theme::t().fg_1)).child(keys.plain(call.args.clone())));
         }
         if let Some(r) = &call.result {
-            let mut s: String = r.text.chars().take(MAX_RESULT_CHARS).collect();
+            let mut s: String = r.text.chars().take(SHOWN_RESULT_CHARS).collect();
             if s.len() < r.text.len() {
                 s.push_str("\n…");
             }

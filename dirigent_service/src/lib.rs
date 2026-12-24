@@ -237,6 +237,7 @@ impl Service {
             | ClientMessage::RemoveProject { id, .. }
             | ClientMessage::ListThreads { id, .. }
             | ClientMessage::GetThread { id, .. }
+            | ClientMessage::LeaveThread { id }
             | ClientMessage::CreateThread { id, .. }
             | ClientMessage::MoveToWorkspace { id, .. }
             | ClientMessage::RemoveWorkspace { id, .. }
@@ -337,8 +338,10 @@ impl Service {
                 if let Some(session) = session {
                     session.resend_stream();
                 }
+                let entries = entries.into_iter().map(Entry::for_clients).collect();
                 ServerMessage::Thread { reply_to: id, thread_id, entries, after }
             }
+            ClientMessage::LeaveThread { id } => ServerMessage::Ok { reply_to: id },
             ClientMessage::CreateThread {
                 id,
                 thread_id,
@@ -1021,7 +1024,7 @@ impl Service {
         match out {
             Out::Entry(entry) => {
                 match self.storage.lock().unwrap().append_entry(&thread_id, entry, now()) {
-                    Ok(entry) => self.push(ServerMessage::Entry { thread_id, entry }),
+                    Ok(entry) => self.push(ServerMessage::Entry { thread_id, entry: entry.for_clients() }),
                     Err(e) => error!(thread = %thread_id, "append entry: {e:#}"),
                 }
                 self.push_threads_soon();

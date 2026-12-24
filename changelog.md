@@ -31,6 +31,7 @@
 - Settings that your nix config sets (a config file that links into the nix store, or to a sops-nix or agenix secret) are shown, but can't be edited in the app: a change there failed, or was gone after the next switch. The app also notices a switch while it runs ([#302])
 - A desktop gets only the threads that changed, not the whole list each time one does. With 635 threads that list was 515 KB for every step an agent took. After a lost connection it gets only what it missed ([#303])
 - What goes between a desktop and a remote host, and between hosts, is compressed: a transcript to about a fifth. Both sides need this version ([#304])
+- A remote host sends a reply as it is written only to a desktop that has the thread open. The finished messages of every thread still arrive as they happen, so any thread opens at once and reads offline ([#305])
 
 [#267]: https://forge.sebba.dev/izvir/dirigent/changes/267
 [#271]: https://forge.sebba.dev/izvir/dirigent/changes/271
@@ -58,6 +59,7 @@
 [#302]: https://forge.sebba.dev/izvir/dirigent/changes/302
 [#303]: https://forge.sebba.dev/izvir/dirigent/changes/303
 [#304]: https://forge.sebba.dev/izvir/dirigent/changes/304
+[#305]: https://forge.sebba.dev/izvir/dirigent/changes/305
 
 ## 0.0.12
 

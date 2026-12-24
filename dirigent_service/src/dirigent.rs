@@ -369,7 +369,8 @@ impl Hosts {
     async fn local(&self, request: ClientMessage) -> ServerMessage {
         let svc = self.svc.clone();
         let detached = tokio::spawn(async move {
-            let conn = Conn { id: u64::MAX, out: tokio::sync::mpsc::unbounded_channel().0, reading: Default::default() };
+            let out = tokio::sync::mpsc::unbounded_channel().0;
+            let conn = Conn { id: u64::MAX, out, reading: Default::default(), open: Default::default() };
             svc.handle(request, &conn).await
         });
         detached.await.unwrap_or_else(|e| ServerMessage::Error { reply_to: None, message: format!("the request was not finished: {e}") })

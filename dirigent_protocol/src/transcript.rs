@@ -24,6 +24,37 @@ pub struct Entry {
     pub body: Body,
 }
 
+/// How much of a tool result's text clients show.
+pub const SHOWN_RESULT_CHARS: usize = 20_000;
+
+impl Entry {
+    /// The entry as clients get it, without what they have no use for: a reasoning block's
+    /// signature, which only its provider reads, and a tool result's text past what is shown
+    /// (but for one more character, which tells that there is more).
+    pub fn for_clients(mut self) -> Self {
+        match &mut self.body {
+            Body::Assistant(reply) => {
+                for block in &mut reply.content {
+                    if let Block::Thinking { signature, .. } = block {
+                        *signature = None;
+                    }
+                }
+            }
+            Body::ToolResult(result) => {
+                for block in &mut result.content {
+                    if let Block::Text { text, .. } = block
+                        && let Some((cut, _)) = text.char_indices().nth(SHOWN_RESULT_CHARS + 1)
+                    {
+                        text.truncate(cut);
+                    }
+                }
+            }
+            _ => {}
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Body {
@@ -335,6 +366,32 @@ pub enum Event {
     /// An event a newer host sends.
     #[serde(other)]
     Unknown,
+}
+
+impl Event {
+    /// Whether only a client that shows the thread has a use for it: what streams, and the steps
+    /// of tools and screens. The rest tells of a thread in the lists too.
+    pub fn only_for_open_thread(&self) -> bool {
+        !matches!(self, Event::RunStart | Event::RunEnd | Event::Queue { .. } | Event::Warning { .. } | Event::Titled | Event::Unknown)
+    }
+
+    pub fn is_delta(&self) -> bool {
+        matches!(self, Event::Text { .. } | Event::Thinking { .. })
+    }
+
+    /// Take `next` in, when it is the delta that goes on where this one ends.
+    pub fn extend(&mut self, next: &Event) -> bool {
+        match (self, next) {
+            (Event::Text { index, delta }, Event::Text { index: same, delta: more })
+            | (Event::Thinking { index, delta }, Event::Thinking { index: same, delta: more })
+                if index == same =>
+            {
+                delta.push_str(more);
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The branch of `entries` (a thread's, in `seq` order) that ends at the entry `leaf`: it
