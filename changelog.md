@@ -32,6 +32,7 @@
 - A desktop gets only the threads that changed, not the whole list each time one does. With 635 threads that list was 515 KB for every step an agent took. After a lost connection it gets only what it missed ([#303])
 - What goes between a desktop and a remote host, and between hosts, is compressed: a transcript to about a fifth. Both sides need this version ([#304])
 - A remote host sends a reply as it is written only to a desktop that has the thread open. The finished messages of every thread still arrive as they happen, so any thread opens at once and reads offline ([#305])
+- An agent that reads a thread on another host downloads what was said there, not the whole transcript and the list of every thread ([#306])
 
 [#267]: https://forge.sebba.dev/izvir/dirigent/changes/267
 [#271]: https://forge.sebba.dev/izvir/dirigent/changes/271
@@ -60,6 +61,7 @@
 [#303]: https://forge.sebba.dev/izvir/dirigent/changes/303
 [#304]: https://forge.sebba.dev/izvir/dirigent/changes/304
 [#305]: https://forge.sebba.dev/izvir/dirigent/changes/305
+[#306]: https://forge.sebba.dev/izvir/dirigent/changes/306
 
 ## 0.0.12
 

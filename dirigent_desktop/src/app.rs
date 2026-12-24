@@ -522,6 +522,7 @@ pub struct Dirigent {
     pub isolate: bool,
     pub base: Option<String>,
     pub vcs: HashMap<(String, String), VcsInfo>,
+    vcs_asked: HashSet<(String, String)>,
     pub updater: update::State,
     open_folder: Option<OpenFolder>,
     net: Net,
@@ -711,6 +712,7 @@ impl Dirigent {
             isolate,
             base: None,
             vcs: HashMap::new(),
+            vcs_asked: HashSet::new(),
             updater: update::State::default(),
             open_folder: None,
             net,
@@ -1064,6 +1066,7 @@ impl Dirigent {
                 }
                 if status == HostStatus::Disconnected {
                     self.blob_requests.remove(&host);
+                    self.vcs_asked.retain(|(h, _)| *h != host);
                     self.last_queue.retain(|(h, _), _| *h != host);
                     self.forks.retain(|_, (h, _)| *h != host);
                     self.leaderboard.drop_uploads(&host);
@@ -1266,7 +1269,7 @@ impl Dirigent {
                         self.mark_seen(&host, &id);
                         self.sync_asks(cx);
                         for dir in self.thread_dirs(&host, &id) {
-                            if over || self.vcs_of(&host, &dir).is_none() {
+                            if over || self.vcs_unknown(&host, &dir) {
                                 self.request_vcs(&host, &dir);
                             }
                         }
@@ -1348,7 +1351,9 @@ impl Dirigent {
                 self.on_screen(&host, reply_to, &piece, cx)
             }
             ServerMessage::VcsStatus { path, vcs, dirty, branch, refs, .. } => {
-                self.vcs.insert((host, path), VcsInfo { vcs, dirty, branch, refs });
+                let at = (host, path);
+                self.vcs_asked.remove(&at);
+                self.vcs.insert(at, VcsInfo { vcs, dirty, branch, refs });
             }
             ServerMessage::Focus { thread_id } => self.show_thread(&host, &thread_id, cx),
             ServerMessage::Update { version, .. } => self.on_host_update(&host, version),
@@ -1389,7 +1394,7 @@ impl Dirigent {
             ServerMessage::Error { reply_to, message } => {
                 if reply_to.is_some_and(|id| self.change_answered(&host, id)) {
                     self.request(&host, |id| ClientMessage::ListProjects { id });
-                    self.request(&host, |id| ClientMessage::ListThreads { id, since: None });
+                    self.request(&host, |id| ClientMessage::ListThreads { id, since: None, only: None });
                 }
                 if let Some(blob) = reply_to.and_then(|id| self.blob_requests.get(&host)?.get(&id)) {
                     tracing::info!(%host, %blob, "blob fetch failed: {message}");
@@ -1689,7 +1694,10 @@ impl Dirigent {
         let rid = self.next_id();
         let Pane::Thread(t) = &mut self.pane else { return };
         t.fetching = Some(Fetch { request: rid, last_held: t.entries.last().map(|e| e.seq) });
-        self.net.send(&host, ClientMessage::GetThread { id: rid, thread_id: t.id.clone(), after: end_of_readable_run(&t.entries) });
+        self.net.send(
+            &host,
+            ClientMessage::GetThread { id: rid, thread_id: t.id.clone(), after: end_of_readable_run(&t.entries), turns: false },
+        );
     }
 
     pub fn request_vcs(&mut self, host: &str, path: &str) {
@@ -1697,7 +1705,13 @@ impl Dirigent {
             return;
         }
         let id = self.next_id();
+        self.vcs_asked.insert((host.to_owned(), path.to_owned()));
         self.net.send(host, ClientMessage::VcsStatus { id, path: path.to_owned() });
+    }
+
+    fn vcs_unknown(&self, host: &str, path: &str) -> bool {
+        let at = (host.to_owned(), path.to_owned());
+        !self.vcs.contains_key(&at) && !self.vcs_asked.contains(&at)
     }
 
     fn thread_dirs(&self, host: &str, id: &str) -> Vec<String> {
@@ -1719,7 +1733,7 @@ impl Dirigent {
                 continue;
             }
             let ended = ran.contains(&t.id) && !t.running();
-            if (ended || self.vcs_of(host, &t.cwd).is_none()) && !paths.contains(&t.cwd) {
+            if (ended || self.vcs_unknown(host, &t.cwd)) && !paths.contains(&t.cwd) {
                 paths.push(t.cwd.clone());
             }
         }
@@ -2859,6 +2873,7 @@ impl Dirigent {
             self.net.remove(&name);
             self.hosts.retain(|h| h.name != name);
             self.blob_requests.remove(&name);
+            self.vcs_asked.retain(|(h, _)| *h != name);
             if self.open().is_some_and(|t| t.host == name) {
                 self.set_pane(Pane::Inbox, cx);
             }

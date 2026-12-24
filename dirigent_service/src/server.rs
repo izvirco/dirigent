@@ -340,10 +340,10 @@ async fn connection(socket: WebSocket, svc: Arc<Service>, wire: Wire, peer: Sock
         };
         for text in requests {
             match serde_json::from_str::<ClientMessage>(text) {
-                Ok(ClientMessage::ListThreads { id, since }) => drop(asked.send((id, since))),
+                Ok(ClientMessage::ListThreads { id, since, only: None }) => drop(asked.send((id, since))),
                 Ok(req) => {
                     match &req {
-                        ClientMessage::GetThread { thread_id, .. } => *conn.open.lock().unwrap() = Some(thread_id.clone()),
+                        ClientMessage::GetThread { thread_id, turns: false, .. } => *conn.open.lock().unwrap() = Some(thread_id.clone()),
                         ClientMessage::LeaveThread { .. } => *conn.open.lock().unwrap() = None,
                         _ => {}
                     }
@@ -439,7 +439,7 @@ mod tests {
         }
 
         async fn list(&mut self, since: Option<ListPoint>) -> ServerMessage {
-            self.send(ClientMessage::ListThreads { id: 1, since }).await;
+            self.send(ClientMessage::ListThreads { id: 1, since, only: None }).await;
             self.next().await
         }
     }
@@ -513,7 +513,7 @@ mod tests {
         assert_eq!(got(&mut older).await, ["t: a"]);
 
         for (id, thread) in [(1, "u"), (2, "t")] {
-            client.send(ClientMessage::GetThread { id, thread_id: thread.into(), after: None }).await;
+            client.send(ClientMessage::GetThread { id, thread_id: thread.into(), after: None, turns: false }).await;
         }
         while !matches!(client.next().await, ServerMessage::Thread { reply_to: 2, .. }) {}
         event("t", text("a"));
@@ -531,7 +531,7 @@ mod tests {
     async fn zstd_goes_both_ways() {
         let host = host(&["t"]).await;
         let mut client = Client::connect(&host, Some(Wire { pushes: Pushes::Changes, zstd: true })).await;
-        let requests = [ClientMessage::ListProjects { id: 1 }, ClientMessage::ListThreads { id: 2, since: None }];
+        let requests = [ClientMessage::ListProjects { id: 1 }, ClientMessage::ListThreads { id: 2, since: None, only: None }];
         let text = requests.each_ref().map(|r| serde_json::to_string(r).unwrap()).join("\n");
         client.ws.send(tungstenite::Message::Binary(Encoder::new().unwrap().frame(&text).unwrap().into())).await.unwrap();
         for _ in requests {

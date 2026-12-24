@@ -80,10 +80,14 @@ pub enum ClientMessage {
     /// `since` is what the client holds of the list (the `at` it last got). A connection that
     /// takes changes (`wire::Pushes::Changes`) then gets a `ThreadsChanged` with what changed
     /// after it, when the host still has that list; any other reply is the whole list.
+    /// `only` asks for the one thread with that id, to look it up: a list with it, or empty. A
+    /// host from before `only` sends them all.
     ListThreads {
         id: u64,
         #[serde(default)]
         since: Option<ListPoint>,
+        #[serde(default)]
+        only: Option<String>,
     },
     /// `after` is the last entry of the unbroken run the client holds from seq 0. When the
     /// host's entry at `after.seq` has `after.id`, the reply has only the entries after it;
@@ -92,11 +96,16 @@ pub enum ClientMessage {
     /// The connection has the thread open from then on, until it opens another or leaves it
     /// (`LeaveThread`): one that takes changes (`wire::Pushes::Changes`) gets what streams
     /// (`Event::only_for_open_thread`) of its open thread alone.
+    /// `turns` asks for what was said alone, to read it and not to follow it (`after` is
+    /// ignored): the user's messages and the runs' closing replies on the current branch,
+    /// each with the one before it as its parent. A host from before `turns` sends all entries.
     GetThread {
         id: u64,
         thread_id: String,
         #[serde(default)]
         after: Option<EntryRef>,
+        #[serde(default)]
+        turns: bool,
     },
     /// The connection has no thread open any more (see `GetThread`). For a host that names a
     /// `wire` in its `Hello`; an older one doesn't know it.
@@ -1203,9 +1212,15 @@ mod tests {
         roundtrip(ClientMessage::AddProject { id: 1, path: "/x".into() });
         roundtrip(ClientMessage::ListDirs { id: 1, path: "~/".into() });
         roundtrip(ClientMessage::RemoveProject { id: 1, project_id: "p".into() });
-        roundtrip(ClientMessage::ListThreads { id: 1, since: Some(ListPoint { list: "l".into(), rev: 3 }) });
-        roundtrip(ClientMessage::GetThread { id: 2, thread_id: "t".into(), after: None });
-        roundtrip(ClientMessage::GetThread { id: 2, thread_id: "t".into(), after: Some(EntryRef { seq: 4, id: "e".into() }) });
+        let since = Some(ListPoint { list: "l".into(), rev: 3 });
+        roundtrip(ClientMessage::ListThreads { id: 1, since, only: Some("t".into()) });
+        roundtrip(ClientMessage::GetThread { id: 2, thread_id: "t".into(), after: None, turns: true });
+        roundtrip(ClientMessage::GetThread {
+            id: 2,
+            thread_id: "t".into(),
+            after: Some(EntryRef { seq: 4, id: "e".into() }),
+            turns: false,
+        });
         roundtrip(ClientMessage::LeaveThread { id: 2 });
         roundtrip(ClientMessage::CreateThread {
             id: 3,
@@ -1348,9 +1363,9 @@ mod tests {
         let s: ClientMessage = serde_json::from_value(json!({"type":"search_threads","id":1,"query":"x"})).unwrap();
         assert_eq!(s, ClientMessage::SearchThreads { id: 1, query: "x".into(), limit: 20 });
         let l: ClientMessage = serde_json::from_value(json!({"type":"list_threads","id":1})).unwrap();
-        assert_eq!(l, ClientMessage::ListThreads { id: 1, since: None });
+        assert_eq!(l, ClientMessage::ListThreads { id: 1, since: None, only: None });
         let g: ClientMessage = serde_json::from_value(json!({"type":"get_thread","id":1,"thread_id":"t"})).unwrap();
-        assert_eq!(g, ClientMessage::GetThread { id: 1, thread_id: "t".into(), after: None });
+        assert_eq!(g, ClientMessage::GetThread { id: 1, thread_id: "t".into(), after: None, turns: false });
         let c: ClientMessage = serde_json::from_value(json!({"type":"cancel_queued","id":1,"thread_id":"t","text":"x"})).unwrap();
         assert_eq!(c, ClientMessage::CancelQueued { id: 1, thread_id: "t".into(), text: "x".into(), queued_id: None });
         let q: Event = serde_json::from_value(json!({"type":"queue","steering":["s"],"follow_up":[]})).unwrap();
