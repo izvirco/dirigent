@@ -1,9 +1,8 @@
-use anyhow::Result;
+use crate::images::{fit, jpeg};
+use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use image::ImageFormat;
-use image::codecs::jpeg::JpegEncoder;
-use image::imageops::FilterType;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -108,18 +107,16 @@ impl Screens {
 }
 
 fn encode(png: &[u8]) -> Result<Vec<u8>> {
-    let picture = image::load_from_memory_with_format(png, ImageFormat::Png)?;
-    let mut jpeg = Vec::new();
-    for (edge, quality) in STEPS {
-        // `resize` keeps the shape; a picture already within the edge stays as it is.
-        let sized = if picture.width().max(picture.height()) > edge { &picture.resize(edge, edge, FilterType::Triangle) } else { &picture };
-        jpeg.clear();
-        JpegEncoder::new_with_quality(&mut jpeg, quality).encode_image(&sized.to_rgb8())?;
-        if jpeg.len() <= MAX_BYTES {
+    let mut picture = image::load_from_memory_with_format(png, ImageFormat::Png)?;
+    let mut encoded = Vec::new();
+    for (longest_side, quality) in STEPS {
+        picture = fit(picture, longest_side);
+        encoded = jpeg(&picture, quality).context("make a JPEG of it")?;
+        if encoded.len() <= MAX_BYTES {
             break;
         }
     }
-    Ok(jpeg)
+    Ok(encoded)
 }
 
 #[cfg(test)]

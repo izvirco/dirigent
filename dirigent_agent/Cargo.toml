@@ -29,6 +29,8 @@ image = { version = "0.25", default-features = false, features = [
   "webp",
   "bmp",
 ] }
+fast_image_resize = { version = "5", features = ["image"] }
+jpeg-encoder = { version = "0.7", features = ["simd"] }
 unicode-normalization = "0.1"
 
 [target.'cfg(unix)'.dependencies]

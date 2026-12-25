@@ -1,3 +1,4 @@
+use crate::picture::{self, jpeg};
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 use std::io::Cursor;
 
@@ -88,8 +89,7 @@ pub fn process(bytes: &[u8]) -> Result<Image, String> {
     let scale = (MAX_SIDE as f64 / width as f64).min(MAX_SIDE as f64 / height as f64).min(1.);
     let (mut w, mut h) = (((width as f64 * scale).round() as u32).max(1), ((height as f64 * scale).round() as u32).max(1));
     loop {
-        let scaled =
-            if (w, h) == (width, height) { image.clone() } else { image.resize_exact(w, h, image::imageops::FilterType::Lanczos3) };
+        let scaled = if (w, h) == (width, height) { image.clone() } else { picture::resize(&image, w, h) };
         if let Some((mime_out, data)) = encode(&scaled) {
             let mut notes = vec![];
             if !supported {
@@ -122,12 +122,6 @@ fn decode(bytes: &[u8]) -> Option<(DynamicImage, ImageFormat)> {
 
 fn transparent(image: &DynamicImage) -> bool {
     image.color().has_alpha() && image.to_rgba8().pixels().any(|pixel| pixel[3] < u8::MAX)
-}
-
-fn jpeg(image: &DynamicImage, quality: u8) -> Option<Vec<u8>> {
-    let mut out = vec![];
-    let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
-    image.to_rgb8().write_with_encoder(encoder).ok().map(|()| out)
 }
 
 fn encode(image: &DynamicImage) -> Option<(&'static str, Vec<u8>)> {

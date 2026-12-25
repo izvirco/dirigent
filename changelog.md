@@ -14,6 +14,7 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 - A dead connection to a remote host is replaced within seconds, after sleep too ([#313])
 - Threads you missed on a remote host load in the background, so they open without a wait ([#313])
 - In a project with a `flake.nix`, the model answers without waiting for the dev shell ([#311])
+- Agents start background jobs and read big screenshots faster ([#317])
 - A host answers at once, even while it sends a long thread ([#312])
 - Right-click a thread in any list to rename it or copy its link ([#287])
 - Click "context compacted" to read the summary ([#296])
@@ -72,6 +73,7 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 [#313]: https://forge.sebba.dev/izvir/dirigent/changes/313
 [#314]: https://forge.sebba.dev/izvir/dirigent/changes/314
 [#316]: https://forge.sebba.dev/izvir/dirigent/changes/316
+[#317]: https://forge.sebba.dev/izvir/dirigent/changes/317
 [#320]: https://forge.sebba.dev/izvir/dirigent/changes/320
 
 ## 0.0.12
