@@ -66,6 +66,7 @@ const USAGE_REFRESH_SECS: u64 = 30;
 const PROXY_UPDATE_CHECK_SECS: u64 = 60 * 60;
 const TITLING_TTL: Duration = Duration::from_secs(60);
 const AT_REST_AFTER_INPUT: Duration = Duration::from_secs(3);
+const STAYS_PREPARED: Duration = Duration::from_secs(5 * 60);
 const VISUAL_WAIT: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -549,6 +550,8 @@ pub struct Dirigent {
     pub fonts: theme::Fonts,
     pub field: ambient::Field,
     last_input: Rc<Cell<Instant>>,
+    thread_to_come: Option<(Target, String)>,
+    prepared: Option<(String, Instant)>,
     pub perf: perf::State,
     pub performance_overlay: bool,
     islands: Islands,
@@ -645,7 +648,11 @@ impl Dirigent {
         cx.subscribe_in(&composer, window, |this, _, s: &Submitted, window, cx| this.send(*s == Submitted::ShiftEnter, window, cx))
             .detach();
         cx.subscribe(&composer, |this, _, p: &ImagePasted, cx| this.attach(p.0.clone(), cx)).detach();
-        cx.subscribe(&composer, |this, _, _: &input::UserEdited, cx| this.save_draft(cx)).detach();
+        cx.subscribe(&composer, |this, _, _: &input::UserEdited, cx| {
+            this.save_draft(cx);
+            this.prepare_thread(cx);
+        })
+        .detach();
         cx.subscribe(&path_input, |this, _, s: &Submitted, cx| match s {
             Submitted::CtrlEnter => this.confirm_add_project(cx),
             Submitted::Enter | Submitted::ShiftEnter => this.enter_dir(cx),
@@ -753,6 +760,8 @@ impl Dirigent {
             retitles: HashMap::new(),
             attachments: vec![],
             fitting: 0,
+            thread_to_come: None,
+            prepared: None,
             preview: None,
             screen_preview: false,
             selection: Selection::default(),
@@ -3589,6 +3598,37 @@ impl Dirigent {
         }
     }
 
+    fn draft_gets_workspace(&self) -> bool {
+        self.isolate && self.draft_vcs().is_some_and(|(_, _, v)| v.is_some_and(|v| v.vcs.is_some()))
+    }
+
+    fn thread_to_come(&mut self, target: &Target) -> String {
+        let kept = self.thread_to_come.take().filter(|(of, _)| of == target);
+        let (_, id) = self.thread_to_come.insert(kept.unwrap_or_else(|| (target.clone(), uuid::Uuid::now_v7().to_string())));
+        id.clone()
+    }
+
+    fn prepare_thread(&mut self, cx: &App) {
+        if self.composer.read(cx).text().trim().is_empty() {
+            return;
+        }
+        let (host, thread_id, project_id) = match &self.pane {
+            Pane::Thread(t) => (t.host.clone(), t.id.clone(), None),
+            Pane::Draft { target: Some(target) } if !self.draft_gets_workspace() => {
+                let target = target.clone();
+                (target.host.clone(), self.thread_to_come(&target), Some(target.project_id))
+            }
+            _ => return,
+        };
+        let is_ready = self.prepared.as_ref().is_some_and(|(id, at)| *id == thread_id && at.elapsed() < STAYS_PREPARED);
+        if is_ready || !self.connected(&host) {
+            return;
+        }
+        self.prepared = Some((thread_id.clone(), Instant::now()));
+        let tools = self.config.switches();
+        self.request(&host, |id| ClientMessage::PrepareThread { id, thread_id, project_id, tools });
+    }
+
     fn unsend_draft(&mut self, p: PendingDraft, cx: &mut Context<Self>) {
         let (host, id) = (p.target.host.clone(), p.thread.id);
         if let Some(h) = self.host_mut(&host) {
@@ -3701,7 +3741,7 @@ impl Dirigent {
             if !self.connected(&target.host) {
                 return self.toast_offline_and_reconnect(&target.host, cx);
             }
-            let workspace = self.isolate && self.draft_vcs().is_some_and(|(_, _, v)| v.is_some_and(|v| v.vcs.is_some()));
+            let workspace = self.draft_gets_workspace();
             let base = self.base.clone().filter(|_| workspace);
             let cwd = self.draft_vcs().map(|(_, path, _)| path.to_owned()).unwrap_or_default();
             let prompt = FirstPrompt {
@@ -3715,7 +3755,7 @@ impl Dirigent {
             let id = self.next_id();
             let now = now_ms();
             let thread = ThreadSummary {
-                id: uuid::Uuid::now_v7().to_string(),
+                id: self.thread_to_come(&target),
                 project_id: Some(target.project_id.clone()),
                 cwd,
                 name: prompt_title(&text),
@@ -3729,6 +3769,7 @@ impl Dirigent {
                 ..Default::default()
             };
             let thread_id = thread.id.clone();
+            self.thread_to_come = None;
             self.clear_composer(window, cx);
             self.net.send(
                 &target.host,

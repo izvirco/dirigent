@@ -236,7 +236,7 @@ async fn connect(host: &Host) -> Result<Link> {
     let mut request = endpoint.url.as_str().into_client_request()?;
     request
         .headers_mut()
-        .insert(wire::HEADER, Wire { pushes: Pushes::Changes, zstd: over_a_network(host), pieces: true }.header().parse()?);
+        .insert(wire::HEADER, Wire { pushes: Pushes::Changes, zstd: over_a_network(host), pieces: true, prepares: true }.header().parse()?);
     if let Some(bearer) = &endpoint.bearer {
         request.headers_mut().insert(AUTHORIZATION, format!("Bearer {bearer}").parse()?);
     }
@@ -477,7 +477,7 @@ async fn talk(
     };
     let shares_this_thread = name == LOCAL;
     let mut second_link: Option<BoxFuture<Result<Link>>> = None;
-    let (mut greeted, mut knows_leaving) = (false, false);
+    let (mut greeted, mut knows_leaving, mut prepares) = (false, false, false);
     let mut ahead: Option<Ahead> = None;
     let silent = tokio::time::sleep(HELLO_WAIT);
     tokio::pin!(silent);
@@ -487,6 +487,7 @@ async fn talk(
             biased;
             Some(req) = rx.recv(), if greeted => match req {
                 ClientMessage::LeaveThread { .. } if !knows_leaving => {}
+                ClientMessage::PrepareThread { .. } if !prepares => {}
                 ClientMessage::GetThread { thread_id, piece: true, .. } => {
                     if let Some(ahead) = &mut ahead {
                         ahead.pointed_at = Some(thread_id);
@@ -520,6 +521,7 @@ async fn talk(
                             return Ended::Unfit(format!("It runs Dirigent {version}, which {ours} here can't talk to: update {which}"));
                         }
                         knows_leaving = wire.is_some();
+                        prepares = wire.is_some_and(|wire| wire.prepares);
                         ahead = wire.is_some_and(|wire| wire.pieces).then(Ahead::default);
                         if wire.is_some_and(|wire| wire.zstd) {
                             codec.encoder = Encoder::new().ok();
@@ -833,6 +835,23 @@ mod tests {
                 ClientMessage::ListModels { id: 8 }
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_host_that_prepares_threads_hears_that_the_user_writes_to_one() {
+        let prepare = ClientMessage::PrepareThread { id: 7, thread_id: "t".into(), project_id: None, tools: vec![] };
+        let next = ClientMessage::ListModels { id: 8 };
+        for prepares in [false, true] {
+            let sent_on_connect = 3;
+            let wire = Wire { prepares, ..Default::default() };
+            let (url, asked) = host(hello(Some(wire)), sent_on_connect + 1 + usize::from(prepares)).await;
+            let (mut ui, tx) = start("host", url, None);
+            while status(&mut ui).await.0 != HostStatus::Connected {}
+            tx.send(prepare.clone()).unwrap();
+            tx.send(next.clone()).unwrap();
+            let expected = if prepares { vec![prepare.clone(), next.clone()] } else { vec![next.clone()] };
+            assert_eq!(asked.await.unwrap()[sent_on_connect..], expected);
+        }
     }
 
     #[tokio::test]

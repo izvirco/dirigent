@@ -165,6 +165,13 @@ impl Servers {
         let _ = tokio::time::timeout(limit, future::join_all(waiting)).await;
     }
 
+    /// Try the servers that didn't connect again before the next request.
+    pub fn forget_failures(&self) {
+        for entry in self.inner.servers.lock().unwrap().values_mut() {
+            entry.attempt.take_if(|attempt| matches!(attempt.peek(), Some(Err(_))));
+        }
+    }
+
     /// Why each server a request declares (`direct_only` as `ready` takes it) didn't
     /// connect: what the model is told of the tools it doesn't have.
     pub fn unconnected(&self, direct_only: bool) -> Vec<String> {

@@ -28,6 +28,9 @@ pub struct Wire {
     /// The client fetches threads ahead, and the host that says so back sends them in pieces
     /// (`ClientMessage::GetThread`'s `piece`).
     pub pieces: bool,
+    /// The client says when the user writes to a thread, and the host that says so back takes
+    /// that (`ClientMessage::PrepareThread`).
+    pub prepares: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

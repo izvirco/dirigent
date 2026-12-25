@@ -266,6 +266,7 @@ impl Service {
             | ClientMessage::ListThreads { id, .. }
             | ClientMessage::GetThread { id, .. }
             | ClientMessage::LeaveThread { id }
+            | ClientMessage::PrepareThread { id, .. }
             | ClientMessage::CreateThread { id, .. }
             | ClientMessage::MoveToWorkspace { id, .. }
             | ClientMessage::RemoveWorkspace { id, .. }
@@ -382,6 +383,16 @@ impl Service {
                 ServerMessage::StoredThread { reply_to: id, thread_id, entries, after, sizes }
             }
             ClientMessage::LeaveThread { id } => ServerMessage::Ok { reply_to: id },
+            ClientMessage::PrepareThread { id, thread_id, project_id, tools } => {
+                let this = self.clone();
+                tokio::spawn(async move {
+                    match this.load_before_its_message(&thread_id, project_id.as_deref()).await {
+                        Ok(session) => session.prepare(&tools).await,
+                        Err(e) => debug!(thread = %thread_id, "not prepared: {e:#}"),
+                    }
+                });
+                ServerMessage::Ok { reply_to: id }
+            }
             ClientMessage::CreateThread {
                 id,
                 thread_id,
@@ -415,6 +426,9 @@ impl Service {
                     if let Some(p) = local_parent {
                         storage.set_tools(&thread_id, &storage.thread_tools(p)?)?;
                         storage.set_report(&thread_id, report, notify)?;
+                    }
+                    if workspace {
+                        self.agent.unload(&thread_id);
                     }
                     if let Some(p) = &prompt {
                         storage.set_prompted(&thread_id, p.model.as_deref(), p.effort.as_deref(), now())?;
@@ -639,7 +653,7 @@ impl Service {
             }
             ClientMessage::Abort { id, thread_id } => {
                 info!(thread = %thread_id, "abort");
-                match self.agent.session(&thread_id) {
+                match self.agent.session(&thread_id).filter(|session| session.busy()) {
                     Some(session) => {
                         session.abort();
                         self.storage.lock().unwrap().set_working(&thread_id, false)?;
@@ -1005,6 +1019,24 @@ impl Service {
         self.unload(thread_id);
         self.store_working(thread_id);
         Ok(())
+    }
+
+    async fn load_before_its_message(&self, thread_id: &str, project_id: Option<&str>) -> Result<Arc<Session>> {
+        {
+            // Held until the session is there: a `CreateThread` that puts the thread in a
+            // workspace unloads it, and does so only after this.
+            let storage = self.storage.lock().unwrap();
+            if storage.thread_cwd(thread_id)?.is_none() {
+                let id = new_thread_id(Some(thread_id.to_owned()))?;
+                let project = project_id.ok_or_else(|| anyhow!("no such thread"))?;
+                let cwd = storage.project_path(project)?.ok_or_else(|| anyhow!("no such project"))?;
+                info!(thread = %thread_id, project = %project, "session loaded for a thread to come");
+                return Ok(self.agent.load(Thread { id, cwd, ..Thread::default() }));
+            }
+        }
+        anyhow::ensure!(!self.starting(thread_id), "it is starting");
+        self.takes_messages(thread_id)?;
+        self.ensure_loaded(thread_id).await
     }
 
     async fn ensure_loaded(&self, thread_id: &str) -> Result<Arc<Session>> {
@@ -1445,6 +1477,51 @@ mod tests {
             loading.await.unwrap().unwrap();
             let works_in = svc.agent.session("t").map(|session| session.env.cwd.clone());
             assert!(works_in.is_none_or(|cwd| cwd == Path::new(&new)), "moved after {wait_ms} ms");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_thread_loaded_before_it_exists_works_where_it_is_then_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let [project, workspace] = ["project", "workspace"].map(|name| dir.path().join(name).to_string_lossy().into_owned());
+        [&project, &workspace].iter().for_each(|path| std::fs::create_dir(path).unwrap());
+        let storage = open_storage(&dir.path().join("data")).unwrap();
+        storage.get_or_add_project("p", &project, None, 1).unwrap();
+        let svc = Service::new(AgentDirs { config: dir.path().join("config"), data: dir.path().join("data") }, storage).unwrap();
+        let works_in = |session: Arc<Session>| session.env.cwd.to_string_lossy().into_owned();
+        let t = "01a182e2-9989-7681-9439-c15c752508f6";
+        assert!(svc.load_before_its_message(t, None).await.is_err());
+        assert!(svc.load_before_its_message("not an id", Some("p")).await.is_err());
+
+        let early = svc.load_before_its_message(t, Some("p")).await.unwrap();
+        assert_eq!(works_in(early.clone()), project);
+        svc.storage.lock().unwrap().create_thread(t, "p", &project, None, None, 1).unwrap();
+        assert!(Arc::ptr_eq(&early, &svc.ensure_loaded(t).await.unwrap()), "its message finds the session there");
+
+        svc.relocate(t, &workspace, Some(&workspace), "moved").unwrap();
+        assert_eq!(works_in(svc.load_before_its_message(t, Some("p")).await.unwrap()), workspace);
+
+        svc.unload(t);
+        svc.starting.lock().unwrap().insert(t.into(), Starting::MakingWorkspace);
+        assert!(svc.load_before_its_message(t, Some("p")).await.is_err(), "its workspace is still being made");
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_waits_to_be_resumed_is_stopped_with_or_without_a_session() {
+        for typed_into in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().to_string_lossy().into_owned();
+            let storage = open_storage(&dir.path().join("data")).unwrap();
+            storage.get_or_add_project("p", &cwd, None, 1).unwrap();
+            storage.create_thread("t", "p", &cwd, None, None, 1).unwrap();
+            let svc = Service::new(AgentDirs { config: dir.path().join("config"), data: dir.path().join("data") }, storage).unwrap();
+            svc.live.begin_run("t");
+            if typed_into {
+                svc.load_before_its_message("t", None).await.unwrap();
+            }
+            let conn = Conn { id: 1, out: tokio::sync::mpsc::unbounded_channel().0, reading: Default::default(), open: Default::default() };
+            svc.handle(ClientMessage::Abort { id: 1, thread_id: "t".into() }, &conn).await;
+            assert!(svc.live.running_since("t").is_none(), "still shown as working, typed into: {typed_into}");
         }
     }
 

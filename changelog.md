@@ -11,6 +11,7 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 - Images load as you scroll to them ([#307])
 - Threads open at once, however long they are ([#314])
 - Threads open as you press the mouse button, not as you let go ([#316])
+- A thread gets ready on its host while you type, so the agent starts at once ([#318])
 - A dead connection to a remote host is replaced within seconds, after sleep too ([#313])
 - Threads you missed on a remote host load in the background, so they open without a wait ([#313])
 - In a project with a `flake.nix`, the model answers without waiting for the dev shell ([#311])
@@ -74,6 +75,7 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 [#314]: https://forge.sebba.dev/izvir/dirigent/changes/314
 [#316]: https://forge.sebba.dev/izvir/dirigent/changes/316
 [#317]: https://forge.sebba.dev/izvir/dirigent/changes/317
+[#318]: https://forge.sebba.dev/izvir/dirigent/changes/318
 [#320]: https://forge.sebba.dev/izvir/dirigent/changes/320
 
 ## 0.0.12
