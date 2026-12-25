@@ -356,21 +356,22 @@ impl Session {
     }
 
     pub(crate) async fn spawn(&self, command: &str, timeout: Option<Duration>, cancel: &CancellationToken) -> Result<Arc<Job>> {
-        let shell = async {
+        let ready = async {
             if !*self.shell_ready.borrow() {
                 let _awaits = AwaitsShell::new(self);
                 let _ = self.shell_ready.subscribe().wait_for(|ready| *ready).await;
             }
+            crate::desktop::newer_than_ours().await
         };
-        tokio::select! {
+        let desktop = tokio::select! {
             biased;
             _ = cancel.cancelled() => bail!("Command aborted"),
-            _ = shell => {}
-        }
+            desktop = ready => desktop,
+        };
         if let Some(e) = self.shell_failed.lock().unwrap().take() {
             self.warn(format!("nix develop failed: {e}"));
         }
-        self.jobs.spawn(&self.env, command, &self.env.cwd, timeout)
+        self.jobs.spawn(&self.env, desktop.as_ref(), command, &self.env.cwd, timeout)
     }
 
     pub(crate) fn append(&self, state: &mut State, body: Body) -> Entry {

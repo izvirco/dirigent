@@ -5,6 +5,7 @@ use super::oauth::Auth;
 use super::stdio::Stdio;
 use crate::codemode::Namespace;
 use crate::config::{Config, Dirs};
+use crate::desktop::DesktopEnv;
 use crate::tool::{Call, Content, Tool, ToolOutput, ToolSpec};
 use async_trait::async_trait;
 use base64::Engine;
@@ -339,6 +340,7 @@ pub(crate) struct Connection {
     pub auth: Option<Arc<Auth>>,
     with: Added,
     live: Mutex<Live>,
+    started_on: Mutex<Option<DesktopEnv>>,
     opening: tokio::sync::Mutex<()>,
     shutdown: CancellationToken,
 }
@@ -358,7 +360,7 @@ impl Connection {
             Reach::Http(url) if server.uses_oauth() => Some(Arc::new(Auth::new(dirs, name, url, server.oauth.as_ref()))),
             _ => None,
         };
-        let (live, opening) = Default::default();
+        let (live, started_on, opening) = Default::default();
         Arc::new(Self {
             name: name.to_owned(),
             server,
@@ -367,6 +369,7 @@ impl Connection {
             auth,
             with,
             live,
+            started_on,
             opening,
             shutdown: CancellationToken::new(),
         })
@@ -500,7 +503,9 @@ impl Connection {
                 let args: Vec<String> = self.server.args.iter().map(|arg| expand_home(arg)).collect();
                 let cwd = self.server.cwd.as_ref().map_or(self.cwd.clone(), |cwd| self.cwd.join(expand_home(cwd)));
                 let env = resolved(&self.server.env, "env").await?;
-                let (stdio, incoming) = Stdio::spawn(&expand_home(command), &args, &env, &cwd, !self.with.leave_started)?;
+                let desktop = crate::desktop::newer_than_ours().await;
+                let (stdio, incoming) = Stdio::spawn(&expand_home(command), &args, desktop.as_ref(), &env, &cwd, !self.with.leave_started)?;
+                *self.started_on.lock().unwrap() = desktop;
                 Ok((Box::new(stdio), incoming))
             }
         }
@@ -519,7 +524,21 @@ impl Connection {
         }
     }
 
+    async fn stop_if_on_an_earlier_desktop(&self) {
+        let has_its_own_display = self.server.env.contains_key("WAYLAND_DISPLAY");
+        if !matches!(self.reach, Reach::Stdio(_)) || has_its_own_display || self.current().is_none() {
+            return;
+        }
+        let Some(desktop) = crate::desktop::newer_than_ours().await else { return };
+        let on_an_earlier_one = self.started_on.lock().unwrap().as_ref() != Some(&desktop);
+        let client = self.live.lock().unwrap().client.take_if(|_| on_an_earlier_one);
+        if let Some(client) = client {
+            client.close().await;
+        }
+    }
+
     async fn call(self: &Arc<Self>, tool: &str, input: Value, call: &Call) -> Result<Value, Error> {
+        self.stop_if_on_an_earlier_desktop().await;
         let mut again = false;
         loop {
             let client = self.client().await?;

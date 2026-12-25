@@ -1,4 +1,5 @@
 use super::client::{Error, MAX_MESSAGE_BYTES, Transport};
+use crate::desktop::DesktopEnv;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -29,12 +30,16 @@ impl Stdio {
     pub(crate) fn spawn(
         command: &str,
         args: &[String],
+        desktop: Option<&DesktopEnv>,
         env: &BTreeMap<String, String>,
         cwd: &Path,
         group: bool,
     ) -> Result<(Self, mpsc::UnboundedReceiver<Value>), Error> {
         let run = |program: &str| {
             let mut run = Command::new(program);
+            if let Some(desktop) = desktop {
+                desktop.lead(&mut run);
+            }
             run.args(args).envs(env).current_dir(cwd).stdin(Pipe::piped()).stdout(Pipe::piped()).stderr(Pipe::piped()).kill_on_drop(true);
             #[cfg(unix)]
             run.process_group(0);
