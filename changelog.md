@@ -30,6 +30,8 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 - Fixed: with a `flake.nix`, a thread an agent started stayed empty until its dev shell was ready ([#294])
 - Fixed: the work log went blank after a reply without tool calls, and got stuck after a compaction ([#296])
 - Fixed: editing or forking a message could drop its image ([#307])
+- Fixed: a half-written or mislabelled image broke an agent's thread for good ([#320])
+- Fixed: an agent now hears why its sub-agent failed ([#320])
 
 [#267]: https://forge.sebba.dev/izvir/dirigent/changes/267
 [#271]: https://forge.sebba.dev/izvir/dirigent/changes/271
@@ -58,6 +60,7 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 [#305]: https://forge.sebba.dev/izvir/dirigent/changes/305
 [#306]: https://forge.sebba.dev/izvir/dirigent/changes/306
 [#307]: https://forge.sebba.dev/izvir/dirigent/changes/307
+[#320]: https://forge.sebba.dev/izvir/dirigent/changes/320
 
 ## 0.0.12
 

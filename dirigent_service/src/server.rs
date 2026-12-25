@@ -378,7 +378,9 @@ async fn connection(socket: WebSocket, svc: Arc<Service>, wire: Wire, peer: Sock
 mod tests {
     use super::*;
     use crate::storage::Storage;
-    use dirigent_protocol::transcript::Event;
+    use dirigent_protocol::Notify;
+    use dirigent_protocol::transcript::{Body, Entry, Event, Notice};
+    use serde_json::json;
     use tokio_tungstenite::tungstenite;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
@@ -580,6 +582,50 @@ mod tests {
                 return;
             }
         }
+    }
+
+    async fn told_of_a_failed_run_after_a_reply(asks: Option<&str>) -> Notice {
+        let host = host(&["root"]).await;
+        let answered = json!({
+            "type": "assistant", "content": [{"type": "text", "text": "The tests run, I will look at them."}],
+            "model": "m", "provider": "anthropic", "api": "anthropic", "effort": null, "usage": {}, "stop": "end", "error": null,
+            "duration_ms": 1,
+        });
+        {
+            let storage = host.svc.storage.lock().unwrap();
+            storage.create_thread("kid", "p", host._dirs.path().to_str().unwrap(), Some("root"), Some("Review"), 1).unwrap();
+            for id in ["root", "kid"] {
+                storage.set_model(id, Some("m"), None).unwrap();
+            }
+            let entry = Entry { seq: 0, id: "a".into(), parent_id: None, at: 1, body: serde_json::from_value(answered).unwrap() };
+            storage.append_entry("kid", entry, 1).unwrap();
+            if let Some(question) = asks {
+                let ask = serde_json::from_value(json!({"id": "q", "questions": [{"text": question}]})).unwrap();
+                storage.add_ask("kid", &ask, 1).unwrap();
+            }
+        }
+        host.svc.notify_thread("kid", Notice::Info { text: "the tests ended".into() }, Notify::Asap).await.unwrap();
+        let told = async {
+            loop {
+                let entries = host.svc.storage.lock().unwrap().get_thread("root").unwrap().unwrap();
+                let notice = entries.into_iter().find_map(|e| if let Body::Notice(notice) = e.body { Some(notice) } else { None });
+                if let Some(notice) = notice {
+                    return notice;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), told).await.expect("the parent was told nothing")
+    }
+
+    #[tokio::test]
+    async fn a_parent_is_told_why_its_sub_agent_failed() {
+        let Notice::Child { text, asking, failed, .. } = told_of_a_failed_run_after_a_reply(None).await else { panic!("not of its child") };
+        assert!(failed && !asking && text.contains("No model proxy is set up"), "{text}");
+
+        let told = told_of_a_failed_run_after_a_reply(Some("Which db?")).await;
+        let Notice::Child { text, asking, .. } = told else { panic!("not of its child") };
+        assert!(asking && text.contains("Which db?") && text.contains("No model proxy is set up"), "{text}");
     }
 
     #[tokio::test]

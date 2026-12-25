@@ -139,7 +139,7 @@ fn read(input: &ReadInput, cwd: &Path) -> Result<ToolOutput> {
     file.by_ref().take(4100).read_to_end(&mut head)?;
     if let Some(mime) = images::sniff(&head) {
         file.read_to_end(&mut head)?;
-        return Ok(match images::process(&head, mime) {
+        return Ok(match images::process(&head) {
             Ok(image) => {
                 let note = std::iter::once(format!("Read image file [{mime}]")).chain(image.notes).collect::<Vec<_>>().join("\n");
                 ToolOutput {
