@@ -3,6 +3,7 @@ pub mod config;
 mod context;
 pub mod mcp;
 pub mod oom;
+pub mod picture;
 mod prompt;
 pub mod proxy;
 mod run;

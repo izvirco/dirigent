@@ -1,7 +1,8 @@
 //! A screenshot of a big screen is tens of MB as a PNG: more than a request can carry, and
 //! more than models take (Anthropic scales anything past ~1568 px on the long edge down and rejects images over 5 MB).
 
-use image::{DynamicImage, ImageDecoder, ImageReader, imageops::FilterType};
+use dirigent_service::images::{fit as fit_within, jpeg};
+use image::{DynamicImage, ImageDecoder, ImageReader};
 use std::io::Cursor;
 
 pub const MAX_EDGE: u32 = 1568;
@@ -30,17 +31,13 @@ fn shrink(bytes: &[u8]) -> Option<(gpui::ImageFormat, Vec<u8>)> {
     let orientation = decoder.orientation().ok()?;
     let mut img = DynamicImage::from_decoder(decoder).ok()?;
     img.apply_orientation(orientation);
-    if img.width().max(img.height()) > MAX_EDGE {
-        img = img.resize(MAX_EDGE, MAX_EDGE, FilterType::Lanczos3);
-    }
+    let img = fit_within(img, MAX_EDGE);
     let mut png = Vec::new();
     img.write_to(Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
     if png.len() <= MAX_BYTES {
         return Some((gpui::ImageFormat::Png, png));
     }
-    let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY).encode_image(&img.into_rgb8()).ok()?;
-    Some((gpui::ImageFormat::Jpeg, jpeg))
+    Some((gpui::ImageFormat::Jpeg, jpeg(&img, JPEG_QUALITY)?))
 }
 
 #[cfg(test)]

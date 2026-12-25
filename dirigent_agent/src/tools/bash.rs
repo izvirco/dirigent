@@ -14,7 +14,8 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-const START_GRACE: Duration = Duration::from_secs(2);
+const START_GRACE: Duration = Duration::from_millis(250);
+const START_GRACE_WHEN_NOBODY_HEARS_OF_ITS_END: Duration = Duration::from_secs(2);
 const BASH_GRACE: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
 const MAX_TIMEOUT_S: f64 = 2_147_483.647;
 const SCRIPT_OUTPUT_BYTES: u64 = 1024 * 1024;
@@ -381,13 +382,14 @@ impl Tool for AsyncBash {
 async fn start(session: &Arc<Session>, command: &str, tell: Tell, timeout: Option<Duration>, cancel: &CancellationToken) -> Result<String> {
     let _may_leave_work = Counted::new(&session.may_leave_work);
     let job = session.spawn(command, timeout, cancel).await?;
+    let grace = if tell == Tell::Never { START_GRACE_WHEN_NOBODY_HEARS_OF_ITS_END } else { START_GRACE };
     tokio::select! {
         _ = job.exited() => {}
         _ = cancel.cancelled() => {
             job.kill();
             job.exited().await;
         }
-        _ = tokio::time::sleep(START_GRACE) => {}
+        _ = tokio::time::sleep(grace) => {}
     }
     if job.exit().is_some() {
         session.jobs.forget(&job);
@@ -655,6 +657,21 @@ mod tests {
         let limited = start(json!({"command": "sleep 30", "notify": "never", "timeout": 60})).await.unwrap().as_text();
         assert!(limited.contains("Its timeout stops it 60s after its start"), "{limited}");
         session.jobs.kill_now();
+    }
+
+    #[tokio::test]
+    async fn a_job_holds_the_model_up_only_when_it_would_not_hear_of_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, session) = session(dir.path(), Script::new(vec![]));
+        let start = |notify: &str| {
+            let tool = AsyncBash::new(Arc::downgrade(&session));
+            let input = json!({"command": "sleep 1; exit 3", "notify": notify, "timeout": 60});
+            async move { tool.call(input, &Call { id: "c".into(), cancel: CancellationToken::new(), script: false }).await }
+        };
+        let told_later = start("asap").await.unwrap().as_text();
+        assert!(told_later.contains(" started: "), "{told_later}");
+        let told_now = start("never").await.unwrap().as_text();
+        assert!(told_now.contains(" failed with exit 3 after "), "{told_now}");
     }
 
     #[tokio::test]

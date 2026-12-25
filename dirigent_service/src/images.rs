@@ -1,3 +1,4 @@
+pub use dirigent_agent::picture::{fit, jpeg};
 use image::ImageDecoder;
 use image::metadata::Orientation::{Rotate90, Rotate90FlipH, Rotate270, Rotate270FlipH};
 
