@@ -14,11 +14,12 @@ use crate::projects::{self, HostState, Links, Threads};
 use crate::proxy;
 use crate::select::{Doc, OpenAppLink, Selection};
 use crate::theme::{self, Status, text, u};
+use crate::transcripts::{self, ENTRIES_AT_ONCE, Transcript, known_already, timeline_of};
 use crate::view::{self, Echo, Item, Streaming, Timeline};
 use crate::{account, leaderboard, lists, menu, onboarding, ruler, sidebar, thread, titlebar, usage};
 use crate::{changelog, config, hosts, images, instance, link_menu, notifications, perf, settings, toasts, update, visual};
 use base64::Engine;
-use dirigent_protocol::transcript::{Body, Entry, Event, Notice, text_of};
+use dirigent_protocol::transcript::{Body, Entry, Event};
 use dirigent_protocol::{
     Ask, ClientMessage, EntryRef, FirstPrompt, ForkedFrom, ImageAttachment, ModelInfo, PromptMode, ServerMessage, Setup, ThreadSummary,
     TitleGen, Vcs, prompt_title,
@@ -109,6 +110,7 @@ pub struct OpenThread {
     pub asks: Vec<AskForm>,
     pub ask_h: Pixels,
     pub panel: Panel,
+    pub loading: Option<transcripts::Loading>,
     pub fetching: Option<Fetch>,
     pub editing: Option<Editing>,
     pub rewound: Option<Rewound>,
@@ -130,11 +132,6 @@ pub struct Rewound {
     images: Vec<Attachment>,
 }
 
-fn timeline_of(entries: &[Entry]) -> Timeline {
-    let branch = entries.last().map(|last| dirigent_protocol::transcript::branch(entries, &last.id)).unwrap_or_default();
-    Timeline::from_entries(branch)
-}
-
 #[derive(Default)]
 struct LogMemory {
     tops: HashMap<usize, ListOffset>,
@@ -149,16 +146,14 @@ fn transcript_list() -> ListState {
 }
 
 impl OpenThread {
-    fn new(host: &str, id: &str, entries: Vec<Entry>, list: ListState) -> Self {
-        let timeline = timeline_of(&entries);
-        let grew_while_scrolled_up = !list.is_following_tail() && list.item_count() < timeline.items.len() + 1;
+    fn new(host: &str, id: &str, Transcript { entries, timeline }: Transcript, list: ListState) -> Self {
         let mut t = Self {
             host: host.to_owned(),
             id: id.to_owned(),
             entries,
             timeline,
             streaming: Streaming::default(),
-            list,
+            list: transcript_list(),
             expanded: HashSet::new(),
             log: None,
             log_list: ListState::new(0, ListAlignment::Top, px(300.)),
@@ -167,10 +162,11 @@ impl OpenThread {
             ruler: Default::default(),
             stats_hover: false,
             center_on: None,
-            new_output: grew_while_scrolled_up,
+            new_output: false,
             asks: vec![],
             ask_h: px(0.),
             panel: Panel::Auto,
+            loading: None,
             fetching: None,
             editing: None,
             rewound: None,
@@ -178,8 +174,19 @@ impl OpenThread {
             screen: None,
             visuals: Default::default(),
         };
-        t.reset_keeping_scroll();
+        t.scroll_as(list);
         t
+    }
+
+    fn scroll_as(&mut self, list: ListState) {
+        let grew_while_scrolled_up = !list.is_following_tail() && list.item_count() < self.timeline.items.len() + 1;
+        self.new_output |= grew_while_scrolled_up;
+        self.list = list;
+        self.reset_keeping_scroll();
+    }
+
+    fn show_nothing_until_whole(&mut self) {
+        self.list.reset(0);
     }
 
     fn reset_keeping_scroll(&mut self) {
@@ -194,13 +201,56 @@ impl OpenThread {
         self.timeline.entry_id(ix).is_some_and(|id| self.pins.contains(id))
     }
 
-    fn fold(&mut self, entry: Entry) -> Option<usize> {
-        match &entry.body {
-            Body::Assistant(_) => self.streaming.steps.clear(),
-            Body::User { content } if self.timeline.open_work().is_none() => self.streaming.confirm_prompt(&text_of(content)),
-            Body::Notice(Notice::Answer { ask_id, .. }) => self.streaming.confirm_answer(ask_id),
-            _ => {}
+    pub fn shows_whole_thread(&self) -> bool {
+        self.loading.is_none() && self.rewound.is_none()
+    }
+
+    pub fn take_transcript(&mut self) -> Transcript {
+        Transcript { entries: std::mem::take(&mut self.entries), timeline: std::mem::take(&mut self.timeline) }
+    }
+
+    fn show_whole(&mut self, whole: Transcript) -> Transcript {
+        let held = self.entries.last().map(|e| e.seq);
+        let loaded = whole.entries.last().map(|e| e.seq);
+        let came_since = self.entries.split_off(self.entries.partition_point(|e| Some(e.seq) <= loaded));
+        let top = (!self.list.is_following_tail()).then(|| self.list.logical_scroll_top());
+        let before = self.take_transcript();
+        (self.entries, self.timeline) = (whole.entries, whole.timeline);
+        for entry in &self.entries[self.entries.partition_point(|e| Some(e.seq) <= held)..] {
+            self.streaming.confirm(entry, || self.timeline.has_item_of(&entry.id));
         }
+        for entry in came_since {
+            self.push(entry);
+        }
+        self.list.reset(self.timeline.items.len() + 1);
+        if let Some(top) = top {
+            let item_ix = self.item_of(&before.timeline, top.item_ix).unwrap_or(self.timeline.items.len());
+            self.list.scroll_to(ListOffset { item_ix, ..top });
+        }
+        before
+    }
+
+    fn item_of(&self, shown_before: &Timeline, ix: usize) -> Option<usize> {
+        let id = shown_before.entry_id(ix)?;
+        let later_of_its_entry = (ix + 1..shown_before.items.len()).take_while(|&i| shown_before.entry_id(i) == Some(id)).count();
+        Some(self.item_at(id)?.saturating_sub(later_of_its_entry))
+    }
+
+    fn show_what_is_held(&mut self) {
+        if self.list.item_count() == 0 && self.loading.is_none() {
+            self.reset_keeping_scroll();
+        }
+    }
+
+    fn fold(&mut self, entry: Entry) -> Option<usize> {
+        if matches!(entry.body, Body::Assistant(_)) {
+            self.streaming.steps.clear();
+        }
+        self.streaming.confirm(&entry, || self.timeline.open_work().is_none());
+        self.push(entry)
+    }
+
+    fn push(&mut self, entry: Entry) -> Option<usize> {
         let branched = self.entries.last().is_some_and(|last| entry.parent_id.as_deref() != Some(last.id.as_str()));
         self.entries.push(entry);
         if branched {
@@ -473,6 +523,7 @@ pub struct Dirigent {
     logs: HashMap<String, LogMemory>,
     last_queue: HashMap<(String, String), Event>,
     scrolls: HashMap<String, ListState>,
+    pub transcripts: transcripts::State,
     resizing: Option<Resize>,
     pub composer: Entity<TextInput>,
     pub path_input: Entity<TextInput>,
@@ -524,7 +575,7 @@ pub struct Dirigent {
     vcs_asked: HashSet<(String, String)>,
     pub updater: update::State,
     open_folder: Option<OpenFolder>,
-    net: Net,
+    pub(crate) net: Net,
     pub(crate) cache: Arc<Mutex<Cache>>,
     next_id: u64,
     focus_handle: FocusHandle,
@@ -562,6 +613,7 @@ impl Dirigent {
         };
         let forge = account::State::new();
         let leaderboard = leaderboard::State::new(&cache);
+        let transcripts = transcripts::State::new(&cache).expect("open the cache to read");
         drop(cache);
 
         cx.spawn(async move |this, cx| {
@@ -662,6 +714,7 @@ impl Dirigent {
             logs: HashMap::new(),
             last_queue: HashMap::new(),
             scrolls: HashMap::new(),
+            transcripts,
             resizing: None,
             composer,
             path_input,
@@ -826,6 +879,10 @@ impl Dirigent {
             Pane::Thread(t) => Some(t),
             _ => None,
         }
+    }
+
+    pub fn is_open(&self, host: &str, id: &str) -> bool {
+        self.open().is_some_and(|t| t.host == host && t.id == id)
     }
 
     pub fn summary(&self, host: &str, id: &str) -> Option<&ThreadSummary> {
@@ -1090,6 +1147,7 @@ impl Dirigent {
                         self.drop_screen(cx);
                         if let Pane::Thread(t) = &mut self.pane {
                             t.asks.iter_mut().for_each(|f| f.sent = false);
+                            t.show_what_is_held();
                         }
                     }
                 }
@@ -1163,7 +1221,10 @@ impl Dirigent {
     }
 
     fn on_server_message(&mut self, host: String, msg: ServerMessage, cx: &mut Context<Self>) {
-        let redraws_itself = matches!(msg, ServerMessage::Entry { .. } | ServerMessage::Event { .. });
+        let redraws_itself = matches!(
+            msg,
+            ServerMessage::Entry { .. } | ServerMessage::Event { .. } | ServerMessage::Thread { .. } | ServerMessage::VcsStatus { .. }
+        );
         if !redraws_itself {
             cx.notify();
         }
@@ -1293,37 +1354,12 @@ impl Dirigent {
             }
             ServerMessage::Thread { reply_to, thread_id, entries, after, sizes } => {
                 self.blobs.learn_sizes(sizes);
-                if let Pane::Thread(t) = &mut self.pane
-                    && t.host == host
-                    && t.id == thread_id
-                {
-                    let held = t.fetching.take_if(|f| f.request == reply_to).and_then(|f| f.last_held);
-                    let up_to_date = after.is_some() && held == after && entries.is_empty();
-                    if !up_to_date {
-                        let end = entries.last().map(|e| e.seq).or(after);
-                        let stale = held.filter(|held| end.is_none_or(|end| *held > end));
-                        if let Some(to) = stale
-                            && let Err(e) = self.cache.lock().unwrap().remove_entries(&host, &thread_id, end, to)
-                        {
-                            tracing::error!("cache: {e:#}");
-                        }
-                        let (kept, fresh) = merge_reply(after, entries, std::mem::take(&mut t.entries), stale);
-                        t.timeline = timeline_of(&kept);
-                        t.entries = kept;
-                        for e in fresh {
-                            t.fold(e);
-                        }
-                        t.reset_keeping_scroll();
+                match self.is_open(&host, &thread_id) {
+                    true => {
+                        self.take_history(reply_to, after, entries, cx);
+                        cx.notify();
                     }
-                    self.end_stale_edit(cx);
-                    let Pane::Thread(t) = &mut self.pane else { return };
-                    if let Some(ix) = t.jump_entry.take().and_then(|e| t.item_at(&e)) {
-                        self.jump_to(ix, cx);
-                    }
-                    if self.open().is_some_and(|t| t.log.is_some()) {
-                        self.show_latest_log();
-                    }
-                    self.load_unsized_images();
+                    false => self.keep_up(&host, &thread_id, after, entries, cx),
                 }
             }
             ServerMessage::Usage { reply_to, buckets } => {
@@ -1361,7 +1397,11 @@ impl Dirigent {
             ServerMessage::VcsStatus { path, vcs, dirty, branch, refs, .. } => {
                 let at = (host, path);
                 self.vcs_asked.remove(&at);
-                self.vcs.insert(at, VcsInfo { vcs, dirty, branch, refs });
+                let info = VcsInfo { vcs, dirty, branch, refs };
+                if self.vcs.get(&at) != Some(&info) {
+                    self.vcs.insert(at, info);
+                    cx.notify();
+                }
             }
             ServerMessage::Focus { thread_id } => self.show_thread(&host, &thread_id, cx),
             ServerMessage::Update { version, .. } => self.on_host_update(&host, version),
@@ -1404,6 +1444,11 @@ impl Dirigent {
                 if reply_to.is_some_and(|id| self.change_answered(&host, id)) {
                     self.request(&host, |id| ClientMessage::ListProjects { id });
                     self.request(&host, |id| ClientMessage::ListThreads { id, since: None, only: None });
+                }
+                if let Pane::Thread(t) = &mut self.pane
+                    && t.fetching.take_if(|f| Some(f.request) == reply_to).is_some()
+                {
+                    t.show_what_is_held();
                 }
                 if let Some(blob) = reply_to.and_then(|id| self.blobs.refused(&host, id)) {
                     tracing::info!(%host, %blob, "blob fetch failed: {message}");
@@ -1474,10 +1519,12 @@ impl Dirigent {
                 self.toast(format!("{host}: {message}"), cx)
             }
             ServerMessage::Entry { thread_id, entry, sizes } => {
-                if self.open().is_some_and(|t| t.host == host && t.id == thread_id) {
+                if self.is_open(&host, &thread_id) {
                     self.blobs.learn_sizes(sizes);
                     self.take_entry(entry, cx);
                     self.redraw_thread(cx);
+                } else {
+                    self.keep_up(&host, &thread_id, entry.seq.checked_sub(1), vec![entry], cx);
                 }
             }
             ServerMessage::Event { thread_id, event } => {
@@ -1516,6 +1563,91 @@ impl Dirigent {
                     self.redraw_thread(cx);
                 }
             }
+        }
+    }
+
+    fn take_history(&mut self, reply_to: u64, after: Option<u64>, mut entries: Vec<Entry>, cx: &mut Context<Self>) {
+        let Pane::Thread(t) = &mut self.pane else { return };
+        let (host, id) = (t.host.clone(), t.id.clone());
+        let held = t.fetching.take_if(|f| f.request == reply_to).and_then(|f| f.last_held);
+        let end = entries.last().map(|e| e.seq).or(after);
+        let stale = held.filter(|held| end.is_none_or(|end| *held > end));
+        if let Some(to) = stale
+            && let Err(e) = self.cache.lock().unwrap().remove_entries(&host, &id, end, to)
+        {
+            tracing::error!("cache: {e:#}");
+        }
+        let known = known_already(&t.entries, after, &entries).filter(|_| stale.is_none());
+        let takes_long = entries.len() - known.unwrap_or(0) > ENTRIES_AT_ONCE;
+        match known {
+            Some(known) if known == entries.len() => {}
+            Some(known) if !takes_long => {
+                for e in entries.split_off(known) {
+                    t.fold(e);
+                }
+                t.reset_keeping_scroll();
+            }
+            _ if takes_long || t.loading.is_some() => {
+                t.streaming.steps.clear();
+                if let Some(to) = stale {
+                    t.entries.retain(|e| Some(e.seq) <= end || e.seq > to);
+                }
+                self.stash_log();
+                let whole = after.is_none() && takes_long;
+                let mut loading = if whole { self.load_history(&host, &id, entries, cx) } else { self.reload(&host, &id, cx) };
+                if let Pane::Thread(t) = &mut self.pane {
+                    loading.then_fetch = t.loading.take().is_some_and(|l| l.then_fetch);
+                    t.loading = Some(loading);
+                }
+                return;
+            }
+            _ => {
+                let (kept, fresh) = merge_reply(after, entries, std::mem::take(&mut t.entries), stale);
+                t.timeline = timeline_of(&kept);
+                t.entries = kept;
+                for e in fresh {
+                    t.fold(e);
+                }
+                t.reset_keeping_scroll();
+            }
+        }
+        self.settle_history(cx);
+        self.load_unsized_images();
+    }
+
+    pub fn show_whole(&mut self, whole: Transcript, cx: &mut Context<Self>) {
+        let _span = perf::span("rest of thread");
+        let Pane::Thread(t) = &mut self.pane else { return };
+        let then_fetch = t.loading.take().is_some_and(|l| l.then_fetch);
+        let before = t.show_whole(whole);
+        match self.scrolls.get(&t.id).filter(|left| !left.is_following_tail()) {
+            Some(left) => t.scroll_as(left.clone()),
+            None => drop(self.scrolls.insert(t.id.clone(), t.list.clone())),
+        }
+        let log = self.logs.get(&t.id);
+        t.expanded = log.map(|m| m.expanded.clone()).unwrap_or_default();
+        t.new_output |= log.is_some_and(|m| m.new_output);
+        t.log = t.log.map(|_| thread::TAIL);
+        transcripts::drop_in_background(vec![before], cx);
+        self.selection.clear();
+        self.settle_history(cx);
+        match then_fetch {
+            true => self.fetch_open(),
+            false => self.load_unsized_images(),
+        }
+        self.redraw_thread(cx);
+    }
+
+    fn settle_history(&mut self, cx: &mut Context<Self>) {
+        self.end_stale_edit(cx);
+        let Pane::Thread(t) = &mut self.pane else { return };
+        t.show_what_is_held();
+        if let Some(ix) = t.jump_entry.as_deref().and_then(|e| t.item_at(e)) {
+            t.jump_entry = None;
+            self.jump_to(ix, cx);
+        }
+        if self.open().is_some_and(|t| t.log.is_some()) {
+            self.show_latest_log();
         }
     }
 
@@ -1581,10 +1713,16 @@ impl Dirigent {
             let stale = t.visuals.clear();
             self.drop_images(stale, cx);
         }
-        let left = self.open().map(|t| t.host.clone());
-        self.pane = pane;
-        if let Some(host) = left.filter(|host| self.open().is_none_or(|t| t.host != *host)) {
-            self.request(&host, |id| ClientMessage::LeaveThread { id });
+        if let Pane::Thread(mut left) = std::mem::replace(&mut self.pane, pane) {
+            if self.open().is_none_or(|t| t.host != left.host) {
+                self.request(&left.host, |id| ClientMessage::LeaveThread { id });
+            }
+            let (transcript, whole) = (left.take_transcript(), left.shows_whole_thread());
+            if whole && !self.is_open(&left.host, &left.id) && self.summary(&left.host, &left.id).is_some() {
+                self.keep_transcript(&left.host, &left.id, transcript, cx);
+            } else {
+                transcripts::drop_in_background(vec![transcript], cx);
+            }
         }
         self.hold_effort();
         if entering {
@@ -1661,19 +1799,31 @@ impl Dirigent {
     pub fn select_thread(&mut self, host: &str, id: &str, cx: &mut Context<Self>) {
         let _span = perf::span("open thread");
         self.stash_log();
-        let entries = self.cache.lock().unwrap().entries(host, id).unwrap_or_default();
+        let (transcript, loading) = self.open_transcript(host, id, cx);
         if let Some((m, e)) = self.summary(host, id).filter(|s| s.model.is_some()).map(|s| (s.model.clone(), s.effort.clone())) {
             self.model = m;
             self.effort = e;
         }
-        let list = self.scrolls.entry(id.to_owned()).or_insert_with(transcript_list).clone();
-        let mut thread = OpenThread::new(host, id, entries, list);
+        let left_at_its_end = self.scrolls.get(id).is_none_or(ListState::is_following_tail);
+        let list = match &loading {
+            None => self.scrolls.entry(id.to_owned()).or_insert_with(transcript_list).clone(),
+            Some(_) => transcript_list(),
+        };
+        let mut thread = OpenThread::new(host, id, transcript, list);
+        let held = thread.entries.last().map_or(0, |e| e.seq + 1);
+        let entries = self.summary(host, id).map_or(0, |s| s.entry_count);
+        let holds_no_recent_end = self.connected(host) && entries > held + ENTRIES_AT_ONCE as u64;
+        let nothing_worth_showing = if left_at_its_end { holds_no_recent_end } else { loading.is_some() };
+        if nothing_worth_showing {
+            thread.show_nothing_until_whole();
+        }
+        thread.loading = loading;
         if let Some(queue) =
             self.last_queue.get(&(host.to_owned(), id.to_owned())).filter(|_| self.summary(host, id).is_some_and(|s| s.running()))
         {
             thread.streaming.apply(queue);
         }
-        if let Some(m) = self.logs.get(id) {
+        if let Some(m) = self.logs.get(id).filter(|_| thread.loading.is_none()) {
             thread.expanded = m.expanded.clone();
             thread.new_output |= m.new_output;
         }
@@ -1696,7 +1846,12 @@ impl Dirigent {
     }
 
     fn fetch_open(&mut self) {
-        let Some(host) = self.open().map(|t| t.host.clone()) else { return };
+        let Pane::Thread(t) = &mut self.pane else { return };
+        if let Some(loading) = &mut t.loading {
+            loading.then_fetch = true;
+            return;
+        }
+        let host = t.host.clone();
         if !self.connected(&host) {
             return self.net.wake();
         }
@@ -2917,6 +3072,7 @@ impl Dirigent {
             if !wanted.contains_key(&name) {
                 self.links.retain(|(h, _), _| *h != name);
                 let _ = self.cache.lock().unwrap().remove_host(&name);
+                self.transcripts.forget(&name);
             }
         }
         self.close_spent_update_menu();
@@ -2935,6 +3091,7 @@ impl Dirigent {
             self.set_pane(Pane::Inbox, cx);
         }
         let moved = self.cache.lock().unwrap().rename_host(old, new);
+        [old, new].into_iter().for_each(|host| self.transcripts.forget(host));
         if let Err(e) = moved {
             self.toast(format!("{e:#}"), cx);
         }
@@ -4155,8 +4312,10 @@ impl Dirigent {
         self.select_thread(host, &from.thread_id, cx);
         let Pane::Thread(t) = &mut self.pane else { return };
         t.jump_entry = Some(from.entry_id.clone());
-        if let Some(ix) = t.item_at(&from.entry_id) {
-            self.jump_to(ix, cx);
+        match t.item_at(&from.entry_id) {
+            Some(ix) => self.jump_to(ix, cx),
+            None if t.loading.is_some() => t.show_nothing_until_whole(),
+            None => {}
         }
     }
 
@@ -4260,7 +4419,7 @@ impl Dirigent {
         self.stash_log();
         let Pane::Thread(t) = &mut self.pane else { return };
         t.log = Some(key);
-        let top = self.logs.get(&t.id).and_then(|m| m.tops.get(&key)).copied();
+        let top = self.logs.get(&t.id).filter(|_| t.loading.is_none()).and_then(|m| m.tops.get(&key)).copied();
         let n = thread::shown_work(self).map_or(0, |(w, _)| w.steps.len().max(1));
         let Pane::Thread(t) = &self.pane else { return };
         t.log_list.reset(n);
@@ -4272,6 +4431,9 @@ impl Dirigent {
 
     fn stash_log(&mut self) {
         let Pane::Thread(t) = &self.pane else { return };
+        if t.loading.is_some() {
+            return;
+        }
         let m = self.logs.entry(t.id.clone()).or_default();
         m.expanded = t.expanded.iter().filter(|(ix, _)| *ix != thread::TAIL).copied().collect();
         m.new_output = t.new_output;
@@ -4490,6 +4652,15 @@ fn drive_bench(app: gpui::WeakEntity<Dirigent>, window: &mut Window) {
                 } else {
                     cx.notify();
                 }
+            }),
+            (perf::Step::Open { nth }, _) => this.update(cx, |this, cx| {
+                let mut longest = this.all_threads();
+                longest.sort_by_key(|(_, t)| std::cmp::Reverse(t.entry_count));
+                let Some((host, thread)) = longest.get(nth % perf::BENCH_THREADS.min(longest.len()).max(1)) else { return };
+                let (host, id, name) = (host.to_string(), thread.id.clone(), format!("{} entries", thread.entry_count));
+                let start = Instant::now();
+                this.select_thread(&host, &id, cx);
+                perf.bench_opened(&name, start.elapsed());
             }),
             _ => this.update(cx, |_, cx| cx.notify()),
         }
@@ -4750,7 +4921,7 @@ mod tests {
 
     #[test]
     fn edits_branch_the_timeline() {
-        let mut t = OpenThread::new("h", "t", vec![], transcript_list());
+        let mut t = OpenThread::new("h", "t", Transcript::default(), transcript_list());
         let texts = |t: &OpenThread| {
             t.timeline
                 .items
@@ -4807,7 +4978,7 @@ mod tests {
         ];
         let (older_work, open_work, work_after) = (1, 4, 6);
         for (shown, moves_to) in [(Some(open_work), Some(work_after)), (Some(older_work), None), (None, None)] {
-            let mut t = OpenThread::new("h", "t", before.clone(), transcript_list());
+            let mut t = OpenThread::new("h", "t", before.clone().into(), transcript_list());
             assert_eq!(t.timeline.open_work(), Some(open_work));
             t.log = shown;
             assert_eq!(t.take(at(5, "c1", Some("r3"), compaction.clone())).1, None, "no work to move to yet");
@@ -4819,7 +4990,7 @@ mod tests {
     #[test]
     fn a_log_that_waits_for_a_reply_becomes_the_log_of_its_work() {
         let waiting = || {
-            let mut t = OpenThread::new("h", "t", vec![user(0, "u1", None, "hi")], transcript_list());
+            let mut t = OpenThread::new("h", "t", vec![user(0, "u1", None, "hi")].into(), transcript_list());
             t.log = Some(thread::TAIL);
             t
         };
@@ -4855,7 +5026,7 @@ mod tests {
             user(2, "u2", Some("r1"), "and?"),
             reply(3, "r2", Some("u2"), "that's all"),
         ];
-        let mut t = OpenThread::new("h", "t", entries[..2].to_vec(), transcript_list());
+        let mut t = OpenThread::new("h", "t", entries[..2].to_vec().into(), transcript_list());
         let top = |t: &OpenThread| {
             let top = t.list.logical_scroll_top();
             (top.item_ix, top.offset_in_item)
@@ -4875,6 +5046,81 @@ mod tests {
     }
 
     #[test]
+    fn the_rest_of_a_thread_comes_in_above_its_end() {
+        let turn = |n: u64| {
+            let (seq, user_id, reply_id) = (2 * n, format!("u{n}"), format!("r{n}"));
+            let before = n.checked_sub(1).map(|n| format!("r{n}"));
+            [user(seq, &user_id, before.as_deref(), &format!("q{n}")), reply(seq + 1, &reply_id, Some(&user_id), "a")]
+        };
+        let entries: Vec<Entry> = (0..5).flat_map(turn).collect();
+        let texts = |t: &OpenThread| {
+            let items = t.timeline.items.iter();
+            items.filter_map(|i| if let Item::User { text, .. } = i { Some(text.clone()) } else { None }).collect::<Vec<_>>()
+        };
+
+        let mut t = OpenThread::new("h", "t", entries[5..8].to_vec().into(), transcript_list());
+        t.list.scroll_to(ListOffset { item_ix: 1, offset_in_item: px(12.) });
+        entries[8..].iter().for_each(|e| assert!(t.take(e.clone()).0.is_some()));
+        t.list.splice(3..3, 2);
+        t.show_whole(entries[..7].to_vec().into());
+        assert_eq!(texts(&t), ["q0", "q1", "q2", "q3", "q4"], "what came while it loaded is still there");
+        assert_eq!(t.list.item_count(), 11);
+        let top = t.list.logical_scroll_top();
+        assert_eq!((t.timeline.entry_id(top.item_ix), top.offset_in_item), (Some("u3"), px(12.)));
+
+        let left_at = t.list.clone();
+        let mut t = OpenThread::new("h", "t", entries[5..8].to_vec().into(), transcript_list());
+        t.list.reset(0);
+        t.take(entries[8].clone());
+        t.list.splice(3..3, 1);
+        t.list.remeasure_items(4..5);
+        t.show_whole(entries.clone().into());
+        assert_eq!(t.list.item_count(), 11, "showed nothing until then");
+        t.scroll_as(left_at);
+        assert_eq!(t.timeline.entry_id(t.list.logical_scroll_top().item_ix), Some("u3"));
+
+        let mut t = OpenThread::new("h", "t", entries[5..8].to_vec().into(), transcript_list());
+        t.streaming.echo.push(Echo::sent("q4".into(), PromptMode::Prompt));
+        t.show_whole(entries.into());
+        assert!(t.streaming.echo.is_empty(), "the message itself is there");
+        assert!(t.list.is_following_tail());
+    }
+
+    #[test]
+    fn a_reply_that_streams_while_the_rest_loads_keeps_its_beginning() {
+        let mut t = OpenThread::new("h", "t", Transcript::default(), transcript_list());
+        for event in [Event::MessageStart, Event::Text { index: 0, delta: "one\n".into() }] {
+            t.streaming.apply(&event);
+        }
+        t.show_whole(vec![user(0, "u0", None, "q"), reply(1, "r0", Some("u0"), "a"), user(2, "u1", Some("r0"), "and?")].into());
+        t.streaming.apply(&Event::Text { index: 0, delta: "two\n".into() });
+        assert_eq!(t.streaming.steps, [view::Step::Text("one\ntwo\n".into())]);
+    }
+
+    #[test]
+    fn what_was_being_read_stays_though_the_end_began_inside_a_run() {
+        let mut calls = reply(1, "r0", Some("u0"), "");
+        if let Body::Assistant(a) = &mut calls.body {
+            a.content = vec![Block::ToolCall { id: "c".into(), name: "bash".into(), input: Default::default() }];
+            a.stop = Stop::ToolUse;
+        }
+        let entries = vec![
+            user(0, "u0", None, "q"),
+            calls,
+            user(2, "steer", Some("r0"), "this way"),
+            reply(3, "r1", Some("steer"), "done"),
+            user(4, "u1", Some("r1"), "and?"),
+            reply(5, "r2", Some("u1"), "that too"),
+        ];
+        let mut t = OpenThread::new("h", "t", entries[2..].to_vec().into(), transcript_list());
+        let reading = (0..t.timeline.items.len()).find(|&ix| t.timeline.entry_id(ix) == Some("u1")).unwrap();
+        t.list.scroll_to(ListOffset { item_ix: reading, offset_in_item: px(5.) });
+        t.show_whole(entries.into());
+        let top = t.list.logical_scroll_top();
+        assert_eq!((t.timeline.entry_id(top.item_ix), top.offset_in_item), (Some("u1"), px(5.)));
+    }
+
+    #[test]
     fn a_thread_opens_again_where_it_was_left() {
         let entries = vec![
             user(0, "u1", None, "hi"),
@@ -4887,16 +5133,16 @@ mod tests {
             (top.item_ix, top.offset_in_item)
         };
 
-        let left = OpenThread::new("h", "t", entries[..2].to_vec(), transcript_list());
+        let left = OpenThread::new("h", "t", entries[..2].to_vec().into(), transcript_list());
         left.list.scroll_to(ListOffset { item_ix: 1, offset_in_item: px(12.) });
-        let t = OpenThread::new("h", "t", entries.clone(), left.list.clone());
+        let t = OpenThread::new("h", "t", entries.clone().into(), left.list.clone());
         assert_eq!(t.list.item_count(), 5);
         assert!(!t.list.is_following_tail());
         assert_eq!(top(&t), (1, px(12.)));
         assert!(t.new_output);
 
-        let left = OpenThread::new("h", "t", entries[..2].to_vec(), transcript_list());
-        let t = OpenThread::new("h", "t", entries, left.list.clone());
+        let left = OpenThread::new("h", "t", entries[..2].to_vec().into(), transcript_list());
+        let t = OpenThread::new("h", "t", entries.into(), left.list.clone());
         assert!(t.list.is_following_tail());
         assert!(!t.new_output);
     }

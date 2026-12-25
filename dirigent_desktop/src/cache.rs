@@ -5,9 +5,9 @@ use dirigent_protocol::release::VERSION;
 use dirigent_protocol::transcript::{Assistant, Body, Entry};
 use dirigent_protocol::{EntryRef, ImageSizes, ListPoint, ModelInfo, Project, ThreadSummary};
 use dirigent_service::images::upright_size;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS projects (
@@ -94,9 +94,58 @@ pub struct Cache {
     listed: HashMap<String, Listed>,
 }
 
+pub struct Reader {
+    conn: Connection,
+}
+
+pub struct History {
+    pub entries: Vec<Entry>,
+    pub whole: bool,
+}
+
+impl Reader {
+    pub fn open(path: &Path) -> Result<Self> {
+        Ok(Self { conn: Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)? })
+    }
+
+    pub fn history(&self, host: &str, thread_id: &str, last: Option<usize>) -> Result<History> {
+        history(&self.conn, host, thread_id, last)
+    }
+
+    pub fn image_size(&self, id: &str) -> Option<[u32; 2]> {
+        let mut stmt = self.conn.prepare_cached("SELECT width, height FROM blob_sizes WHERE id = ?1").ok()?;
+        stmt.query_row([id], |r| Ok([r.get(0)?, r.get(1)?])).optional().ok().flatten()
+    }
+}
+
+fn history(conn: &Connection, host: &str, thread_id: &str, last: Option<usize>) -> Result<History> {
+    let newest_first = "SELECT json FROM transcript WHERE host = ?1 AND thread_id = ?2 ORDER BY seq DESC LIMIT ?3";
+    let no_limit = -1;
+    let mut stmt = conn.prepare_cached(newest_first)?;
+    let mut rows = stmt.query(params![host, thread_id, last.map_or(no_limit, |n| n as i64)])?;
+    let (mut entries, mut read) = (vec![], 0);
+    while let Some(row) = rows.next()? {
+        read += 1;
+        entries.extend(serde_json::from_str::<Entry>(row.get_ref(0)?.as_str()?).ok());
+    }
+    entries.reverse();
+    Ok(History { entries, whole: last != Some(read) })
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Gap {
     pub after: Option<EntryRef>,
+}
+
+pub struct EntryRow {
+    seq: i64,
+    json: String,
+}
+
+impl EntryRow {
+    pub fn of(entry: &Entry) -> Result<Self> {
+        Ok(Self { seq: entry.seq as i64, json: serde_json::to_string(entry)? })
+    }
 }
 
 struct Listed {
@@ -123,6 +172,10 @@ impl Cache {
     #[cfg(test)]
     pub fn in_memory() -> Result<Self> {
         Self::init(Connection::open_in_memory()?)
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.conn.path().map(PathBuf::from).unwrap_or_default()
     }
 
     fn init(conn: Connection) -> Result<Self> {
@@ -347,12 +400,6 @@ impl Cache {
         Ok(())
     }
 
-    pub fn entries(&self, host: &str, thread_id: &str) -> Result<Vec<Entry>> {
-        let mut stmt = self.conn.prepare("SELECT json FROM transcript WHERE host = ?1 AND thread_id = ?2 ORDER BY seq")?;
-        let rows = stmt.query_map(params![host, thread_id], |r| r.get::<_, String>(0))?;
-        Ok(rows.filter_map(|r| r.ok()).filter_map(|s| serde_json::from_str(&s).ok()).collect())
-    }
-
     pub fn threads_behind(&self, host: &str) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT id FROM threads t WHERE host = ?1 AND archived = 0
@@ -394,18 +441,18 @@ impl Cache {
     /// Replaces the cached entries after `after` (from the first, without it) up to the last of
     /// `entries` with `entries`. Cached entries past that last one stay: they are pushes that
     /// arrived before the reply.
-    pub fn set_entries(&mut self, host: &str, thread_id: &str, after: Option<u64>, entries: &[Entry]) -> Result<()> {
-        let (after, end) = (after.map_or(-1, |s| s as i64), entries.last().map_or(-1, |e| e.seq as i64));
+    pub fn set_entries(&mut self, host: &str, thread_id: &str, after: Option<u64>, entries: &[EntryRow]) -> Result<()> {
+        let (after, end) = (after.map_or(-1, |s| s as i64), entries.last().map_or(-1, |e| e.seq));
         let tx = self.conn.transaction()?;
         tx.execute(
             "DELETE FROM transcript WHERE host = ?1 AND thread_id = ?2 AND seq > ?3 AND seq <= ?4",
             params![host, thread_id, after, end],
         )?;
-        for e in entries {
-            tx.execute(
-                "INSERT INTO transcript (host, thread_id, seq, json) VALUES (?1,?2,?3,?4)",
-                params![host, thread_id, e.seq as i64, serde_json::to_string(e)?],
-            )?;
+        {
+            let mut put = tx.prepare("INSERT INTO transcript (host, thread_id, seq, json) VALUES (?1,?2,?3,?4)")?;
+            for e in entries {
+                put.execute(params![host, thread_id, e.seq, e.json])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -435,11 +482,6 @@ impl Cache {
     pub fn put_blob(&self, id: &str, mime: &str, bytes: &[u8]) -> Result<()> {
         self.conn.execute("INSERT OR IGNORE INTO blobs (id, mime, bytes) VALUES (?1, ?2, ?3)", params![id, mime, bytes])?;
         self.put_image_sizes(&upright_size(bytes).map(|size| (id.to_owned(), size)).into_iter().collect())
-    }
-
-    pub fn image_size(&self, id: &str) -> Option<[u32; 2]> {
-        let mut stmt = self.conn.prepare_cached("SELECT width, height FROM blob_sizes WHERE id = ?1").ok()?;
-        stmt.query_row([id], |r| Ok([r.get(0)?, r.get(1)?])).optional().ok().flatten()
     }
 
     pub fn put_image_sizes(&self, sizes: &ImageSizes) -> Result<()> {
@@ -598,6 +640,10 @@ mod tests {
         assert_eq!(c.links().unwrap(), [("new".to_owned(), "p1".to_owned(), "g".to_owned())]);
     }
 
+    fn entries(cache: &Cache, thread_id: &str) -> Vec<Entry> {
+        history(&cache.conn, "h", thread_id, None).unwrap().entries
+    }
+
     fn thread(id: &str) -> ThreadSummary {
         ThreadSummary {
             id: id.into(),
@@ -739,8 +785,8 @@ mod tests {
         cached.sort_by(|a, b| a.id.cmp(&b.id));
         list.sort_by(|a, b| a.id.cmp(&b.id));
         assert_eq!(cached, list);
-        assert_eq!(cache.entries("h", "same").unwrap().len(), 1);
-        assert!(cache.entries("h", "gone").unwrap().is_empty());
+        assert_eq!(entries(&cache, "same").len(), 1);
+        assert!(entries(&cache, "gone").is_empty());
     }
 
     #[test]
@@ -814,13 +860,14 @@ mod tests {
         for seq in [0, 2, 3] {
             cache.add_entry("h", "t", &entry(seq)).unwrap();
         }
-        let ids = |cache: &Cache| cache.entries("h", "t").unwrap().into_iter().map(|e| e.id).collect::<Vec<_>>();
-        cache.set_entries("h", "t", None, &[entry(0), entry(1), entry(2)]).unwrap();
+        let rows = |entries: &[Entry]| entries.iter().map(|e| EntryRow::of(e).unwrap()).collect::<Vec<_>>();
+        let ids = |cache: &Cache| entries(cache, "t").into_iter().map(|e| e.id).collect::<Vec<_>>();
+        cache.set_entries("h", "t", None, &rows(&[entry(0), entry(1), entry(2)])).unwrap();
         assert_eq!(ids(&cache), ["e0", "e1", "e2", "e3"]);
         cache.remove_entries("h", "t", Some(2), 3).unwrap();
         assert_eq!(ids(&cache), ["e0", "e1", "e2"]);
         let host_s = |seq| Entry { id: format!("h{seq}"), ..entry(seq) };
-        cache.set_entries("h", "t", Some(0), &[host_s(1)]).unwrap();
+        cache.set_entries("h", "t", Some(0), &rows(&[host_s(1)])).unwrap();
         assert_eq!(ids(&cache), ["e0", "h1", "e2"], "only those after `after`, up to the last");
         cache.set_entries("h", "t", Some(2), &[]).unwrap();
         assert_eq!(ids(&cache), ["e0", "h1", "e2"]);
@@ -857,6 +904,30 @@ mod tests {
         assert_eq!(gap(&cache, "deleted"), None);
         cache.add_entry("h", "gap", &entry(2)).unwrap();
         assert_eq!(gap(&cache, "gap"), None);
+    }
+
+    #[test]
+    fn a_reader_waits_for_no_write() {
+        let dir = std::env::temp_dir().join(format!("dirigent-cache-{}", uuid::Uuid::new_v4()));
+        let mut cache = Cache::open(&dir.join("desktop.db")).unwrap();
+        let entry = |seq| Entry { seq, id: format!("e{seq}"), parent_id: None, at: 0, body: Body::User { content: vec![] } };
+        (0..3).for_each(|seq| cache.add_entry("h", "t", &entry(seq)).unwrap());
+        cache.put_image_sizes(&[("a".to_owned(), [3, 4])].into()).unwrap();
+        let reader = Reader::open(&cache.path()).unwrap();
+        let writing = cache.conn.transaction().unwrap();
+        writing.execute("DELETE FROM transcript", []).unwrap();
+        let read = |last| {
+            let history = reader.history("h", "t", last).unwrap();
+            (history.entries.iter().map(|e| e.seq).collect::<Vec<_>>(), history.whole)
+        };
+        assert_eq!(read(None), (vec![0, 1, 2], true));
+        assert_eq!(read(Some(4)), (vec![0, 1, 2], true));
+        assert_eq!(read(Some(2)), (vec![1, 2], false));
+        assert_eq!((reader.image_size("a"), reader.image_size("b")), (Some([3, 4]), None));
+        writing.commit().unwrap();
+        assert_eq!(read(None), (vec![], true));
+        drop((reader, cache));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

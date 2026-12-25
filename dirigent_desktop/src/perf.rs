@@ -21,6 +21,9 @@ const BENCH_SETTLE: Duration = Duration::from_secs(4);
 const BENCH_LEG: usize = 150;
 const BENCH_LEGS: usize = 4;
 const BENCH_STEP: f32 = 60.;
+const BENCH_FRAMES_PER_OPEN: usize = 60;
+const BENCH_ROUNDS: usize = 4;
+pub const BENCH_THREADS: usize = 4;
 
 const PARTS: [&str; 6] = ["input", "tasks", "render", "layout", "paint", "present"];
 const INPUT: usize = 0;
@@ -213,6 +216,7 @@ enum Kind {
     Scroll,
     Redraw,
     Select,
+    Open,
 }
 
 #[derive(PartialEq)]
@@ -225,6 +229,7 @@ pub enum Step {
     Wait,
     Scroll { by: Pixels, whole_window: bool },
     Select { viewport_fraction: f32 },
+    Open { nth: usize },
 }
 
 struct Bench {
@@ -234,6 +239,7 @@ struct Bench {
     frames: Vec<[Duration; PARTS.len()]>,
     over_budget: usize,
     spans: Vec<Spent>,
+    opened: Option<String>,
 }
 
 impl Bench {
@@ -242,12 +248,13 @@ impl Bench {
             "scroll" => Kind::Scroll,
             "redraw" => Kind::Redraw,
             "select" => Kind::Select,
+            "open" => Kind::Open,
             other => {
-                tracing::warn!("DIRIGENT_BENCH={other}: the benches are `scroll`, `redraw` and `select`");
+                tracing::warn!("DIRIGENT_BENCH={other}: the benches are `scroll`, `redraw`, `select` and `open`");
                 return None;
             }
         };
-        Some(Self { kind, scrolls_from: None, steps: 0, frames: vec![], over_budget: 0, spans: vec![] })
+        Some(Self { kind, scrolls_from: None, steps: 0, frames: vec![], over_budget: 0, spans: vec![], opened: None })
     }
 
     fn name(&self) -> &'static str {
@@ -255,7 +262,12 @@ impl Bench {
             Kind::Scroll => "scroll",
             Kind::Redraw => "redraw",
             Kind::Select => "select",
+            Kind::Open => "open",
         }
+    }
+
+    fn length(&self) -> usize {
+        if self.kind == Kind::Open { BENCH_FRAMES_PER_OPEN * BENCH_THREADS * BENCH_ROUNDS } else { BENCH_LEG * BENCH_LEGS }
     }
 
     fn line(&self, names: &[Named]) -> String {
@@ -328,6 +340,9 @@ impl State {
         if let Some(bench) = &mut bench {
             let scrolled = r.frames.iter().skip(had);
             bench.over_budget += scrolled.clone().filter(|f| f.work() > f.budget).count();
+            if let Some((frame, opened)) = scrolled.clone().next().zip(bench.opened.take()) {
+                tracing::info!("bench open: {opened}, its first frame {}", ms(frame.work() - frame.parts[PRESENT]));
+            }
             bench.frames.extend(scrolled.map(|f| f.parts));
         }
         r.frames.drain(..r.frames.len().saturating_sub(FRAMES));
@@ -364,6 +379,12 @@ impl State {
         self.0.borrow().bench.is_some()
     }
 
+    pub fn bench_opened(&self, thread: &str, took: Duration) {
+        if let Some(bench) = &mut self.0.borrow_mut().bench {
+            bench.opened = Some(format!("{thread}: {} to open", ms(took)));
+        }
+    }
+
     pub fn bench_step(&self, loaded: bool) -> Option<Step> {
         let this = &mut *self.0.borrow_mut();
         let bench = this.bench.as_mut()?;
@@ -371,10 +392,15 @@ impl State {
         if !loaded || now < *bench.scrolls_from.get_or_insert(now + BENCH_SETTLE) {
             return Some(Step::Wait);
         }
-        if bench.steps == BENCH_LEG * BENCH_LEGS {
+        if bench.steps == bench.length() {
             SPANS.with_borrow(|s| tracing::info!("{}", bench.line(&s.names)));
             this.bench = None;
             return None;
+        }
+        if bench.kind == Kind::Open {
+            let (nth, frame) = (bench.steps / BENCH_FRAMES_PER_OPEN, bench.steps % BENCH_FRAMES_PER_OPEN);
+            bench.steps += 1;
+            return Some(if frame == 0 { Step::Open { nth } } else { Step::Wait });
         }
         let forth = (bench.steps / BENCH_LEG).is_multiple_of(2);
         let along = (bench.steps % BENCH_LEG + 1) as f32 / BENCH_LEG as f32;

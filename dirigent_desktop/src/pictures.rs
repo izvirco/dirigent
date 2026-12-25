@@ -109,14 +109,14 @@ impl Dirigent {
 
     pub fn unsized_images(&mut self) -> Vec<String> {
         let Pane::Thread(t) = &self.pane else { return vec![] };
-        let mut ids: Vec<String> = t.timeline.items.iter().flat_map(view::message_images).collect();
+        let mut ids: Vec<String> = t.timeline.images.iter().filter(|id| self.blobs.size(id).is_none()).cloned().collect();
         self.learn_cached_sizes(&ids);
         ids.retain(|id| self.blobs.size(id).is_none());
         ids
     }
 
     pub fn load_unsized_images(&mut self) {
-        let sizes_on_their_way = self.open().is_some_and(|t| t.fetching.is_some());
+        let sizes_on_their_way = self.open().is_some_and(|t| t.loading.is_some() || t.fetching.is_some());
         if sizes_on_their_way {
             return;
         }
@@ -125,10 +125,9 @@ impl Dirigent {
     }
 
     fn learn_cached_sizes(&mut self, ids: &[String]) {
-        let cache = self.cache.lock().unwrap();
         for id in ids {
             if self.blobs.size(id).is_none()
-                && let Some(size) = cache.image_size(id)
+                && let Some(size) = self.transcripts.image_size(id)
             {
                 self.blobs.sizes.insert(id.clone(), in_px(size));
             }

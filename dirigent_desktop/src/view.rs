@@ -212,6 +212,8 @@ impl CacheMiss {
 #[derive(Debug, Default)]
 pub struct Timeline {
     pub items: Vec<Item>,
+    pub images: Vec<String>,
+    pub context_tokens: Option<u64>,
     ids: Vec<String>,
     current: String,
     cache: CacheBaseline,
@@ -228,6 +230,7 @@ impl Timeline {
 
     pub fn push(&mut self, entry: &Entry) -> Option<usize> {
         self.current = entry.id.clone();
+        self.images.extend(entry.message_images().into_iter().map(str::to_owned));
         let miss = self.cache.observe(entry).and_then(|m| m.notice());
         match &entry.body {
             Body::User { content } => Some(self.said(text_of(content), images_of(content), entry.at)),
@@ -318,6 +321,10 @@ impl Timeline {
     }
 
     fn push_assistant(&mut self, a: &Assistant, at: i64, miss: Option<String>) -> usize {
+        let used = a.usage.prompt() + a.usage.output;
+        if used > 0 && !matches!(a.stop, Stop::Error | Stop::Aborted) {
+            self.context_tokens = Some(used);
+        }
         let ix = self.open_work().unwrap_or_else(|| self.start_work(at - a.duration_ms));
         let w = self.work_mut(ix);
         w.model = Some(a.model.clone());
@@ -364,6 +371,10 @@ impl Timeline {
 
     pub fn entry_id(&self, ix: usize) -> Option<&str> {
         self.ids.get(ix).map(String::as_str)
+    }
+
+    pub fn has_item_of(&self, entry_id: &str) -> bool {
+        self.ids.iter().rev().any(|id| id == entry_id)
     }
 
     pub fn open_work(&self) -> Option<usize> {
@@ -511,14 +522,6 @@ pub fn item_images(item: &Item) -> Vec<String> {
     }
 }
 
-pub fn message_images(item: &Item) -> Vec<String> {
-    let mut images = item_images(item);
-    if let Item::Work(w) = item {
-        images.extend(w.steps.iter().flat_map(|step| step_images(step, false)));
-    }
-    images
-}
-
 pub fn step_images(step: &Step, expanded: bool) -> Vec<String> {
     match step {
         Step::Text(text) => linked_images(text),
@@ -576,6 +579,14 @@ impl Streaming {
     pub fn echo_answer(&mut self, ask_id: &str, questions: &[dirigent_protocol::Question], answers: Option<&[Vec<String>]>) {
         let text = answer_markdown(questions.iter().map(|q| q.text.as_str()), answers.map(|a| a.iter().map(|v| v.as_slice())));
         self.answers.push((ask_id.to_owned(), text));
+    }
+
+    pub fn confirm(&mut self, entry: &Entry, on_its_own: impl FnOnce() -> bool) {
+        match &entry.body {
+            Body::User { content } if on_its_own() => self.confirm_prompt(&text_of(content)),
+            Body::Notice(Notice::Answer { ask_id, .. }) => self.confirm_answer(ask_id),
+            _ => {}
+        }
     }
 
     pub fn confirm_answer(&mut self, id: &str) {
@@ -1192,6 +1203,25 @@ mod tests {
         let t = Timeline::from_entries(&entries);
         assert_eq!(t.items.len(), 3);
         assert_eq!((t.entry_id(0), t.entry_id(1), t.entry_id(2), t.entry_id(3)), (Some("u1"), Some("a1"), Some("c1"), None));
+    }
+
+    #[test]
+    fn a_timeline_knows_its_images_and_the_context_after_its_last_whole_reply() {
+        let blob = |c: &str| c.repeat(64);
+        let image = |c: &str| Block::Image { mime: "image/png".into(), blob: blob(c) };
+        let shown = Block::Text { text: "see ![chart](chart.png)".into(), blobs: [("chart.png".into(), blob("b"))].into() };
+        let replied = |stop, content, input| used(assistant(2, stop, content), input, 0, 0, 10, Cost::default());
+        let entries = [
+            entry(1, Body::User { content: vec![Block::text("look"), image("a")] }),
+            replied(Stop::ToolUse, vec![shown, call("c", "read", json!({}))], 100),
+            result(3, "c", vec![image("c")], false),
+            replied(Stop::End, vec![Block::text("done")], 200),
+            replied(Stop::Aborted, vec![], 300),
+        ];
+        let t = Timeline::from_entries(&entries);
+        assert_eq!(t.images, [blob("a"), blob("b")], "a tool's result shows its images once it is opened");
+        assert_eq!(t.context_tokens, Some(210));
+        assert_eq!(Timeline::from_entries(&entries[..1]).context_tokens, None);
     }
 
     #[test]

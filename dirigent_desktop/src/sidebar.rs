@@ -11,6 +11,7 @@ use crate::theme::{self, Status, text, u};
 use crate::thread::{self, duration, elapsed};
 use crate::titlebar;
 use crate::toasts;
+use crate::transcripts::load_when_hovered;
 use crate::update::{Offer, Stage};
 use dirigent_protocol::{ThreadSummary, release};
 use gpui::{
@@ -517,6 +518,7 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
             } else if this.hovered_card == Some(me) {
                 this.hovered_card = None;
             }
+            this.pointer_on_thread(&h1, &id1, *over, cx);
             this.redraw(Part::Sidebar, cx);
         }))
         .child(
@@ -641,6 +643,7 @@ fn pinned_thread_row(host: &str, t: &ThreadSummary, this: &Dirigent, cx: &mut Co
         .child(
             row(SharedString::from(format!("pt/{h}/{id}")), selected, cx, move |this, cx| this.select_thread(&h, &id, cx))
                 .pr_2()
+                .on_hover(load_when_hovered(host, &t.id, cx))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {

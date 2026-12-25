@@ -1,4 +1,4 @@
-use crate::cache::{Cache, Gap};
+use crate::cache::{Cache, EntryRow, Gap};
 use crate::hosts::{Host, LOCAL};
 use anyhow::{Context, Result};
 use dirigent_protocol::wire::{self, Decoder, Encoder, Pushes, Wire};
@@ -198,7 +198,6 @@ impl Net {
         }
     }
 
-    #[expect(dead_code, reason = "for the pointer resting on a thread")]
     pub fn fetch_ahead(&self, host: &str, thread_id: &str) {
         self.send(host, piece(thread_id.to_owned(), None));
     }
@@ -685,9 +684,8 @@ fn drop_unsent_requests(rx: &mut mpsc::UnboundedReceiver<ClientMessage>) {
 }
 
 fn keep(cache: &Mutex<Cache>, host: &str, msg: ServerMessage) -> Result<ServerMessage, u64> {
-    let mut cache = cache.lock().unwrap();
     if let ServerMessage::ThreadsChanged { reply_to, threads, gone, from, at } = msg {
-        let threads = cache.change_threads(host, threads, &gone, from, at).unwrap_or_else(|e| {
+        let threads = cache.lock().unwrap().change_threads(host, threads, &gone, from, at).unwrap_or_else(|e| {
             error!(%host, "cache: {e:#}");
             None
         });
@@ -696,28 +694,38 @@ fn keep(cache: &Mutex<Cache>, host: &str, msg: ServerMessage) -> Result<ServerMe
             None => Err(reply_to.unwrap_or(RELIST_ID)),
         };
     }
-    if let Err(e) = update_cache(&mut cache, host, &msg) {
+    if let Err(e) = update_cache(cache, host, &msg) {
         error!(%host, "cache: {e:#}");
     }
     Ok(msg)
 }
 
-fn update_cache(cache: &mut Cache, host: &str, msg: &ServerMessage) -> Result<()> {
+const ENTRIES_PER_LOCK: usize = 200;
+
+fn update_cache(cache: &Mutex<Cache>, host: &str, msg: &ServerMessage) -> Result<()> {
+    let locked = || cache.lock().unwrap();
     match msg {
-        ServerMessage::Projects { projects, .. } => cache.set_projects(host, projects),
-        ServerMessage::Models { models, .. } => cache.set_models(host, models),
-        ServerMessage::Threads { threads, at, .. } => cache.set_threads(host, threads, at.clone()),
+        ServerMessage::Projects { projects, .. } => locked().set_projects(host, projects),
+        ServerMessage::Models { models, .. } => locked().set_models(host, models),
+        ServerMessage::Threads { threads, at, .. } => locked().set_threads(host, threads, at.clone()),
         ServerMessage::Thread { thread_id, entries, after, sizes, .. } => {
-            cache.put_image_sizes(sizes)?;
-            cache.set_entries(host, thread_id, *after, entries)
+            locked().put_image_sizes(sizes)?;
+            let mut after = *after;
+            for entries in entries.chunks(ENTRIES_PER_LOCK) {
+                let rows = entries.iter().map(EntryRow::of).collect::<Result<Vec<_>>>()?;
+                locked().set_entries(host, thread_id, after, &rows)?;
+                after = entries.last().map(|e| e.seq);
+            }
+            Ok(())
         }
         ServerMessage::Entry { thread_id, entry, sizes } => {
+            let cache = locked();
             cache.put_image_sizes(sizes)?;
             cache.add_entry(host, thread_id, entry)
         }
         ServerMessage::Blob { blob_id, mime_type, data, .. } => {
             let bytes = base64::Engine::decode(&base64::prelude::BASE64_STANDARD, data)?;
-            cache.put_blob(blob_id, mime_type, &bytes)
+            locked().put_blob(blob_id, mime_type, &bytes)
         }
         _ => Ok(()),
     }

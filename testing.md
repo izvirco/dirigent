@@ -63,6 +63,8 @@ A scroll draws the pane alone: the sidebar, the side panel and the overlay keep 
 `DIRIGENT_BENCH=redraw` is the same scroll with the whole window drawn every frame, which is what a frame costs
 when a host's message lands in it. `DIRIGENT_BENCH=select` drags a selection from the top of the thread's viewport
 to its bottom and back instead of scrolling.
+`DIRIGENT_BENCH=open` goes round the four longest threads, four times, and logs a line for each: how long opening it
+held the main thread, and its first frame's work without `present`. The first round fetches what the cache lacks.
 
 ```sh
 # with the thread to scroll open (the app reopens it at launch):
@@ -212,7 +214,7 @@ scripts/ui.sh log 400 | grep 'bench scroll'
 - A part of the app that isn't in the table: `let _span = perf::span("name");` around it (`perf.rs`).
 - The spans are the app's own timers and don't add up to the parts. `pane`, `sidebar`, `side panel` and `modal`
   run in `render`. `thread item` and `log step`, with what is inside them, run in `layout`: gpui builds a list's
-  items there. `host message` and `open thread` are handlers: a frame's row has all that ran since the frame
+  items there. `host message`, `open thread` and `rest of thread` are handlers: a frame's row has all that ran since the frame
   before, also those no frame waited for, which `input` and `tasks` leave out.
 - Frames only come when something changes. For a steady stream of them, hold a key in the composer, scroll, or
   open a thread that is working.
