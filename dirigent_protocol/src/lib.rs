@@ -709,6 +709,9 @@ pub struct Settled {
     /// Its final reply: the last turn's closing text, if that turn ended with one.
     #[serde(default)]
     pub reply: Option<String>,
+    /// Why its last turn failed, if it did.
+    #[serde(default)]
+    pub error: Option<String>,
     /// The id of its last entry: the `seen` to wait past next.
     #[serde(default)]
     pub last: Option<String>,
@@ -1535,6 +1538,7 @@ mod tests {
                 name: Some("Review".into()),
                 asks: vec!["db?".into()],
                 reply: Some("done".into()),
+                error: Some("overloaded".into()),
                 last: Some("e9".into()),
             }),
         });

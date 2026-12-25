@@ -28,7 +28,7 @@ pub use dirigent_agent::config::declared;
 use dirigent_agent::proxy::Proxy;
 use dirigent_agent::session::{Prompt, Session, Thread};
 use dirigent_agent::{Agent, Out};
-use dirigent_protocol::transcript::{Body, Entry, Event, Notice};
+use dirigent_protocol::transcript::{Assistant, Body, Entry, Event, Notice};
 use dirigent_protocol::{
     ClientMessage, FirstPrompt, HostInfo, ImageSizes, ModelInfo, Notify, PromptMode, Report, ServerMessage, Settled, Setup, ThreadSummary,
     TitleGen, Vcs,
@@ -1062,6 +1062,9 @@ impl Service {
         let thread_id = thread_id.to_owned();
         match out {
             Out::Entry(entry) => {
+                if let Body::Assistant(Assistant { error: Some(error), .. }) = &entry.body {
+                    warn!(thread = %thread_id, "run failed: {error}");
+                }
                 let stored = self.storage.lock().unwrap().append_entry(&thread_id, entry, now());
                 match stored {
                     Ok(entry) => {
@@ -1173,12 +1176,15 @@ fn child_notice(thread_id: &str, host: Option<&str>, settled: &Settled, report: 
     let who = format!("Sub-agent \"{name}\" (thread {thread_id}{on})");
     let (asks, reply) = (&settled.asks, &settled.reply);
     let text = if !asks.is_empty() {
-        format!("{who} is waiting on the user's answer to:\n{}", asks.iter().map(|q| format!("- {q}")).collect::<Vec<_>>().join("\n"))
+        let asks = asks.iter().map(|q| format!("- {q}")).collect::<Vec<_>>().join("\n");
+        let failure = settled.error.as_ref().map(|error| format!("\n\nIts run failed: {error}")).unwrap_or_default();
+        format!("{who} is waiting on the user's answer to:\n{asks}{failure}")
     } else {
-        match reply {
-            Some(_) if report == Report::Done => format!("{who} finished. Use `read` for its reply."),
-            Some(r) => format!("{who} finished. Its reply:\n\n{}", truncate(r, NOTICE_CHARS)),
-            None => format!("{who} stopped without a reply (aborted or failed)."),
+        match (reply, &settled.error) {
+            (Some(_), _) if report == Report::Done => format!("{who} finished. Use `read` for its reply."),
+            (Some(r), _) => format!("{who} finished. Its reply:\n\n{}", truncate(r, NOTICE_CHARS)),
+            (None, Some(error)) => format!("{who} failed: {error}"),
+            (None, None) => format!("{who} stopped without a reply."),
         }
     };
     Notice::Child { text, thread_id: thread_id.to_owned(), name, asking: !asks.is_empty(), failed: asks.is_empty() && reply.is_none() }
@@ -1186,10 +1192,12 @@ fn child_notice(thread_id: &str, host: Option<&str>, settled: &Settled, report: 
 
 fn settled(storage: &Storage, thread_id: &str) -> Result<Option<Settled>> {
     let Some(thread) = storage.thread(thread_id)? else { return Ok(None) };
+    let answer = storage.last_answer(thread_id)?;
     Ok(Some(Settled {
         asks: questions(&thread),
         name: thread.name,
-        reply: storage.last_reply(thread_id)?,
+        reply: answer.as_ref().and_then(storage::final_reply).filter(|text| !text.trim().is_empty()),
+        error: answer.and_then(|a| a.error),
         last: storage.last_entry_id(thread_id)?,
     }))
 }

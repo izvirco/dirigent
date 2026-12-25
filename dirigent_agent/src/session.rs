@@ -613,9 +613,8 @@ impl Session {
                 notes.push("[Image omitted: it did not arrive whole.]".to_owned());
                 continue;
             };
-            let mime = attachment.mime_type.clone();
             let original = bytes.clone();
-            let image = match tokio::task::spawn_blocking(move || images::process(&bytes, &mime)).await {
+            let image = match tokio::task::spawn_blocking(move || images::process(&bytes)).await {
                 Ok(Ok(image)) => image,
                 Ok(Err(why)) => {
                     notes.push(why);

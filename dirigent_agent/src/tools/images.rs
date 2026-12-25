@@ -68,29 +68,22 @@ fn bmp(head: &[u8]) -> bool {
         && [1, 4, 8, 16, 24, 32].contains(&bits)
 }
 
-pub fn process(bytes: &[u8], mime: &str) -> Result<Image, String> {
-    let mime = match mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase().as_str() {
-        "image/jpg" => "image/jpeg".to_owned(),
-        m => m.to_owned(),
-    };
-    let supported = matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp");
+pub fn process(bytes: &[u8]) -> Result<Image, String> {
     let base64_len = bytes.len().div_ceil(3) * 4;
     let omitted = |why: &str| format!("[Image omitted: {why}.]");
-    let decoded = decode(bytes).ok_or_else(|| omitted("could not be converted to a supported inline image format"));
-    let image = match decoded {
-        Ok(image) => image,
-        Err(_) if supported && base64_len < MAX_BASE64 => return Ok(Image { mime, data: bytes.to_vec(), notes: vec![] }),
-        Err(e) => return Err(e),
-    };
+    let (image, format) = decode(bytes)
+        .ok_or_else(|| omitted("it could not be decoded, so it is damaged, still being written, or in a format that is not supported"))?;
+    let mime = format.to_mime_type();
+    let supported = matches!(format, ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP);
     let (width, height) = (image.width(), image.height());
     if supported && width <= MAX_SIDE && height <= MAX_SIDE && base64_len < MAX_BASE64 {
-        if mime == "image/png"
+        if format == ImageFormat::Png
             && !transparent(&image)
             && let Some(data) = jpeg(&image, QUALITIES[0]).filter(|jpeg| jpeg.len() < bytes.len())
         {
             return Ok(Image { mime: "image/jpeg".into(), data, notes: vec![] });
         }
-        return Ok(Image { mime, data: bytes.to_vec(), notes: vec![] });
+        return Ok(Image { mime: mime.into(), data: bytes.to_vec(), notes: vec![] });
     }
     let scale = (MAX_SIDE as f64 / width as f64).min(MAX_SIDE as f64 / height as f64).min(1.);
     let (mut w, mut h) = (((width as f64 * scale).round() as u32).max(1), ((height as f64 * scale).round() as u32).max(1));
@@ -117,12 +110,14 @@ pub fn process(bytes: &[u8], mime: &str) -> Result<Image, String> {
     }
 }
 
-fn decode(bytes: &[u8]) -> Option<DynamicImage> {
-    let mut decoder = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+fn decode(bytes: &[u8]) -> Option<(DynamicImage, ImageFormat)> {
+    let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let format = reader.format()?;
+    let mut decoder = reader.into_decoder().ok()?;
     let orientation = decoder.orientation().ok()?;
     let mut image = DynamicImage::from_decoder(decoder).ok()?;
     image.apply_orientation(orientation);
-    Some(image)
+    Some((image, format))
 }
 
 fn transparent(image: &DynamicImage) -> bool {
@@ -170,8 +165,8 @@ mod tests {
     fn small_images_go_as_they_are_and_big_ones_are_scaled() {
         let small = png(10, 10);
         assert_eq!(sniff(&small), Some("image/png"));
-        assert_eq!(process(&small, "image/png").unwrap(), Image { mime: "image/png".into(), data: small, notes: vec![] });
-        let big = process(&png(4000, 1000), "image/png").unwrap();
+        assert_eq!(process(&small).unwrap(), Image { mime: "image/png".into(), data: small, notes: vec![] });
+        let big = process(&png(4000, 1000)).unwrap();
         assert_eq!(
             big.notes,
             ["[Image: original 4000x1000, displayed at 2000x500. Multiply coordinates by 2.00 to map to original image.]"]
@@ -182,9 +177,9 @@ mod tests {
         DynamicImage::new_rgb8(4, 4).write_to(&mut bmp, ImageFormat::Bmp).unwrap();
         let bmp = bmp.into_inner();
         assert_eq!(sniff(&bmp), Some("image/bmp"));
-        let converted = process(&bmp, "image/bmp").unwrap();
+        let converted = process(&bmp).unwrap();
         assert_eq!((converted.mime.as_str(), converted.notes.len()), ("image/png", 1));
-        assert!(process(b"not an image", "image/bmp").is_err());
+        assert!(process(b"not an image").is_err());
         assert_eq!(sniff(b"BM, said the cow"), None);
     }
 
@@ -202,20 +197,34 @@ mod tests {
     }
 
     #[test]
+    fn an_image_that_is_still_being_written_is_refused() {
+        let whole = image::load_from_memory(&noisy(400, 300, 0)).unwrap();
+        for (format, mime) in [(ImageFormat::Png, "image/png"), (ImageFormat::Gif, "image/gif"), (ImageFormat::WebP, "image/webp")] {
+            let mut file = Cursor::new(vec![]);
+            whole.write_to(&mut file, format).unwrap();
+            let file = file.into_inner();
+            assert_eq!(process(&file).unwrap().data, file, "{mime}");
+            let half = &file[..file.len() / 2];
+            assert_eq!(sniff(half), Some(mime));
+            assert!(process(half).is_err(), "{mime}");
+        }
+    }
+
+    #[test]
     fn a_big_screenshot_goes_as_a_jpeg_of_the_same_size() {
         let screenshot = noisy(1200, 800, 255);
         assert!(screenshot.len().div_ceil(3) * 4 < MAX_BASE64);
-        let sent = process(&screenshot, "image/png").unwrap();
+        let sent = process(&screenshot).unwrap();
         assert_eq!((sent.mime.as_str(), sniff(&sent.data), sent.notes.len()), ("image/jpeg", Some("image/jpeg"), 0));
         assert!(sent.data.len() * 3 < screenshot.len(), "{} of {}", sent.data.len(), screenshot.len());
         let seen = image::load_from_memory(&sent.data).unwrap();
         assert_eq!((seen.width(), seen.height()), (1200, 800));
-        assert_eq!(process(&sent.data, "image/jpeg").unwrap(), sent);
+        assert_eq!(process(&sent.data).unwrap(), sent);
     }
 
     #[test]
     fn a_png_with_transparency_stays_as_it_is() {
         let sprite = noisy(400, 300, 0);
-        assert_eq!(process(&sprite, "image/png").unwrap(), Image { mime: "image/png".into(), data: sprite, notes: vec![] });
+        assert_eq!(process(&sprite).unwrap(), Image { mime: "image/png".into(), data: sprite, notes: vec![] });
     }
 }

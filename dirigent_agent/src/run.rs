@@ -369,14 +369,14 @@ impl Session {
     async fn blocks(&self, content: Vec<Content>) -> Vec<Block> {
         let mut blocks = vec![];
         for content in content {
-            let (mime, data) = match content {
+            let data = match content {
                 Content::Text(text) => {
                     blocks.push(Block::text(text));
                     continue;
                 }
-                Content::Image { mime, data } => (mime, data),
+                Content::Image { data, .. } => data,
             };
-            match tokio::task::spawn_blocking(move || images::process(&data, &mime)).await {
+            match tokio::task::spawn_blocking(move || images::process(&data)).await {
                 Ok(Ok(image)) => {
                     blocks.push(Block::Image { blob: self.env.host.put_blob(&image.mime, &image.data), mime: image.mime });
                     blocks.extend(image.notes.into_iter().map(Block::text));
@@ -684,21 +684,26 @@ mod tests {
             image::DynamicImage::new_rgb8(4000, 1000).write_to(&mut png, image::ImageFormat::Png).unwrap();
             let big = Content::Image { mime: "image/png".into(), data: png.into_inner() };
             let odd = Content::Image { mime: "image/tiff".into(), data: b"II*".to_vec() };
-            ToolOutput { content: vec![big, odd], ..ToolOutput::default() }
+            let mut jpeg = std::io::Cursor::new(vec![]);
+            image::DynamicImage::new_rgb8(2, 2).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
+            let mislabelled = Content::Image { mime: "image/png".into(), data: jpeg.into_inner() };
+            ToolOutput { content: vec![big, odd, mislabelled], ..ToolOutput::default() }
         });
         let script = Script::new(vec![Step::Say(vec![call("c1", "pictures", json!({}))]), Step::Say(vec![text("seen")])]);
         let (host, session) = session_with(dir.path(), script, vec![Arc::new(pictures)]);
         session.prompt(prompt("go")).await.unwrap();
         host.settled(1).await;
         let Body::ToolResult(result) = &host.entries()[2].body else { panic!("no result") };
-        let [Block::Image { blob, .. }, Block::Text { text: scaled, .. }, Block::Text { text: omitted, .. }] = result.content.as_slice()
+        let [Block::Image { blob, .. }, Block::Text { text: scaled, .. }, Block::Text { text: omitted, .. }, Block::Image { mime, .. }] =
+            result.content.as_slice()
         else {
             panic!("{:?}", result.content)
         };
         let sent = image::load_from_memory(&crate::Host::blob(&*host, blob).unwrap().1).unwrap();
         assert_eq!((sent.width(), sent.height()), (2000, 500));
         assert!(scaled.starts_with("[Image: original 4000x1000, displayed at 2000x500."), "{scaled}");
-        assert_eq!(omitted, "[Image omitted: could not be converted to a supported inline image format.]");
+        assert!(omitted.starts_with("[Image omitted: it could not be decoded"), "{omitted}");
+        assert_eq!(mime, "image/jpeg");
     }
 
     #[tokio::test]

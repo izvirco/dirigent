@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use dirigent_protocol::transcript::{self, Body, Entry, Stop, Usage, text_of};
+use dirigent_protocol::transcript::{self, Assistant, Body, Entry, Stop, Usage, text_of};
 use dirigent_protocol::{
     Ask, EntryRef, ForkedFrom, ImageSizes, Notify, Project, ProxySample, Report, SearchHit, Spend, ThreadSummary, UsageBucket, prompt_title,
 };
@@ -570,10 +570,10 @@ impl Storage {
         Ok(depth)
     }
 
-    pub fn last_reply(&self, thread_id: &str) -> Result<Option<String>> {
+    pub fn last_answer(&self, thread_id: &str) -> Result<Option<Assistant>> {
         let Some(entries) = self.get_thread(thread_id)? else { return Ok(None) };
-        let reply = current_branch(&entries).into_iter().rev().take_while(|e| !matches!(e.body, Body::User { .. })).find_map(final_reply);
-        Ok(reply.filter(|text| !text.trim().is_empty()))
+        let mut since_prompt = current_branch(&entries).into_iter().rev().take_while(|e| !matches!(e.body, Body::User { .. }));
+        Ok(since_prompt.find_map(answer).cloned())
     }
 
     pub fn conversation(&self, thread_id: &str) -> Result<(Vec<String>, Option<String>)> {
@@ -584,7 +584,7 @@ impl Storage {
             Body::User { content } => Some(text_of(content)).filter(said),
             _ => None,
         });
-        let reply = branch.iter().rev().copied().find_map(final_reply).filter(said);
+        let reply = branch.iter().rev().copied().filter_map(answer).find_map(final_reply).filter(said);
         Ok((prompts.collect(), reply))
     }
 
@@ -864,11 +864,12 @@ fn current_branch(entries: &[Entry]) -> Vec<&Entry> {
     entries.last().map(|last| transcript::branch(entries, &last.id)).unwrap_or_default()
 }
 
-fn final_reply(entry: &Entry) -> Option<String> {
-    match &entry.body {
-        Body::Assistant(a) if matches!(a.stop, Stop::End | Stop::MaxTokens) => Some(text_of(&a.content)),
-        _ => None,
-    }
+fn answer(entry: &Entry) -> Option<&Assistant> {
+    if let Body::Assistant(a) = &entry.body { Some(a) } else { None }
+}
+
+pub fn final_reply(a: &Assistant) -> Option<String> {
+    matches!(a.stop, Stop::End | Stop::MaxTokens).then(|| text_of(&a.content))
 }
 
 fn insert_entry(conn: &Connection, thread_id: &str, entry: &Entry) -> Result<()> {
@@ -946,7 +947,7 @@ fn maker(model: &str) -> &'static str {
 mod tests {
     use super::*;
     use dirigent_protocol::Question;
-    use dirigent_protocol::transcript::{Api, Assistant, Block, Cost, Notice, ToolResult};
+    use dirigent_protocol::transcript::{Api, Block, Cost, Notice, ToolResult};
     use serde_json::json;
 
     fn entry(id: &str, parent: Option<&str>, at: i64, body: Body) -> Entry {
@@ -1190,16 +1191,17 @@ mod tests {
         s.append_entry("root", reply("a1", "u", 51, Stop::ToolUse, "looking at storage.rs", 0, 0.), 51).unwrap();
         s.append_entry("root", reply("a2", "a1", 52, Stop::End, "The bug is a missing index on usage.at", 0, 0.), 52).unwrap();
         s.append_entry("kid", user("k", None, "write docs"), 53).unwrap();
-        assert_eq!(s.last_reply("root").unwrap().as_deref(), Some("The bug is a missing index on usage.at"));
-        assert_eq!(s.last_reply("kid").unwrap(), None);
-        assert_eq!(s.last_reply("nope").unwrap(), None);
+        let answered = |id: &str| s.last_answer(id).unwrap().map(|a| (a.stop, text_of(&a.content)));
+        assert_eq!(answered("root"), Some((Stop::End, "The bug is a missing index on usage.at".into())));
+        assert_eq!(answered("kid"), None);
+        assert_eq!(answered("nope"), None);
         s.set_prompted("kid", None, None, 60).unwrap();
         s.set_prompt_title_unless_named("kid", "write docs").unwrap();
         assert_eq!(by_id(&s, "kid").name.as_deref(), Some("Review"));
         assert_eq!(by_id(&s, "kid").prompted_at, Some(60));
         s.append_entry("root", user("u2", Some("a2"), "and again"), 54).unwrap();
         s.append_entry("root", reply("a3", "u2", 55, Stop::Aborted, "The bug is", 0, 0.), 55).unwrap();
-        assert_eq!(s.last_reply("root").unwrap(), None);
+        assert_eq!(answered("root"), Some((Stop::Aborted, "The bug is".into())));
         let (prompts, reply) = s.conversation("root").unwrap();
         assert_eq!(prompts, ["find the sqlite bug", "and again"]);
         assert_eq!(reply.as_deref(), Some("The bug is a missing index on usage.at"));
