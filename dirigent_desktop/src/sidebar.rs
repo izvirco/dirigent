@@ -18,6 +18,7 @@ use gpui::{
     AnyElement, App, Bounds, Context, Div, DragMoveEvent, FontWeight, Hsla, MouseButton, MouseDownEvent, Pixels, Render, ScrollHandle,
     SharedString, Stateful, Window, canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, rgba, size,
 };
+use std::ops::Range;
 
 pub const DEFAULT_WIDTH: f32 = 240.;
 pub const HANDLE_OVERLAP: f32 = 3.;
@@ -131,7 +132,7 @@ pub fn peek(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
         })
 }
 
-pub fn content(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
+pub fn content(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Stateful<Div> {
     let _span = crate::perf::span("sidebar");
     let (groups, _) = this.groups();
     let inbox = this.inbox_cards();
@@ -213,8 +214,8 @@ pub fn content(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
     let inbox_header = header(Section::Inbox, n_inbox, n_snoozed, this, cx);
     let working_header = header(Section::Workpool, n_working, 0, this, cx);
     let both = !this.collapsed.contains(&Section::Inbox) && !this.collapsed.contains(&Section::Workpool) && n_inbox > 0 && n_working > 0;
-    let inbox_cards = cards("inbox-cards", Section::Inbox, inbox, true, this, cx).track_scroll(&this.inbox_scroll);
-    let working_cards = cards("workpool-cards", Section::Workpool, working, false, this, cx).track_scroll(&this.workpool_scroll).mt_auto();
+    let inbox_cards = cards("inbox-cards", Section::Inbox, inbox, &this.inbox_scroll, this, window, cx);
+    let working_cards = cards("workpool-cards", Section::Workpool, working, &this.workpool_scroll, this, window, cx).mt_auto();
 
     let hidden = this.sidebar_hidden;
     let panel_icon = if hidden { "panel-left-open" } else { "panel-left-close" };
@@ -405,27 +406,56 @@ fn cards(
     id: &'static str,
     section: Section,
     rows: Vec<(&str, &ThreadSummary)>,
-    below: bool,
+    scroll: &ScrollHandle,
     this: &Dirigent,
+    window: &Window,
     cx: &mut Context<Dirigent>,
 ) -> Stateful<Div> {
     let rows = if this.collapsed.contains(&section) { vec![] } else { rows };
-    let n = rows.len();
-    let mut natural = if !below && n > 0 { GAP } else { 0. };
-    let cards: Vec<_> = rows
-        .into_iter()
-        .map(|(host, t)| {
+    let below = section == Section::Inbox;
+    let vcs: Vec<String> = rows.iter().map(|(host, t)| vcs_label(host, t, this)).collect();
+    let heights: Vec<f32> = vcs.iter().map(|vcs| card_height(vcs) + GAP).collect();
+    let around = if !below && !rows.is_empty() { GAP } else { 0. };
+    let in_sight = in_sight(&heights, -scroll.offset().y / u(1.), window.viewport_size().height / u(1.));
+    let instead = |heights: &[f32]| (!heights.is_empty()).then(|| div().flex_shrink_0().h(u(heights.iter().sum::<f32>() - GAP)));
+    let (above, under) = (instead(&heights[..in_sight.start]), instead(&heights[in_sight.end..]));
+    let cards: Vec<_> = rows[in_sight.clone()]
+        .iter()
+        .zip(vcs.into_iter().skip(in_sight.start))
+        .map(|((host, t), vcs)| {
             let elapsed = match (t.running_since, t.last_run_ms) {
                 (Some(since), _) => elapsed(this.clock - since),
                 (None, Some(ms)) => duration(ms),
                 (None, None) => String::new(),
             };
-            let vcs = vcs_label(host, t, this);
-            natural += card_height(&vcs) + GAP;
             thread_card(host, t, vcs, elapsed, this, cx)
         })
         .collect();
-    share(id, natural).flex().flex_col().gap(u(GAP)).px_2().when(n > 0, |d| if below { d.pt(u(GAP)) } else { d.py(u(GAP)) }).children(cards)
+    share(id, around + heights.iter().sum::<f32>())
+        .track_scroll(scroll)
+        .flex()
+        .flex_col()
+        .gap(u(GAP))
+        .px_2()
+        .when(!heights.is_empty(), |d| if below { d.pt(u(GAP)) } else { d.py(u(GAP)) })
+        .children(above)
+        .children(cards)
+        .children(under)
+}
+
+/// The cards that may show in a list scrolled down by `scrolled`, which is no taller than the
+/// window. A list that lost cards may still be scrolled past its end: it shows its last ones.
+fn in_sight(heights: &[f32], scrolled: f32, window_height: f32) -> Range<usize> {
+    let end_of_list = heights.iter().sum::<f32>();
+    let (from, to) = (scrolled.min(end_of_list - window_height), scrolled + window_height);
+    let add_up = |bottom: &mut f32, height: &f32| {
+        *bottom += height;
+        Some(*bottom)
+    };
+    let bottoms: Vec<f32> = heights.iter().scan(0., add_up).collect();
+    let first = bottoms.partition_point(|bottom| *bottom <= from);
+    let last = bottoms.partition_point(|bottom| *bottom < to);
+    first..(last + 1).min(heights.len())
 }
 
 fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
@@ -700,4 +730,33 @@ fn project_row(g: &Group, dragged: bool, this: &Dirigent, cx: &mut Context<Dirig
                 .child(new_thread),
         )
         .into_any()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cards_in_sight_are_drawn_wherever_the_list_is_scrolled() {
+        let heights = [70., 50., 70., 70., 50., 70., 70., 70., 50., 70.];
+        let end: f32 = heights.iter().sum();
+        let window = 200.;
+        for list in [120., window] {
+            let mut scrolled = 0.;
+            while scrolled <= end - list {
+                let drawn = in_sight(&heights, scrolled, window);
+                let mut top = 0.;
+                for (i, height) in heights.iter().enumerate() {
+                    let shows = top < scrolled + list && top + height > scrolled;
+                    assert!(!shows || drawn.contains(&i), "card {i} at {scrolled} of {drawn:?}");
+                    top += height;
+                }
+                assert!(drawn.len() <= 6, "{drawn:?}");
+                scrolled += 5.;
+            }
+        }
+        assert_eq!(in_sight(&heights, 5000., window), 6..10, "scrolled past the end of a list that got shorter");
+        assert_eq!(in_sight(&heights[..2], 0., window), 0..2);
+        assert_eq!(in_sight(&[], 0., window), 0..0);
+    }
 }

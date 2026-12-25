@@ -2666,7 +2666,7 @@ impl Dirigent {
         self.take_drawn_frames(cx);
         menu::Nav::begin(menu::Renderer::Part(part), self.menu.as_ref(), cx);
         match part {
-            Part::Sidebar => sidebar::content(self, cx).into_any_element(),
+            Part::Sidebar => sidebar::content(self, window, cx).into_any_element(),
             Part::Pane => {
                 let _span = perf::span("pane");
                 self.selection.forget_laid(Doc::Thread);

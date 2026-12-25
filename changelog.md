@@ -17,6 +17,7 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 - In a project with a `flake.nix`, the model answers without waiting for the dev shell ([#311])
 - Agents start background jobs and read big screenshots faster ([#317])
 - A host answers at once, even while it sends a long thread ([#312])
+- The app stays smooth with hundreds of threads in the sidebar ([#319])
 - Right-click a thread in any list to rename it or copy its link ([#287])
 - Click "context compacted" to read the summary ([#296])
 - A hung command no longer holds its thread forever: commands now time out ([#293])
@@ -76,6 +77,7 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 [#316]: https://forge.sebba.dev/izvir/dirigent/changes/316
 [#317]: https://forge.sebba.dev/izvir/dirigent/changes/317
 [#318]: https://forge.sebba.dev/izvir/dirigent/changes/318
+[#319]: https://forge.sebba.dev/izvir/dirigent/changes/319
 [#320]: https://forge.sebba.dev/izvir/dirigent/changes/320
 
 ## 0.0.12
