@@ -10,7 +10,7 @@ use crate::ruler;
 use crate::select::{Doc, Keys};
 use crate::theme::{self, Fonts, Status, dollars, kilo, text, u};
 use crate::titlebar;
-use crate::transcripts::load_when_hovered;
+use crate::transcripts::{load_when_hovered, open_when_pressed};
 use crate::view::{Echo, Item, Pending, Stats, Step, ToolCall, Work, split_image_refs};
 use crate::visual::{Picture, Visuals};
 use crate::working;
@@ -1442,7 +1442,6 @@ fn render_timeline_item(
 
 fn child_line(id: String, host: &str, thread_id: &str, text: &str, cx: &mut Context<Dirigent>) -> AnyElement {
     let target = link_menu::Target::Thread(thread_id.to_owned());
-    let (host, thread_id) = (host.to_owned(), thread_id.to_owned());
     div()
         .id(ElementId::Name(id.into()))
         .w_full()
@@ -1455,8 +1454,8 @@ fn child_line(id: String, host: &str, thread_id: &str, text: &str, cx: &mut Cont
         .text_color(rgba(theme::t().fg_2))
         .cursor_pointer()
         .hover(|d| d.text_color(rgba(theme::t().fg)))
-        .on_hover(load_when_hovered(&host, &thread_id, cx))
-        .on_click(cx.listener(move |this, _, _, cx| this.open_by_id(&thread_id, &host, cx)))
+        .on_hover(load_when_hovered(host, thread_id, cx))
+        .on_mouse_down(MouseButton::Left, open_when_pressed(host, thread_id, cx))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
