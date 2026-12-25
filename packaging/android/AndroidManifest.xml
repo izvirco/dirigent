@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- build.sh renames the package for a nightly. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.sebba.dirigent">
+
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Android would back up the hosts' API keys and the forge sign-in, and copy them to a new
+         phone: from Android 12 on, allowBackup stops only the first. -->
+    <application
+        android:label="@string/name"
+        android:icon="@mipmap/icon"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction"
+        android:hasCode="true"
+        android:theme="@style/App">
+        <!-- Without the back callback Android sends Back as a key, which gpui takes. -->
+        <activity
+            android:name="dev.zed.gpui.GpuiActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:enableOnBackInvokedCallback="false"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|density|fontScale|uiMode|locale|layoutDirection"
+            android:windowSoftInputMode="adjustResize">
+            <meta-data android:name="android.app.lib_name" android:value="dirigent_android" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

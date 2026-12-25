@@ -5,6 +5,8 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 - Agents go on by themselves after a crash, a reboot, an update or a quit, but not after this first update ([#297])
 - If you wrote the service's systemd unit yourself, add `OOMPolicy=continue` and `Delegate=yes` to it ([#276], [#297])
 - Agents can spawn sub-agents on other hosts ([#273])
+- Dirigent on your Android phone: open `dirigent.sebba.dev/api/v0/download/stable/android-aarch64` there, again to update ([#321])
+- In a narrow window, the sidebar, the thread and the side panel show one at a time ([#321])
 - LaTeX formulas in messages show as math ([#290])
 - Turn on system notifications in Settings › Notifications, for when Dirigent isn't in focus ([#288])
 - Remote hosts send only what's new, compressed once both sides are on 0.0.13 ([#284], [#303], [#304], [#305], [#306])
@@ -79,6 +81,7 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 [#317]: https://forge.sebba.dev/izvir/dirigent/changes/317
 [#318]: https://forge.sebba.dev/izvir/dirigent/changes/318
 [#319]: https://forge.sebba.dev/izvir/dirigent/changes/319
+[#321]: https://forge.sebba.dev/izvir/dirigent/changes/321
 [#320]: https://forge.sebba.dev/izvir/dirigent/changes/320
 [#322]: https://forge.sebba.dev/izvir/dirigent/changes/322
 

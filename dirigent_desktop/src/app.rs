@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 actions!(
     dirigent,
-    [NewThread, Dismiss, FocusComposer, ToggleSidebar, ToggleLog, Quit, TextBigger, TextSmaller, TextReset, TogglePerformance]
+    [NewThread, Dismiss, Back, FocusComposer, ToggleSidebar, ToggleLog, Quit, TextBigger, TextSmaller, TextReset, TogglePerformance]
 );
 
 pub const KEY_CONTEXT: &str = "Dirigent";
@@ -414,6 +414,16 @@ pub enum Section {
     Workpool,
 }
 
+impl Modal {
+    pub fn label(self) -> &'static str {
+        match self {
+            Modal::Settings => "Settings",
+            Modal::Usage => "Usage",
+            Modal::Changelog => "What's new",
+        }
+    }
+}
+
 impl Section {
     const ALL: [Section; 2] = [Section::Inbox, Section::Workpool];
 
@@ -511,6 +521,8 @@ pub struct Dirigent {
     pub menu: Option<Menu>,
     pub(crate) menu_dismissed: bool,
     pub caption_press: bool,
+    window_width: f32,
+    pub at_sidebar: bool,
     pub sidebar_width: f32,
     pub sidebar_hidden: bool,
     pub sidebar_peek: bool,
@@ -708,6 +720,8 @@ impl Dirigent {
             menu: None,
             menu_dismissed: false,
             caption_press: false,
+            window_width: 0.,
+            at_sidebar: true,
             sidebar_width,
             sidebar_hidden: false,
             sidebar_peek: false,
@@ -864,6 +878,11 @@ impl Dirigent {
 
     pub fn host(&self, name: &str) -> Option<&HostState> {
         self.hosts.iter().find(|h| h.name == name)
+    }
+
+    pub fn default_host(&self) -> Option<&HostState> {
+        let up = |h: &&HostState| h.status == HostStatus::Connected;
+        self.host(hosts::LOCAL).or_else(|| self.hosts.iter().find(up)).or(self.hosts.first())
     }
 
     pub fn connected(&self, host: &str) -> bool {
@@ -1356,7 +1375,7 @@ impl Dirigent {
                             }
                         }
                     } else {
-                        self.show(Pane::Inbox, cx);
+                        self.leave_pane(cx);
                     }
                 }
                 self.drop_gone_thread(cx);
@@ -1709,6 +1728,7 @@ impl Dirigent {
     fn set_pane(&mut self, pane: Pane, cx: &mut Context<Self>) {
         self.renaming.take_if(|r| matches!(r, Renaming::Project(_) | Renaming::Thread { at: ThreadAt::List, .. }));
         self.add_project = None;
+        self.at_sidebar = false;
         let (from, to) = (composer_key(&self.pane), composer_key(&pane));
         let (leaving, entering) = (from != to && from.is_some(), from != to && to.is_some());
         if leaving {
@@ -1755,9 +1775,38 @@ impl Dirigent {
         self.open_pane(&value, cx);
     }
 
+    fn leave_pane(&mut self, cx: &mut Context<Self>) {
+        self.show(Pane::Inbox, cx);
+        self.at_sidebar = true;
+    }
+
+    pub fn leave_shown(&mut self, cx: &mut Context<Self>) {
+        if self.add_project.is_some() {
+            self.close_add_project(cx);
+        } else if self.modal.is_some() {
+            self.close_modal(cx);
+        } else if self.panel_open() {
+            self.toggle_panel(cx);
+        } else {
+            self.leave_pane(cx);
+        }
+    }
+
+    pub fn menu_width(&self, width: f32) -> f32 {
+        width.min(self.window_width - menu::FRAME_W)
+    }
+
+    fn compact_part(&self) -> Part {
+        match () {
+            _ if self.at_sidebar => Part::Sidebar,
+            _ if self.panel_open() => Part::Panel,
+            _ => Part::Pane,
+        }
+    }
+
     fn go_back(&mut self, cx: &mut Context<Self>) {
         let back = self.cache.lock().unwrap().get(PANE_KEY);
-        self.show(Pane::Inbox, cx);
+        self.leave_pane(cx);
         if let Some(value) = back {
             self.open_pane(&value, cx);
             self.remember_pane();
@@ -1972,7 +2021,7 @@ impl Dirigent {
             self.close_menu(cx);
         } else if self.open_menu(Menu::Base, cx) {
             self.base_search.update(cx, |input, cx| input.set_text("", window, cx));
-            self.focus(self.base_search.focus_handle(cx), cx);
+            self.focus_search(&self.base_search, cx);
         }
     }
 
@@ -2098,8 +2147,26 @@ impl Dirigent {
         .detach();
     }
 
+    /// On Android a focused input opens the on-screen keyboard, over the thread.
     pub fn focus_composer(&self, cx: &mut Context<Self>) {
-        self.focus(self.composer.focus_handle(cx), cx);
+        if theme::TOUCH { self.focus_root(cx) } else { self.type_message(cx) }
+    }
+
+    pub fn type_message(&self, cx: &mut Context<Self>) {
+        let (window, composer) = (self.window, self.composer.focus_handle(cx));
+        cx.defer(move |cx| {
+            let type_there = |_, window: &mut Window, cx: &mut App| {
+                window.focus(&composer, cx);
+                window.request_virtual_keyboard();
+            };
+            window.update(cx, type_there).ok();
+        });
+    }
+
+    fn focus_search(&self, input: &Entity<TextInput>, cx: &mut Context<Self>) {
+        if !theme::TOUCH {
+            self.focus(input.focus_handle(cx), cx);
+        }
     }
 
     pub fn focus_root(&self, cx: &mut Context<Self>) {
@@ -2126,7 +2193,7 @@ impl Dirigent {
         self.menu = None;
         self.selection.clear();
         self.refresh_draft_vcs();
-        self.focus_composer(cx);
+        self.type_message(cx);
         cx.notify();
     }
 
@@ -2167,7 +2234,7 @@ impl Dirigent {
             return;
         }
         self.target_search.update(cx, |input, cx| input.set_text("", window, cx));
-        self.focus(self.target_search.focus_handle(cx), cx);
+        self.focus_search(&self.target_search, cx);
     }
 
     pub fn filtered_targets(&self, cx: &App) -> Vec<projects::Group> {
@@ -2213,7 +2280,7 @@ impl Dirigent {
     pub fn delete_thread(&mut self, host: &str, thread_id: &str, cx: &mut Context<Self>) {
         self.change(host, Change::Delete { thread_id: thread_id.to_owned() });
         if self.open().is_some_and(|t| t.host == host && t.id == thread_id) {
-            self.show(Pane::Inbox, cx);
+            self.leave_pane(cx);
         }
         let _ = self.cache.lock().unwrap().remove_draft(host, thread_id);
         self.menu = None;
@@ -2453,7 +2520,9 @@ impl Dirigent {
         self.modal = None;
         self.menu = None;
         self.cancel_login(cx);
-        self.hosts_tab.form = None;
+        if self.onboarding.is_none() {
+            self.hosts_tab.form = None;
+        }
         self.drop_mcp_form();
         self.usage.hover = None;
         self.selection.clear();
@@ -2595,7 +2664,7 @@ impl Dirigent {
             return None;
         }
         let view = window.viewport_size();
-        let width = if self.onboarding.is_some() || bg.reach == Reach::Full {
+        let width = if self.onboarding.is_some() || bg.reach == Reach::Full || theme::compact() {
             view.width
         } else {
             u(self.sidebar_width + 2. * theme::GUTTER).min(view.width)
@@ -2764,6 +2833,7 @@ impl Dirigent {
         match t.panel {
             Panel::Open => true,
             Panel::Closed => false,
+            Panel::Auto if theme::compact() => false,
             Panel::Auto => {
                 t.screen.is_some() || t.log.is_some() || (self.panel_shows(PanelPart::Lineage) && self.lineage(&t.host, &t.id).is_some())
             }
@@ -2940,6 +3010,9 @@ impl Dirigent {
         let (next, complete) = (form.next_unanswered(cx), form.complete(cx));
         if let Some(i) = next {
             self.show_ask_tab(ask_id, i, cx);
+            if theme::TOUCH {
+                self.focus_root(cx);
+            }
         } else if complete {
             self.answer_ask(ask_id, cx);
         }
@@ -2968,7 +3041,7 @@ impl Dirigent {
             input.move_to(before.len() + cursor, window, cx);
         });
         self.save_draft(cx);
-        self.focus_composer(cx);
+        self.type_message(cx);
         cx.notify();
     }
 
@@ -3047,10 +3120,11 @@ impl Dirigent {
         if text.is_empty() {
             return;
         }
+        let Some(host) = self.default_host().map(|h| h.name.clone()) else { return };
         let id = self.next_id();
         self.settings.test_request = Some((id, Instant::now()));
         self.settings.test_result = None;
-        self.net.send(hosts::LOCAL, ClientMessage::GenerateTitle { id, title: self.config.title.clone(), text });
+        self.net.send(&host, ClientMessage::GenerateTitle { id, title: self.config.title.clone(), text });
         cx.notify();
     }
 
@@ -3077,6 +3151,7 @@ impl Dirigent {
             self.vcs_asked.retain(|(h, _)| *h != name);
             if self.open().is_some_and(|t| t.host == name) {
                 self.set_pane(Pane::Inbox, cx);
+                self.at_sidebar = true;
             }
             if !wanted.contains_key(&name) {
                 self.links.retain(|(h, _), _| *h != name);
@@ -3197,7 +3272,7 @@ impl Dirigent {
         cx.defer(move |cx| {
             window.update(cx, |_, window, cx| input.update(cx, |i, cx| i.set_text("", window, cx))).ok();
         });
-        self.focus(self.link_search.focus_handle(cx), cx);
+        self.focus_search(&self.link_search, cx);
         cx.notify();
     }
 
@@ -3258,6 +3333,9 @@ impl Dirigent {
 
     pub fn show_thread_menu(&mut self, host: &str, id: &str, at: ThreadAt, pointer: Point<Pixels>, cx: &mut Context<Self>) {
         self.finish_rename(false, cx);
+        if thread::menu_has_actions(at) {
+            self.request_thread_vcs(host, id);
+        }
         self.menu = Some(Menu::ThreadActions { host: host.to_owned(), id: id.to_owned(), at, pointer });
         cx.notify();
     }
@@ -3521,7 +3599,7 @@ impl Dirigent {
     pub fn open_all_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.model_search.update(cx, |input, cx| input.set_text("", window, cx));
         self.menu = Some(Menu::AllModels);
-        self.focus(self.model_search.focus_handle(cx), cx);
+        self.focus_search(&self.model_search, cx);
         cx.notify();
     }
 
@@ -3891,40 +3969,43 @@ impl Dirigent {
         }
     }
 
-    pub fn dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
+    fn close_topmost(&mut self, cx: &mut Context<Self>) -> bool {
         if self.preview.is_some() {
             self.set_preview(None, cx);
-            return;
-        }
-        if self.screen_preview {
+        } else if self.screen_preview {
             self.set_screen_preview(false, cx);
-            return;
-        }
-        if self.menu.is_some() {
+        } else if self.menu.is_some() {
             self.close_menu(cx);
-            return;
-        }
-        if self.add_project.is_some() {
-            return self.close_add_project(cx);
-        }
-        if self.onboarding_taking_input() {
-            return;
-        }
-        if self.close_host_form_on_escape(cx) || self.close_mcp_form_on_escape(cx) {
-            return;
-        }
-        if self.modal.is_some() {
-            return self.close_modal(cx);
-        }
-        if self.renaming.take().is_some() {
+        } else if self.add_project.is_some() {
+            self.close_add_project(cx);
+        } else if self.onboarding_taking_input() && self.modal.is_none() {
+            return false;
+        } else if self.close_host_form_on_escape(cx) || self.close_mcp_form_on_escape(cx) {
+        } else if self.modal.is_some() {
+            self.close_modal(cx);
+        } else if self.renaming.take().is_some() {
             self.focus(self.focus_handle.clone(), cx);
-            return cx.notify();
+        } else if !self.end_edit(cx) && !self.selection.clear() {
+            return false;
         }
-        if self.end_edit(cx) {
-            return cx.notify();
+        cx.notify();
+        true
+    }
+
+    pub fn back(&mut self, _: &Back, _: &mut Window, cx: &mut Context<Self>) {
+        if self.close_topmost(cx) || self.onboarding_back(cx) {
+            return;
         }
-        if self.selection.clear() {
-            cx.notify();
+        if theme::compact() && !self.at_sidebar && !self.onboarding_taking_input() {
+            self.leave_shown(cx);
+        } else {
+            // Android handles a back key (or gesture) that the app lets through: it leaves the app.
+            cx.propagate();
+        }
+    }
+
+    pub fn dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
+        if self.close_topmost(cx) || self.onboarding_taking_input() {
             return;
         }
         if matches!(self.pane, Pane::Projects) {
@@ -3952,6 +4033,12 @@ impl Dirigent {
 
     pub fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
         if self.typed_bracket("[", window, cx) || self.onboarding_taking_input() {
+            return;
+        }
+        if theme::compact() {
+            if !self.at_sidebar {
+                self.leave_pane(cx);
+            }
             return;
         }
         self.set_sidebar_hidden(!self.sidebar_hidden, cx);
@@ -4237,7 +4324,7 @@ impl Dirigent {
         t.editing = Some(Editing { entry_id, stash, images: stash_images });
         self.menu = None;
         self.set_composer(input::Content { selection: text.len()..text.len(), text, reversed: false }, cx);
-        self.focus_composer(cx);
+        self.type_message(cx);
         cx.notify();
     }
 
@@ -4441,11 +4528,12 @@ impl Dirigent {
     }
 
     pub fn toggle_log(&mut self, key: usize, cx: &mut Context<Self>) {
+        let shown = self.panel_open();
         let Pane::Thread(t) = &mut self.pane else { return };
-        if t.log == Some(key) {
+        if shown && t.log == Some(key) {
             self.close_panel();
         } else {
-            t.panel = Panel::Auto;
+            t.panel = if theme::compact() { Panel::Open } else { Panel::Auto };
             self.log_on = true;
             if !self.panel_shows(PanelPart::Log) {
                 self.set_panel_hidden(None);
@@ -4642,6 +4730,11 @@ fn track_mouse(cx: &mut Context<Dirigent>) -> impl IntoElement {
                     moved.update(cx, |this, cx| this.on_mouse_move(ev, window, cx)).ok();
                 }
             });
+            window.on_mouse_event(|ev: &gpui::LongPressEvent, phase, window, cx| {
+                if phase == gpui::DispatchPhase::Bubble && ev.phase == gpui::TouchPhase::Started && !window.default_prevented() {
+                    right_click(ev.start_position, window, cx);
+                }
+            });
             let released = this.clone();
             window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
                 if phase == gpui::DispatchPhase::Bubble && ev.button == MouseButton::Left {
@@ -4652,6 +4745,21 @@ fn track_mouse(cx: &mut Context<Dirigent>) -> impl IntoElement {
     )
     .absolute()
     .size_0()
+}
+
+fn right_click(at: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    // Claims the long press: gpui otherwise makes a tap of letting go.
+    window.prevent_default();
+    let press = gpui::MouseDownEvent {
+        button: MouseButton::Right,
+        position: at,
+        modifiers: Default::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    window.defer(cx, move |window, cx| {
+        window.dispatch_event(gpui::InputEvent::to_platform_input(press), cx);
+    });
 }
 
 fn drive_bench(app: gpui::WeakEntity<Dirigent>, window: &mut Window) {
@@ -4760,6 +4868,8 @@ impl Render for Dirigent {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // gpui's spacing (`p_2`, `gap_1`, ...) is in rems: 16px, zoomed like every `u` size.
         window.set_rem_size(u(16.));
+        self.window_width = window.viewport_size().width / u(1.);
+        theme::set_compact(self.window_width);
         self.take_drawn_frames(cx);
         self.selection.forget_laid(Doc::Changelog);
         if !self.panel_open() {
@@ -4780,7 +4890,21 @@ impl Render for Dirigent {
         if self.onboarding.as_ref().is_some_and(|s| s.leaving.is_some()) {
             window.request_animation_frame();
         }
+        let covered = window.insets().effective();
+        let behind_the_bars = if theme::compact() && (!self.at_sidebar || self.modal.is_some()) { fill } else { theme::t().canvas };
         let app = (!self.onboarding_taking_input()).then(|| {
+            if theme::compact() {
+                let part = self.compact_part();
+                let at_sidebar = part == Part::Sidebar;
+                return div()
+                    .relative()
+                    .size_full()
+                    .when(opacity < 1., |d| d.opacity(opacity))
+                    .when(at_sidebar && bg.reach == Reach::Edge, |d| d.children(self.field.layer(px(0.))))
+                    .when(!at_sidebar, |d| d.bg(rgba(fill)))
+                    .when(titlebar::CUSTOM && !at_sidebar, |d| d.child(titlebar::strip(cx)))
+                    .child(self.island(part));
+            }
             let side_panel = self.panel_open().then(|| div().w(u(self.log_width)).min_w_0().h_full().child(self.island(Part::Panel)));
             let main = div()
                 .flex_1()
@@ -4819,41 +4943,14 @@ impl Render for Dirigent {
             None if self.onboarding_taking_input() => format!("{KEY_CONTEXT} {}", onboarding::KEY_CONTEXT),
             None => KEY_CONTEXT.to_owned(),
         };
-        div()
-            .key_context(key_context.as_str())
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(menu::up))
-            .on_action(cx.listener(menu::down))
-            .on_action(cx.listener(menu::left))
-            .on_action(cx.listener(menu::right))
-            .on_action(cx.listener(menu::pick))
-            .on_action(cx.listener(Self::new_thread))
-            .on_action(cx.listener(Self::dismiss))
-            .on_action(cx.listener(Self::focus_composer_key))
-            .on_action(cx.listener(Self::toggle_sidebar))
-            .on_action(cx.listener(Self::toggle_log_key))
-            .on_action(|_: &Quit, _, cx| cx.quit())
-            .on_action(cx.listener(Self::text_bigger))
-            .on_action(cx.listener(Self::text_smaller))
-            .on_action(cx.listener(Self::text_reset))
-            .on_action(cx.listener(Self::toggle_performance))
-            .on_action(cx.listener(Self::copy_selection))
-            .on_action(cx.listener(Self::open_app_link))
-            .on_action(cx.listener(Self::on_link_menu))
-            .on_action(cx.listener(Self::onboarding_continue))
-            .child(reset_press_flags(cx))
-            .child(track_mouse(cx))
-            .child(note_input(self.last_input.clone()))
-            .relative()
-            .size_full()
+        let shown = div()
+            .absolute()
+            .top(covered.top)
+            .right(covered.right)
+            .bottom(covered.bottom)
+            .left(covered.left)
             .flex()
             .flex_row()
-            .bg(rgba(theme::t().canvas))
-            .text_color(rgba(theme::t().fg))
-            .font_family(self.fonts.ui.clone())
-            // No ligatures, anywhere: `calt` is what Lilex uses for them, `liga` for good measure.
-            .font_features(FontFeatures::new([(FontFeatureTag::CALT, 0), (FontFeatureTag::expect_valid(*b"liga"), 0)]))
-            .text_size(text::base())
             .children(field)
             .children(app)
             .children(self.onboarding.is_some().then(|| onboarding::render(self, cx)))
@@ -4872,7 +4969,42 @@ impl Render for Dirigent {
             .children(thread::context_menu(self, cx))
             .children(toasts::corner(self, cx))
             .children(self.performance_overlay.then(|| div().absolute().inset_0().child(self.island(Part::Perf))))
-            .when(titlebar::CUSTOM, |d| d.child(titlebar::controls(window)))
+            .when(titlebar::CUSTOM, |d| d.child(titlebar::controls(window)));
+        div()
+            .key_context(key_context.as_str())
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(menu::up))
+            .on_action(cx.listener(menu::down))
+            .on_action(cx.listener(menu::left))
+            .on_action(cx.listener(menu::right))
+            .on_action(cx.listener(menu::pick))
+            .on_action(cx.listener(Self::new_thread))
+            .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(Self::back))
+            .on_action(cx.listener(Self::focus_composer_key))
+            .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(Self::toggle_log_key))
+            .on_action(|_: &Quit, _, cx| cx.quit())
+            .on_action(cx.listener(Self::text_bigger))
+            .on_action(cx.listener(Self::text_smaller))
+            .on_action(cx.listener(Self::text_reset))
+            .on_action(cx.listener(Self::toggle_performance))
+            .on_action(cx.listener(Self::copy_selection))
+            .on_action(cx.listener(Self::open_app_link))
+            .on_action(cx.listener(Self::on_link_menu))
+            .on_action(cx.listener(Self::onboarding_continue))
+            .child(reset_press_flags(cx))
+            .child(track_mouse(cx))
+            .child(note_input(self.last_input.clone()))
+            .relative()
+            .size_full()
+            .bg(rgba(behind_the_bars))
+            .text_color(rgba(theme::t().fg))
+            .font_family(self.fonts.ui.clone())
+            // No ligatures, anywhere: `calt` is what Lilex uses for them, `liga` for good measure.
+            .font_features(FontFeatures::new([(FontFeatureTag::CALT, 0), (FontFeatureTag::expect_valid(*b"liga"), 0)]))
+            .text_size(text::base())
+            .child(shown)
     }
 }
 

@@ -82,7 +82,7 @@ impl State {
 }
 
 pub fn render(this: &Dirigent, state: &State, cx: &mut Context<Dirigent>) -> AnyElement {
-    modal::frame(div().w(u(WIDTH)).child(page(this, state, cx)), cx)
+    modal::frame(div().w(u(WIDTH)).child(page(this, state, cx)), this, cx)
 }
 
 pub fn page(this: &Dirigent, state: &State, cx: &mut Context<Dirigent>) -> Div {

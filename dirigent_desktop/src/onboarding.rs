@@ -1,12 +1,13 @@
 use crate::ambient::{Pattern, Reach};
 use crate::app::{Dirigent, Target};
 use crate::cache::Cache;
-use crate::hosts;
+use crate::hosts_tab::{self, HostAuth};
 use crate::icons::icon;
 use crate::lists::scroll;
+use crate::net::RUNS_A_SERVICE;
 use crate::projects::Group;
 use crate::theme::{self, Theme, text, u};
-use crate::{add_project, config, proxy, settings, titlebar};
+use crate::{add_project, config, hosts, proxy, settings, titlebar};
 use gpui::{
     Animation, AnimationExt, AnyElement, Context, Div, Font, FontWeight, Image, ImageFormat, Pixels, SharedString, Stateful, Window,
     actions, div, font, img, prelude::*, rgba,
@@ -37,17 +38,23 @@ pub enum Step {
     Look,
     Proxy,
     Project,
+    Host,
 }
 
 impl Step {
-    const ALL: [Step; 4] = [Step::Welcome, Step::Look, Step::Proxy, Step::Project];
+    const ALL: &[Step] =
+        if RUNS_A_SERVICE { &[Step::Welcome, Step::Look, Step::Proxy, Step::Project] } else { &[Step::Welcome, Step::Look, Step::Host] };
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|s| *s == self).unwrap_or(0)
+    }
 
     fn next(self) -> Option<Step> {
-        Self::ALL.get(self as usize + 1).copied()
+        Self::ALL.get(self.index() + 1).copied()
     }
 
     fn prev(self) -> Option<Step> {
-        (self as usize).checked_sub(1).map(|i| Self::ALL[i])
+        self.index().checked_sub(1).map(|i| Self::ALL[i])
     }
 }
 
@@ -102,13 +109,28 @@ impl Dirigent {
         match step {
             Step::Proxy => self.enter_proxy_settings(cx),
             Step::Project if self.groups().0.is_empty() => self.open_add_project(cx),
+            Step::Host if self.hosts.is_empty() => {
+                self.add_host_form(HostAuth::None, cx);
+                self.focus_root(cx);
+            }
             _ => self.focus_root(cx),
         }
         cx.notify();
     }
 
+    pub(crate) fn onboarding_back(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(prev) = self.onboarding.as_ref().filter(|s| s.leaving.is_none()).and_then(|s| s.step.prev()) else { return false };
+        self.set_onboarding_step(prev, cx);
+        true
+    }
+
+    fn onboarding_starts_a_thread(&self) -> bool {
+        RUNS_A_SERVICE && !self.groups().0.is_empty()
+    }
+
     fn leave_onboarding_step(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
+        self.hosts_tab.form = None;
         if self.add_project.is_some() {
             self.close_add_project(cx);
         }
@@ -118,7 +140,7 @@ impl Dirigent {
         let Some(s) = self.onboarding.as_ref().filter(|s| s.leaving.is_none()) else { return };
         match s.step.next() {
             Some(step) => self.set_onboarding_step(step, cx),
-            None => self.finish_onboarding(!self.groups().0.is_empty(), cx),
+            None => self.finish_onboarding(self.onboarding_starts_a_thread(), cx),
         }
     }
 
@@ -187,8 +209,9 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
         Step::Look => column("Choose a look", scroll("onboarding-look", look(this, s, cx)), this, s, cx),
         Step::Proxy => column("Connect your proxy", scroll("onboarding-proxy", proxy_step(this, cx)), this, s, cx),
         Step::Project => column("Add a project", project(this, cx), this, s, cx),
+        Step::Host => column("Add a host", scroll("onboarding-host", host_step(this, cx)), this, s, cx),
     };
-    let body = div().flex_1().min_h_0().flex().flex_row().justify_center().px_8().child(step);
+    let body = div().flex_1().min_h_0().flex().flex_row().justify_center().px(u(if theme::compact() { 20. } else { 32. })).child(step);
     let gone = s.leave().map_or(0., |k| smooth(span(k, 0., 0.45)));
     let lift = u(24. * gone);
     div()
@@ -258,7 +281,8 @@ fn sized(svg: &str, size: u32) -> String {
 
 fn welcome(this: &Dirigent, s: &State, cx: &mut Context<Dirigent>) -> Div {
     let t = theme::t();
-    let (title_size, title_line, version_size, version_line) = (u(64.), u(72.), u(18.), u(24.));
+    let (title_size, title_line) = if theme::compact() { (u(44.), u(52.)) } else { (u(64.), u(72.)) };
+    let (version_size, version_line) = (u(18.), u(24.));
     let card = !s.titled;
     let letters = "Dirigent".chars().enumerate().map(|(i, c)| {
         let letter = div().child(c.to_string());
@@ -316,15 +340,22 @@ fn welcome(this: &Dirigent, s: &State, cx: &mut Context<Dirigent>) -> Div {
         .text_color(rgba(t.fg_2))
         .child(dirigent_protocol::release::VERSION);
     let tagline = div().mt_4().text_size(u(16.)).text_color(rgba(t.fg_1)).child("Best way to combobulate your codebase");
-    let buttons = div().mt_8().flex().flex_row().items_center().gap_3().child(set_up).child(skip);
+    let buttons = div().mt_8().flex().flex_row().flex_wrap().items_center().gap_3().child(set_up).child(skip);
     let mark = div().size(u(LOGO)).flex_shrink_0().child(img(logo((LOGO * theme::zoom()).round() as u32)).size_full());
     let words = div()
         .flex()
         .flex_col()
-        .child(div().flex().flex_row().items_start().gap_3().child(name).child(after(version, "onboarding-version", 1250., 500., 0.)))
+        .child(div().flex().flex_row().flex_wrap().items_start().gap_x_3().child(name).child(after(
+            version,
+            "onboarding-version",
+            1250.,
+            500.,
+            0.,
+        )))
         .child(after(tagline, "onboarding-tagline", 1400., 600., 8.))
         .child(after(buttons, "onboarding-buttons", 1700., 550., 0.));
-    let stack = div().flex().flex_row().items_center().gap(u(48.)).child(after(mark, "onboarding-mark", 0., 700., 14.)).child(words);
+    let stack = div().flex().map(|d| if theme::compact() { d.flex_col() } else { d.flex_row().items_center() });
+    let stack = stack.gap(u(if theme::compact() { 32. } else { 48. })).child(after(mark, "onboarding-mark", 0., 700., 14.)).child(words);
     div().flex_shrink_1().min_w_0().h_full().flex().flex_col().justify_center().pb(u(titlebar::HEIGHT)).child(if card {
         stack.into_any_element()
     } else {
@@ -373,8 +404,8 @@ fn column(title: &'static str, content: impl IntoElement, this: &Dirigent, s: &S
         .h_full()
         .flex()
         .flex_col()
-        .pt(u(56.))
-        .pb_8()
+        .pt(u(if theme::compact() { 16. } else { 56. }))
+        .pb(u(if theme::compact() { 16. } else { 32. }))
         .child(enter(header, "onboarding-title", s, 0.))
         .child(enter(body, "onboarding-body", s, STEP_STAGGER))
         .child(footer(this, s.step, cx))
@@ -387,12 +418,13 @@ fn footer(this: &Dirigent, step: Step, cx: &mut Context<Dirigent>) -> Div {
     let note = match step {
         Step::Proxy if !this.has_models() => Some("Agents can't run until a host has a proxy with models."),
         Step::Project if this.groups().0.is_empty() => Some("Or add one later, from the sidebar."),
+        Step::Host if this.hosts.is_empty() => Some("Or add one later, in Settings."),
         _ => None,
     };
     let label = match step.next() {
         Some(_) => "Continue",
-        None if this.groups().0.is_empty() => "Done",
-        None => "Start a thread",
+        None if this.onboarding_starts_a_thread() => "Start a thread",
+        None => "Done",
     };
     let next = primary("onboarding-next", label).on_click(cx.listener(|this, _, _, cx| this.onboarding_next(cx)));
     div()
@@ -441,6 +473,13 @@ fn proxy_step(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
     let about = div().text_color(rgba(theme::t().fg_1)).child(format!("{about}{ask}"));
     let note = declared.then(settings::declared_note);
     div().flex().flex_col().gap_4().pb_2().children(note).child(about).child(proxy::body(this, cx))
+}
+
+fn host_step(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
+    let about = "Your agents run on your computers, and this app connects to them. Add one by its Tailscale name, or by the \
+                 wss:// address of a public one.";
+    let about = div().text_color(rgba(theme::t().fg_1)).child(about);
+    div().flex().flex_col().gap_4().pb_2().child(about).child(hosts_tab::list(this, cx))
 }
 
 fn swatch(name: &str, p: &Theme, selected: bool, cx: &mut Context<Dirigent>) -> Stateful<Div> {

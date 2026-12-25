@@ -12,6 +12,9 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+/// gpui shows none on Android, which also stops the app in the background.
+pub const SUPPORTED: bool = !cfg!(target_os = "android");
+
 const BODY_CHARS: usize = 200;
 const APP_TAG: &str = "app";
 const COLUMN_W: f32 = 110.;

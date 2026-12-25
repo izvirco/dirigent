@@ -2,9 +2,9 @@ use crate::app::{Dirigent, Menu, Modal};
 use crate::icons::icon;
 use crate::input::{self, Submitted, TextInput};
 use crate::menu::{self, Side};
-use crate::net::HostStatus;
+use crate::net::{HostStatus, RUNS_A_SERVICE};
 use crate::projects::HostState;
-use crate::settings::{self, field, kept_in, section};
+use crate::settings::{self, field, kept_in, name_cell, section};
 use crate::theme::{self, text, u};
 use dirigent_service::hosts::{self, Auth, Host};
 use gpui::{AnyElement, Context, Div, Entity, Focusable, FontWeight, SharedString, Stateful, div, prelude::*, rgba};
@@ -40,7 +40,9 @@ impl HostAuth {
 
     fn hint(self) -> &'static str {
         match self {
-            HostAuth::None => "tailscale, ssh or plain ws",
+            // Android has no `ssh` to run.
+            HostAuth::None if RUNS_A_SERVICE => "tailscale, ssh or plain ws",
+            HostAuth::None => "tailscale or plain ws",
             HostAuth::Key => "a public host's key",
             HostAuth::Forge => "a public host signed in as you",
         }
@@ -56,7 +58,8 @@ impl HostAuth {
 
     fn placeholder(self) -> &'static str {
         match self {
-            HostAuth::None => "host, ssh://user@host or ws://host:7777/ws",
+            HostAuth::None if RUNS_A_SERVICE => "host, ssh://user@host or ws://host:7777/ws",
+            HostAuth::None => "host or ws://host:7777/ws",
             HostAuth::Key | HostAuth::Forge => "wss://host/ws",
         }
     }
@@ -236,7 +239,11 @@ fn put(list: &mut BTreeMap<String, Host>, editing: Option<&str>, name: String, h
 
 pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> Vec<Div> {
     let path = hosts::path();
-    let declared = dirigent_service::declared(&path);
+    kept_in(&path, dirigent_service::declared(&path), vec![section("Hosts", list(this, cx))])
+}
+
+pub fn list(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
+    let declared = dirigent_service::declared(&hosts::path());
     let form = this.hosts_tab.form.as_ref();
     let editing = form.and_then(|f| f.editing.as_deref());
     let rows: Vec<AnyElement> = this
@@ -254,7 +261,7 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> Vec<Div> {
         None if declared => None,
         None => Some(div().flex().flex_row().pt_3().child(add_button(this, cx))),
     };
-    kept_in(&path, declared, vec![section("Hosts", theme::stack().children(rows).children(below))])
+    theme::stack().children(rows).children(below)
 }
 
 fn row(this: &Dirigent, h: &HostState, editable: bool, cx: &mut Context<Dirigent>) -> Stateful<Div> {
@@ -277,22 +284,24 @@ fn row(this: &Dirigent, h: &HostState, editable: bool, cx: &mut Context<Dirigent
             d.cursor_pointer().hover(|d| d.bg(rgba(t.hover))).on_click(cx.listener(move |this, _, _, cx| this.edit_host_form(&edit, cx)))
         })
         .child(theme::dot(state.dot))
-        .child(div().w(u(110.)).flex_shrink_0().truncate().font_weight(FontWeight::MEDIUM).child(name.clone()))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .font_family(this.fonts.mono.clone())
-                .text_size(text::sm())
-                .text_color(rgba(t.fg_1))
-                .child(h.config.url.clone()),
-        )
-        .child(div().w(u(64.)).flex_shrink_0().text_size(text::sm()).text_color(rgba(t.fg_2)).children(auth))
+        .child(name_cell(name.clone(), 110.))
+        .when(!theme::compact(), |d| {
+            d.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(this.fonts.mono.clone())
+                    .text_size(text::sm())
+                    .text_color(rgba(t.fg_1))
+                    .child(h.config.url.clone()),
+            )
+            .child(div().w(u(64.)).flex_shrink_0().text_size(text::sm()).text_color(rgba(t.fg_2)).children(auth))
+        })
         .child(
             div()
                 .id(SharedString::from(format!("host-status/{name}")))
-                .min_w(u(104.))
+                .when(!theme::compact(), |d| d.min_w(u(104.)))
                 .flex_shrink_0()
                 .flex()
                 .flex_row()
@@ -338,7 +347,7 @@ fn actions(name: &str, editable: bool, cx: &mut Context<Dirigent>) -> Div {
             .child(icon(icon_name, t.fg_1))
     };
     let (edit, remove) = (name.to_owned(), name.to_owned());
-    div().w(u(48.)).flex_shrink_0().flex().flex_row().opacity(0.).group_hover("host-row", |d| d.opacity(1.)).when(editable, |d| {
+    theme::revealed(div(), "host-row", false).w(u(48.)).flex_shrink_0().flex().flex_row().when(editable, |d| {
         d.child(button(format!("edit-host/{name}"), "pencil").tooltip(theme::tooltip("Edit")).on_click(cx.listener(
             move |this, _, _, cx| {
                 cx.stop_propagation();

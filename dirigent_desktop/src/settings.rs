@@ -6,7 +6,6 @@ use crate::input::{self, TextInput};
 use crate::lists::scroll;
 use crate::menu::{self, Side};
 use crate::modal;
-use crate::net::HostStatus;
 use crate::theme::{self, dollars, kilo, text, u};
 use crate::thread::duration;
 use crate::{config, hosts};
@@ -118,19 +117,20 @@ impl State {
 pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
     let t = theme::t();
     let open = this.settings.tab;
-    let nav = div()
-        .w(u(NAV_W))
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .p_2()
-        .rounded_l_lg()
-        .bg(rgba(t.canvas))
-        .border_r_1()
-        .border_color(rgba(t.line_soft))
-        .child(div().h(u(32.)).px_2().flex().items_center().font_weight(FontWeight::MEDIUM).child("Settings"))
-        .children(Tab::ALL.map(|tab| nav_item(tab, tab == open, cx)));
+    let tabs = Tab::ALL.into_iter().filter(|tab| *tab != Tab::Notifications || crate::notifications::SUPPORTED);
+    let tabs: Vec<_> = tabs.map(|tab| nav_item(tab, tab == open, cx).flex_shrink_0()).collect();
+    let nav = div().id("settings-nav").flex_shrink_0().flex().gap_0p5().p_2().border_color(rgba(t.line_soft));
+    let nav = if theme::compact() {
+        nav.flex_row().overflow_x_scroll().border_b_1().children(tabs)
+    } else {
+        nav.w(u(NAV_W))
+            .flex_col()
+            .rounded_l_lg()
+            .bg(rgba(t.canvas))
+            .border_r_1()
+            .child(div().h(u(32.)).px_2().flex().items_center().font_weight(FontWeight::MEDIUM).child("Settings"))
+            .children(tabs)
+    };
     let declared = config::declared();
     let in_config = |sections: Vec<Div>| kept_in(&config::path(), declared, sections);
     let sections = match open {
@@ -143,9 +143,13 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
         Tab::Hosts => hosts_tab::render(this, cx),
         Tab::Forge => crate::account::render(this, cx),
     };
-    let column = theme::stack().gap_8().px_8().py_6().children(sections);
-    let body = div().flex().flex_row().child(nav).child(div().flex_1().min_w_0().flex().flex_col().child(scroll("settings", column)));
-    modal::frame(modal::large(body), cx)
+    let column = theme::stack().gap_8().px(u(if theme::compact() { 16. } else { 32. })).py_6().children(sections);
+    let body = div()
+        .flex()
+        .map(|d| if theme::compact() { d.flex_col() } else { d.flex_row() })
+        .child(nav)
+        .child(div().flex_1().min_w_0().flex().flex_col().child(scroll("settings", column)));
+    modal::frame(modal::large(body), this, cx)
 }
 
 fn nav_item(tab: Tab, on: bool, cx: &mut Context<Dirigent>) -> Stateful<Div> {
@@ -225,6 +229,13 @@ fn sub_row(label: &'static str, control: impl IntoElement) -> Div {
         .child(control)
 }
 
+/// The name that starts a row, `width` wide. A compact window has no room for what is between
+/// it and the row's end, so there it takes that room.
+pub fn name_cell(name: String, width: f32) -> Div {
+    let cell = if theme::compact() { div().flex_1().min_w_0() } else { div().w(u(width)).flex_shrink_0() };
+    cell.truncate().font_weight(FontWeight::MEDIUM).child(name)
+}
+
 pub fn field(input: Entity<TextInput>) -> Div {
     let t = theme::t();
     div().w_full().px_3().py_1p5().rounded_md().bg(rgba(t.raised)).border_1().border_color(rgba(t.line)).text_size(text::sm()).child(input)
@@ -301,7 +312,7 @@ pub fn text_size(size: f32, cx: &mut Context<Dirigent>) -> Div {
 fn titles(this: &Dirigent, declared: bool, cx: &mut Context<Dirigent>) -> Div {
     let t = theme::t();
     let s = &this.settings;
-    let models = this.host(hosts::LOCAL).map(|h| h.models.clone()).unwrap_or_default();
+    let models = this.default_host().map(|h| h.models.clone()).unwrap_or_default();
 
     let model_open = this.menu == Some(Menu::TitleModel);
     let model_menu = model_open.then(|| {
@@ -315,11 +326,11 @@ fn titles(this: &Dirigent, declared: bool, cx: &mut Context<Dirigent>) -> Div {
             })
             .collect();
         if items.is_empty() {
-            let up = this.host(hosts::LOCAL).is_some_and(|h| h.status == HostStatus::Connected);
-            items.push(menu::header(if up {
-                "No models: set up the local host's proxy first (Proxy)"
+            let host = this.default_host().map_or(hosts::LOCAL, |h| h.name.as_str());
+            items.push(menu::header(if this.connected(host) {
+                format!("No models: set up the proxy of {host} first (Proxy)")
             } else {
-                "No models yet: the local host is still connecting"
+                format!("No models yet: {host} is still connecting")
             }));
         }
         menu::popup(Side::BelowRight { trigger_h: 26. }, items, cx)

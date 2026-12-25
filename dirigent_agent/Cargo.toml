@@ -33,6 +33,10 @@ fast_image_resize = { version = "5", features = ["image"] }
 jpeg-encoder = { version = "0.7", features = ["simd"] }
 unicode-normalization = "0.1"
 
+# rquickjs ships no bindings for Android. The app there runs no agent, but links it with the service.
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs = { version = "0.15", features = ["bindgen"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

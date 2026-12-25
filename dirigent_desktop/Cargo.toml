@@ -12,11 +12,11 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 rusqlite.workspace = true
-gpui = { git = "https://forge.sebba.dev/sebba/gpui.git", rev = "7657dca6a2e5a0d645b06eef72a413b76aae164a", features = [
+gpui = { git = "https://forge.sebba.dev/sebba/gpui.git", rev = "0bc1e0d088504278fac98a4feb072cb720996c02", features = [
   "profiler",
 ] }
 # font-kit: macOS's text system (without it gpui_platform_macos draws no text); the others, Linux's.
-gpui_platform = { git = "https://forge.sebba.dev/sebba/gpui.git", rev = "7657dca6a2e5a0d645b06eef72a413b76aae164a", features = [
+gpui_platform = { git = "https://forge.sebba.dev/sebba/gpui.git", rev = "0bc1e0d088504278fac98a4feb072cb720996c02", features = [
   "font-kit",
   "wayland",
   "x11",
@@ -57,6 +57,9 @@ ratex-parser = { version = "0.1.16", default-features = false }
 ratex-types = "0.1.16"
 ttf-parser = "0.25"
 mimalloc = { version = "0.1", default-features = false }
+
+[target.'cfg(target_os = "android")'.dependencies]
+gpui_platform_android = { git = "https://forge.sebba.dev/sebba/gpui.git", rev = "0bc1e0d088504278fac98a4feb072cb720996c02" }
 
 [build-dependencies]
 sha2 = "0.11"

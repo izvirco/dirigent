@@ -51,6 +51,23 @@ scripts/ui.sh run sh -c 'sqlite3 $UI_DIR/data/service.db "select id, name from t
 The app shows what the service pushes at once. Its own state (`data/desktop.db`: model, drafts, pane) is read at
 launch only. What it copied: the screen's `clipboard_read({include_text: true})`.
 
+## The Android app
+
+`scripts/phone.sh start` boots an emulator without a window (the first start downloads some 4 GB), `install` builds
+the app for it, installs and opens it, `shot FILE` takes a picture, `adb …` operates it, `stop` shuts it down. It
+needs `/dev/kvm`.
+
+- **A host for it**: the `scripts/ui.sh` session's service, which the emulator reaches as `10.0.2.2:<session's port>`.
+  Never Seb's 7777.
+- `input text` types as a hardware keyboard does. The on-screen keyboard has paths of its own (composing,
+  autocorrect): tap its keys to test those.
+- A small phone: `scripts/phone.sh adb shell wm density 480` (360 dp wide; 420 is the default, 411 dp).
+- More in the log: `adb root`, then `adb shell "setprop wrap.dev.sebba.dirigent 'DIRIGENT_LOG=dirigent_desktop=debug'"`.
+- Release builds only: a debug one crashes in the emulator's Vulkan driver.
+- The layout for a narrow window (`theme::compact`) needs no phone: float the window on the private screen and
+  make it 480 wide (Window placement, below). What touch changes (`theme::TOUCH`) does.
+- Never tried on a real phone by an agent: scrolling, frame times and the GPU are Seb's to check.
+
 ## Frame times
 
 The performance overlay (ctrl+shift+p) shows each frame's time on the main thread by part. To compare
@@ -231,7 +248,7 @@ scripts/ui.sh log 400 | grep 'bench scroll'
   `dirigent=debug` for both. Not a bare `debug`.
 - This is gpui's Wayland backend on software Vulkan, under sway. Its X11 backend, what other compositors do
   differently (decorations, IME) and translucent themes are Seb's to check.
-- Key repeat (Wayland-only, `rekey_repeats` in `main.rs`):
+- Key repeat (Wayland-only, `rekey_repeats` in `lib.rs`):
   `scripts/ui.sh run wtype -k End -s 300 -P Left -s 1000 -M ctrl -s 400 -p Left -m ctrl` (the first key of a run is lost).
 - Fractional scaling: `scripts/ui.sh run swaymsg output HEADLESS-1 scale 1.25`. The picture stays 1280x800 and
   the app draws larger in it.

@@ -158,6 +158,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "android-activity"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39293b3bf2f082f97795562c97b34b3b0838d487ca06675fbb6756db721ffbaa"
+dependencies = [
+ "android_system_properties",
+ "bitflags",
+ "cc",
+ "jni",
+ "libc",
+ "log",
+ "ndk",
+ "ndk-context",
+ "ndk-sys",
+ "num_enum",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -534,7 +553,7 @@ dependencies = [
  "anyhow",
  "arrayvec",
  "log",
- "nom",
+ "nom 8.0.0",
  "num-rational",
  "v_frame",
 ]
@@ -652,6 +671,26 @@ name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
+name = "bindgen"
+version = "0.72.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
+dependencies = [
+ "bitflags",
+ "cexpr",
+ "clang-sys",
+ "itertools 0.13.0",
+ "log",
+ "prettyplease",
+ "proc-macro2",
+ "quote",
+ "regex",
+ "rustc-hash 2.1.5",
+ "shlex 1.3.0",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "bit-set"
@@ -963,7 +1002,16 @@ dependencies = [
  "find-msvc-tools",
  "jobserver",
  "libc",
- "shlex",
+ "shlex 2.0.1",
+]
+
+[[package]]
+name = "cexpr"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
+dependencies = [
+ "nom 7.1.3",
 ]
 
 [[package]]
@@ -1012,6 +1060,17 @@ dependencies = [
  "crypto-common 0.2.2",
  "inout",
  "zeroize",
+]
+
+[[package]]
+name = "clang-sys"
+version = "1.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a"
+dependencies = [
+ "glob",
+ "libc",
+ "libloading",
 ]
 
 [[package]]
@@ -1130,6 +1189,15 @@ name = "convert_case"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "633458d4ef8c78b72454de2d54fd6ab2e60f9e02be22f3c6104cdc8a4e0fceb9"
+dependencies = [
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "convert_case"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1af709f1f33454bf52eadfc8c78b3b9ef9cb26fb54d16dc9cd9a7299f899fd1b"
 dependencies = [
  "unicode-segmentation",
 ]
@@ -1445,7 +1513,7 @@ version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "799a97264921d8623a957f6c3b9011f3b5492f557bbb7a5a19b7fa6d06ba8dcb"
 dependencies = [
- "convert_case",
+ "convert_case 0.10.0",
  "proc-macro2",
  "quote",
  "rustc_version",
@@ -1503,6 +1571,14 @@ dependencies = [
  "url",
  "uuid",
  "webpki-root-certs",
+]
+
+[[package]]
+name = "dirigent_android"
+version = "0.0.13"
+dependencies = [
+ "dirigent_desktop",
+ "gpui_platform_android",
 ]
 
 [[package]]
@@ -1565,6 +1641,7 @@ dependencies = [
  "futures",
  "gpui",
  "gpui_platform",
+ "gpui_platform_android",
  "image",
  "kurbo",
  "mimalloc",
@@ -2368,6 +2445,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "glob"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
+
+[[package]]
 name = "glow"
 version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2405,7 +2488,7 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -2430,7 +2513,7 @@ dependencies = [
  "icu_segmenter",
  "image",
  "inventory",
- "itertools",
+ "itertools 0.14.0",
  "jiff",
  "libc",
  "log",
@@ -2469,7 +2552,7 @@ dependencies = [
 [[package]]
 name = "gpui-macros"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -2480,7 +2563,7 @@ dependencies = [
 [[package]]
 name = "gpui_derive_refineable"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2490,7 +2573,7 @@ dependencies = [
 [[package]]
 name = "gpui_http_client"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2507,11 +2590,12 @@ dependencies = [
 [[package]]
 name = "gpui_platform"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
  "gpui",
+ "gpui_platform_android",
  "gpui_platform_ios",
  "gpui_platform_linux",
  "gpui_platform_macos",
@@ -2520,9 +2604,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_platform_android"
+version = "0.3.0"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
+dependencies = [
+ "android-activity",
+ "anyhow",
+ "futures",
+ "gpui",
+ "gpui_renderer_wgpu",
+ "jni",
+ "libc",
+ "log",
+ "memmap2",
+ "ndk",
+ "ndk-sys",
+ "parking_lot",
+ "raw-window-handle",
+ "uuid",
+]
+
+[[package]]
 name = "gpui_platform_apple"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "anyhow",
  "async-task",
@@ -2560,7 +2665,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_ios"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -2581,7 +2686,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_linux"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -2624,7 +2729,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_macos"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -2642,7 +2747,7 @@ dependencies = [
  "gpui_scheduler",
  "gpui_util",
  "image",
- "itertools",
+ "itertools 0.14.0",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -2663,7 +2768,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_web"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -2693,7 +2798,7 @@ dependencies = [
 [[package]]
 name = "gpui_platform_windows"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -2706,7 +2811,7 @@ dependencies = [
  "gpui_scheduler",
  "gpui_util",
  "image",
- "itertools",
+ "itertools 0.14.0",
  "log",
  "parking_lot",
  "rand 0.9.5",
@@ -2723,7 +2828,7 @@ dependencies = [
 [[package]]
 name = "gpui_refineable"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "gpui_derive_refineable",
 ]
@@ -2731,14 +2836,14 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_d3d11"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "anyhow",
  "etagere",
  "find-msvc-tools",
  "gpui",
  "gpui_util",
- "itertools",
+ "itertools 0.14.0",
  "log",
  "parking_lot",
  "windows",
@@ -2748,7 +2853,7 @@ dependencies = [
 [[package]]
 name = "gpui_renderer_wgpu"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2756,7 +2861,7 @@ dependencies = [
  "etagere",
  "gpui",
  "gpui_util",
- "itertools",
+ "itertools 0.14.0",
  "js-sys",
  "log",
  "parking_lot",
@@ -2776,7 +2881,7 @@ dependencies = [
 [[package]]
 name = "gpui_scheduler"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "async-task",
  "backtrace",
@@ -2791,7 +2896,7 @@ dependencies = [
 [[package]]
 name = "gpui_shared_string"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "schemars",
  "serde",
@@ -2801,7 +2906,7 @@ dependencies = [
 [[package]]
 name = "gpui_sum_tree"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "heapless",
  "rayon",
@@ -2810,7 +2915,7 @@ dependencies = [
 [[package]]
 name = "gpui_util"
 version = "0.3.0"
-source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=7657dca6a2e5a0d645b06eef72a413b76aae164a#7657dca6a2e5a0d645b06eef72a413b76aae164a"
+source = "git+https://forge.sebba.dev/sebba/gpui.git?rev=0bc1e0d088504278fac98a4feb072cb720996c02#0bc1e0d088504278fac98a4feb072cb720996c02"
 dependencies = [
  "anyhow",
  "log",
@@ -3415,6 +3520,15 @@ dependencies = [
 
 [[package]]
 name = "itertools"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "413ee7dfc52ee1a4949ceeb7dbc8a33f2d6c088194d9f922fb8318faf1f01186"
+dependencies = [
+ "either",
+]
+
+[[package]]
+name = "itertools"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b192c782037fadd9cfa75548310488aabdbf3d2da73885b31bd0abd03351285"
@@ -3902,6 +4016,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
 
 [[package]]
+name = "minimal-lexical"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
 name = "minisign"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4028,6 +4148,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ndk"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3f42e7bbe13d351b6bead8286a43aac9534b82bd3cc43e47037f012ebfd62d4"
+dependencies = [
+ "bitflags",
+ "jni-sys 0.3.1",
+ "log",
+ "ndk-sys",
+ "num_enum",
+ "raw-window-handle",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ndk-context"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
+
+[[package]]
 name = "ndk-sys"
 version = "0.6.0+11769913"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4061,6 +4202,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "418abd1b6d34fbf6cae440dc874771b0525a604428704c76e48b29a5e67b8003"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "nom"
+version = "7.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
+dependencies = [
+ "memchr",
+ "minimal-lexical",
 ]
 
 [[package]]
@@ -4216,6 +4367,28 @@ checksum = "91df4bbde75afed763b708b7eee1e8e7651e02d97f6d5dd763e89367e957b23b"
 dependencies = [
  "hermit-abi",
  "libc",
+]
+
+[[package]]
+name = "num_enum"
+version = "0.7.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d0bca838442ec211fa11de3a8b0e0e8f3a4522575b5c4c06ed722e005036f26"
+dependencies = [
+ "num_enum_derive",
+ "rustversion",
+]
+
+[[package]]
+name = "num_enum_derive"
+version = "0.7.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "680998035259dcfcafe653688bf2aa6d3e2dc05e98be6ab46afb089dc84f1df8"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -4981,6 +5154,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
+name = "prettyplease"
+version = "0.2.37"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "proc-macro-crate"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5298,7 +5481,7 @@ dependencies = [
  "built",
  "cfg-if",
  "interpolate_name",
- "itertools",
+ "itertools 0.14.0",
  "libc",
  "libfuzzer-sys",
  "log",
@@ -5446,6 +5629,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "regex-automata"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5586,6 +5781,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a4dcc7db1e888829a16605ecec1c3a9a77aced8f768f2edd8206aabfeeef5eb"
 dependencies = [
  "rquickjs-core",
+ "rquickjs-macro",
 ]
 
 [[package]]
@@ -5600,11 +5796,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rquickjs-macro"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "81590547a29773caee283d5c11185a51d3f3e7b99a311276ec57ffdd15c18e14"
+dependencies = [
+ "convert_case 0.12.0",
+ "indexmap",
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "rquickjs-core",
+ "syn 3.0.10",
+]
+
+[[package]]
 name = "rquickjs-sys"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0204d8d85764c3e52c58764a91cfcd962d4f3eeb7cba6f37f570e86d4c3a940"
 dependencies = [
+ "bindgen",
  "cc",
 ]
 
@@ -6092,6 +6304,12 @@ dependencies = [
 
 [[package]]
 name = "shlex"
+version = "1.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
+
+[[package]]
+name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
@@ -6350,7 +6568,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "icu_segmenter",
  "indexmap",
- "itertools",
+ "itertools 0.14.0",
  "itoa",
  "log",
  "malloc_size_of_derive",

@@ -21,6 +21,8 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::io::InspectReader;
 use tracing::{error, info, warn};
 
+pub const RUNS_A_SERVICE: bool = !cfg!(target_os = "android");
+
 pub const CONNECT_LIST_ID: u64 = 0;
 
 const RELIST_ID: u64 = u64::MAX;
@@ -132,7 +134,10 @@ pub struct Started {
 }
 
 pub fn start(cache: Arc<Mutex<Cache>>) -> Started {
-    let mut hosts = vec![(LOCAL.to_owned(), Host::new(format!("ws://127.0.0.1:{}/ws", dirigent_service::port())))];
+    let mut hosts = vec![];
+    if RUNS_A_SERVICE {
+        hosts.push((LOCAL.to_owned(), Host::new(format!("ws://127.0.0.1:{}/ws", dirigent_service::port()))));
+    }
     let hosts_error = match crate::hosts::load() {
         Ok(remote) => {
             hosts.extend(remote);

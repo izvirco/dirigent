@@ -1,0 +1,11 @@
+[package]
+name = "dirigent_android"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+dirigent_desktop = { path = "../dirigent_desktop" }
+gpui_platform_android = { git = "https://forge.sebba.dev/sebba/gpui.git", rev = "0bc1e0d088504278fac98a4feb072cb720996c02" }

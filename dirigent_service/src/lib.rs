@@ -1305,6 +1305,11 @@ pub fn init_dirs() -> Result<Vec<String>> {
     Ok(operands)
 }
 
+/// `init_dirs` for Android, where an app has no command line. Call it as early.
+pub fn set_dirs(data: PathBuf, config: PathBuf) {
+    let _ = DIRS.set(Dirs { data: Some(data), config: Some(config) });
+}
+
 /// The options `init_dirs` took, as arguments again: what a restarted instance gets.
 pub fn dir_args() -> Vec<String> {
     let Some(dirs) = DIRS.get() else { return vec![] };

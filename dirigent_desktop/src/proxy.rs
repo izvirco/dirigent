@@ -6,7 +6,6 @@ use crate::net::HostStatus;
 use crate::settings::{self, field, primary_button, row, section, text_button};
 use crate::theme::{self, text};
 use dirigent_protocol::{ClientMessage, Proxy, ProxyUpdate};
-use dirigent_service::hosts;
 use gpui::{Context, Div, Entity, Focusable, SharedString, div, prelude::*, rgba};
 
 const DEFAULT_URL: &str = "http://127.0.0.1:8317";
@@ -61,11 +60,9 @@ impl Dirigent {
     }
 
     pub(crate) fn enter_proxy_settings(&mut self, cx: &mut Context<Self>) {
-        if self.host(&self.shown_host.host).is_none() {
-            self.show_host(hosts::LOCAL.to_owned());
-        }
+        self.show_some_host();
         self.request_proxy_settings(cx);
-        if self.proxy.declared {
+        if self.proxy.declared || theme::TOUCH {
             self.focus_root(cx);
         } else {
             self.focus(self.proxy.key.focus_handle(cx), cx);
@@ -166,7 +163,7 @@ pub fn body(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
     let status: Vec<Div> = match &p.shown {
         _ if p.saving => vec![note("Asking the proxy…".into(), t.fg_2)],
         None if this.host(host).is_none_or(|h| h.status != HostStatus::Connected) => {
-            vec![note(format!("{host} is offline").into(), t.fg_2)]
+            vec![note(this.shown_host_offline().into(), t.fg_2)]
         }
         None => vec![note("Loading…".into(), t.fg_2)],
         Some(Err(e)) => vec![note(e.clone().into(), t.error)],

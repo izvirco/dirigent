@@ -9,6 +9,12 @@ on:
         options: [stable, nightly]
         default: nightly
         required: true
+      platform:
+        description: Platform to build
+        type: choice
+        options: [all, android]
+        default: all
+        required: true
 
 concurrency: release
 
@@ -38,6 +44,7 @@ jobs:
 
   windows:
     needs: version
+    if: inputs.platform == 'all'
     runs-on: windows-latest
     env:
       CARGO_TERM_COLOR: always
@@ -95,6 +102,7 @@ jobs:
 
   linux:
     needs: version
+    if: inputs.platform == 'all'
     # The oldest runner: the binary needs a glibc at least as new as the one it's built against.
     runs-on: ubuntu-22.04
     env:
@@ -155,6 +163,7 @@ jobs:
 
   macos:
     needs: version
+    if: inputs.platform == 'all'
     runs-on: macos-15
     env:
       CARGO_TERM_COLOR: always
@@ -211,3 +220,57 @@ jobs:
           cargo run --release --locked -p dirigent_api -- publish --channel "$CHANNEL" --platform macos-aarch64 \
             --version "$VERSION" "dist/dirigent-$VERSION-macos-aarch64.tar.gz"
           echo "Published Dirigent $VERSION to \`$CHANNEL\`: https://dirigent.sebba.dev/api/v0/download/$CHANNEL/macos-aarch64" >> "$GITHUB_STEP_SUMMARY"
+
+  # All of it in the flake's shell: what cargo builds there needs nix's glibc, newer than the runner's.
+  android:
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      DIRIGENT_BUILD_VERSION: ${{ needs.version.outputs.version }}
+      DIRIGENT_ANDROID_KEYSTORE: ${{ github.workspace }}/../release.keystore
+    steps:
+      - uses: actions/checkout@v7
+
+      # First: a wrong secret should fail now, not after the build.
+      - name: Signing key
+        env:
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          DIRIGENT_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          base64 -d <<< "$ANDROID_KEYSTORE" > "$DIRIGENT_ANDROID_KEYSTORE"
+          keytool -list -keystore "$DIRIGENT_ANDROID_KEYSTORE" -storepass:env DIRIGENT_ANDROID_KEYSTORE_PASSWORD
+
+      - uses: cachix/install-nix-action@v32
+
+      - uses: Swatinem/rust-cache@v2
+
+      # No update url: the app can't install an update, so it shouldn't look for one. And without
+      # the key's password, which the dependencies' build scripts have no business with.
+      - name: Build the app
+        run: nix develop .#android -c cargo build --release --locked -p dirigent_android --target aarch64-linux-android
+
+      - name: Pack and sign the APK
+        env:
+          DIRIGENT_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: nix develop .#android -c packaging/android/build.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dirigent-${{ needs.version.outputs.version }}-android-aarch64
+          path: target/android/dirigent-${{ needs.version.outputs.version }}-arm64-v8a.apk
+
+      - name: Publish
+        env:
+          S3_ENDPOINT: ${{ vars.S3_ENDPOINT }}
+          S3_REGION: ${{ vars.S3_REGION }}
+          S3_BUCKET: ${{ vars.S3_BUCKET }}
+          S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
+          S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+          DIRIGENT_SIGNING_KEY: ${{ secrets.DIRIGENT_SIGNING_KEY }}
+          CHANNEL: ${{ inputs.channel }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          nix develop .#android -c cargo run --release --locked -p dirigent_api -- publish --channel "$CHANNEL" \
+            --platform android-aarch64 --version "$VERSION" "target/android/dirigent-$VERSION-arm64-v8a.apk"
+          echo "Published Dirigent $VERSION to \`$CHANNEL\`: https://dirigent.sebba.dev/api/v0/download/$CHANNEL/android-aarch64" >> "$GITHUB_STEP_SUMMARY"

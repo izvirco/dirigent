@@ -691,14 +691,14 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
     let body = div()
         .flex()
         .flex_col()
-        .px_6()
+        .px(u(if theme::compact() { 16. } else { 24. }))
         .pt_4()
         .pb_4()
         .child(tabs(this, when, cx))
         .children(hero)
         .child(chart(this, model.clone(), hover_slot, cx))
         .child(list);
-    modal::frame(modal::large(body), cx)
+    modal::frame(modal::large(body), this, cx)
 }
 
 fn tabs(this: &Dirigent, when: Vec<AnyElement>, cx: &mut Context<Dirigent>) -> Div {
@@ -726,8 +726,7 @@ fn tabs(this: &Dirigent, when: Vec<AnyElement>, cx: &mut Context<Dirigent>) -> D
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_4()
-        .h(u(30.))
+        .map(|d| if theme::compact() { d.flex_wrap().gap_y_2() } else { d.gap_4().h(u(30.)) })
         .mb_3()
         .child(side().gap_1().flex_shrink_0().ml(u(-8.)).children([
             tab(Tab::Mine, "Your usage", cx),
@@ -805,6 +804,7 @@ fn hero_line(number: Div, caption: Div, what: Vec<AnyElement>) -> Div {
     div()
         .flex()
         .flex_row()
+        .when(theme::compact(), |d| d.flex_wrap())
         .items_end()
         .gap_3()
         .pb_2()
@@ -1419,6 +1419,8 @@ fn col(w: f32, text: impl Into<SharedString>, color: u32) -> Div {
     div().w(u(w)).flex_shrink_0().text_color(rgba(color)).child(text.into())
 }
 
+const COMPACT_TABLE_W: f32 = 600.;
+
 fn list_row(s: &Series, cx: &mut Context<Dirigent>) -> Stateful<Div> {
     let key = s.key.clone();
     div()
@@ -1438,17 +1440,18 @@ fn list_row(s: &Series, cx: &mut Context<Dirigent>) -> Stateful<Div> {
         .on_click(cx.listener(move |this, _, _, cx| this.toggle_usage_series(&key, cx)))
 }
 
-fn list(head: Div, rows: impl IntoIterator<Item = Stateful<Div>>) -> Div {
-    div()
+fn list(head: Div, rows: impl IntoIterator<Item = Stateful<Div>>) -> Stateful<Div> {
+    let table = div()
         .flex()
         .flex_col()
-        .pt_3()
+        .when(theme::compact(), |d| d.w(u(COMPACT_TABLE_W)))
         .text_size(text::sm())
         .child(head.flex().flex_row().items_center().gap_3().h(u(24.)).text_size(text::xs()).text_color(rgba(theme::t().fg_2)))
-        .child(div().id("usage-legend").max_h(u(6.5 * 30.)).overflow_y_scroll().flex().flex_col().children(rows))
+        .child(div().id("usage-legend").max_h(u(6.5 * 30.)).overflow_y_scroll().flex().flex_col().children(rows));
+    div().id("usage-table").flex_shrink_0().pt_3().when(theme::compact(), |d| d.overflow_x_scroll()).child(table)
 }
 
-fn legend(model: &Model, cx: &mut Context<Dirigent>) -> Div {
+fn legend(model: &Model, cx: &mut Context<Dirigent>) -> Stateful<Div> {
     let fg_2 = theme::t().fg_2;
     let head = div()
         .child(div().size(u(8.)))
@@ -1492,7 +1495,7 @@ fn legend(model: &Model, cx: &mut Context<Dirigent>) -> Div {
     list(head, rows)
 }
 
-fn accounts(this: &Dirigent, model: &Model, cx: &mut Context<Dirigent>) -> Div {
+fn accounts(this: &Dirigent, model: &Model, cx: &mut Context<Dirigent>) -> Stateful<Div> {
     let s = &this.usage;
     let t = theme::t();
     let now = now_ms();
@@ -1577,7 +1580,7 @@ fn limit_cell(id: String, limit: Option<&ProxyLimit>, others: bool, now: i64) ->
         .when_some(reset, |d, at| d.tooltip(theme::tooltip(format!("Starts over {}", clock(at, now)))))
 }
 
-fn ranking(model: &Model, cx: &mut Context<Dirigent>) -> Div {
+fn ranking(model: &Model, cx: &mut Context<Dirigent>) -> Stateful<Div> {
     let t = theme::t();
     let head = div()
         .child(col(18., "", t.fg_2))

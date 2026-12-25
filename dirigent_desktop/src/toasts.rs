@@ -195,7 +195,7 @@ impl Actions {
             cx.stop_propagation();
             remove(this, cx)
         }));
-        div()
+        theme::revealed(div(), group, copied)
             .absolute()
             .top_0()
             .right(u(-3.))
@@ -204,14 +204,12 @@ impl Actions {
             .flex_row()
             .items_center()
             .gap_0p5()
-            .opacity(if copied { 1. } else { 0. })
-            .group_hover(group, |d| d.opacity(1.))
             .child(copy)
             .child(remove)
     }
 
     fn cover(&self, trailing: Div) -> Div {
-        trailing.when(self.copied, |d| d.opacity(0.)).group_hover(self.group, |d| d.opacity(0.))
+        trailing.when(self.copied || theme::TOUCH, |d| d.opacity(0.)).group_hover(self.group, |d| d.opacity(0.))
     }
 }
 
@@ -263,7 +261,8 @@ pub fn corner(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement>
                 .into_any_element()
         })
         .collect();
-    Some(div().absolute().bottom_4().right_4().flex().flex_col().gap_1().children(toasts).into_any_element())
+    let corner = if theme::compact() { div().top(u(48.)).left_4() } else { div().bottom_4() };
+    Some(corner.absolute().right_4().flex().flex_col().gap_1().children(toasts).into_any_element())
 }
 
 pub fn button(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
@@ -302,7 +301,7 @@ fn row(toast: &Toast, now: i64, this: &Dirigent, cx: &mut Context<Dirigent>) -> 
     let el = div()
         .id(id)
         .group("toast-history-row")
-        .w(u(WIDTH))
+        .w(u(this.menu_width(WIDTH)))
         .flex_shrink_0()
         .flex()
         .flex_col()

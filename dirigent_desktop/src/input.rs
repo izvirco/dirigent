@@ -1,10 +1,11 @@
 use crate::select::{self, word_at};
 use crate::theme::u;
 use gpui::{
-    App, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, SharedString, Style, TextRun, TextStyle, UTF16Selection,
-    Window, WrappedLine, actions, div, fill, point, prelude::*, px, quad, relative, rgba, size,
+    App, Autocapitalize, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, SharedString, Style, TextInputAction,
+    TextInputConfiguration, TextRun, TextStyle, UTF16Selection, Window, WrappedLine, actions, div, fill, point, prelude::*, px, quad,
+    relative, rgba, size,
 };
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -461,6 +462,8 @@ impl TextInput {
         };
         self.drag_anchor = Some(anchor);
         self.drag(event.position, window, cx);
+        // Android's Back closes the on-screen keyboard and leaves the focus here.
+        window.request_virtual_keyboard();
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -679,6 +682,18 @@ impl EntityInputHandler for TextInput {
         cx.notify();
     }
 
+    fn text_input_configuration(&mut self, _: &mut Window, _: &mut Context<Self>) -> TextInputConfiguration {
+        if self.single_line {
+            return TextInputConfiguration::default();
+        }
+        TextInputConfiguration {
+            autocorrect: true,
+            autocapitalize: Autocapitalize::Sentences,
+            suggestions: true,
+            input_action: TextInputAction::Enter,
+        }
+    }
+
     fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
         Some(self.content.encode_utf16().count())
     }
@@ -818,7 +833,9 @@ impl Element for TextElement {
                 Some(w) if w > px(0.) => Layout::shape(&text, placeholder, wrap_width(w, single_line), &font, window).height(),
                 _ => line_height,
             };
-            let max = if single_line { line_height } else { window.viewport_size().height * MAX_HEIGHT_FRACTION - u(COMPOSER_CHROME) };
+            let covered = window.insets().effective();
+            let room = window.viewport_size().height - covered.top - covered.bottom;
+            let max = if single_line { line_height } else { room * MAX_HEIGHT_FRACTION - u(COMPOSER_CHROME) };
             size(width.unwrap_or(px(0.)), height.clamp(line_height, max.max(line_height)))
         });
         (id, ())
