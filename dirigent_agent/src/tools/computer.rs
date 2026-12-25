@@ -1,3 +1,4 @@
+use crate::desktop::DesktopEnv;
 use crate::mcp::{Added, Client, Server, Servers, Watch};
 use crate::session::{CODEMODE, Session};
 use crate::tool::{Call, Tool, ToolOutput, ToolSpec};
@@ -238,7 +239,7 @@ fn escape_for_resolve(value: &str) -> String {
     value.replace('$', "$$")
 }
 
-fn entry(driver: &Driver, place: Where, home: &Path, display: Option<&Path>) -> Server {
+fn entry(driver: &Driver, desktop: &DesktopEnv, place: Where, home: &Path, display: Option<&Path>) -> Server {
     let mut env = vec![("CUA_TELEMETRY_ENABLED", "0".to_owned()), ("CUA_DRIVER_RS_UPDATE_CHECK", "0".to_owned())];
     let path = |path: &Path| escape_for_resolve(&path.to_string_lossy());
     if !cfg!(target_os = "macos") {
@@ -249,7 +250,7 @@ fn entry(driver: &Driver, place: Where, home: &Path, display: Option<&Path>) -> 
         env.extend([(WAYLAND_BACKEND, "1".to_owned()), ("XDG_SESSION_TYPE", "wayland".to_owned()), ("DISPLAY", String::new())]);
         // The driver takes these, of the user's own session, for the compositor it talks to.
         env.extend([("HYPRLAND_INSTANCE_SIGNATURE", String::new()), ("NIRI_SOCKET", String::new())]);
-    } else if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty()) && std::env::var_os(WAYLAND_BACKEND).is_none() {
+    } else if desktop.has("WAYLAND_DISPLAY") && std::env::var_os(WAYLAND_BACKEND).is_none() {
         env.push((WAYLAND_BACKEND, "1".to_owned()));
     }
     // The driver types on a Wayland display with `wtype`, which it looks for on PATH alone.
@@ -361,8 +362,8 @@ impl Computer {
                 opened.display.as_ref().map(|display| format!(" (`WAYLAND_DISPLAY={}`)", display.socket.display())).unwrap_or_default();
             return Ok(format!("{stood_in}The {place} screen is open already{at}. {how}"));
         }
-        let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
-        if place == Where::Desktop && cfg!(target_os = "linux") && !set("DISPLAY") && !set("WAYLAND_DISPLAY") {
+        let desktop = crate::desktop::now().await;
+        if place == Where::Desktop && cfg!(target_os = "linux") && !desktop.has_a_display() {
             bail!("{stood_in}This machine has no desktop session.");
         }
         let dir = session.env.dirs.data.join("screens").join(&session.env.thread_id).join(place.to_string());
@@ -384,7 +385,7 @@ impl Computer {
         };
         let server = place.server();
         let socket = private.as_ref().map(|(socket, _)| socket.as_path());
-        if let Err(e) = session.mcp.add(server, entry(&driver, place, &dir.join("driver"), socket), with).await {
+        if let Err(e) = session.mcp.add(server, entry(&driver, &desktop, place, &dir.join("driver"), socket), with).await {
             recording.stop();
             if let Some(display) = display {
                 display.end().await;
@@ -774,7 +775,7 @@ mod tests {
 
     #[test]
     fn a_driver_that_packs_its_tools_is_asked_for_them_one_by_one() {
-        let args = |said: &str| entry(&saying(said), Where::Desktop, Path::new("/driver"), None).args;
+        let args = |said: &str| entry(&saying(said), &DesktopEnv::of(|_| None), Where::Desktop, Path::new("/driver"), None).args;
         assert_eq!(args("cua-driver 0.62.1\n"), ["mcp", "--no-overlay"]);
         assert_eq!(args("cua-driver 0.76.8"), ["mcp", "--no-overlay"]);
         for said in ["cua-driver 0.77.0", "cua-driver 0.78.0\n", "cua-driver 1.2.3", "cua-driver 1.0.0-beta.1", ""] {
@@ -784,7 +785,14 @@ mod tests {
 
     #[test]
     fn a_private_screens_driver_gets_its_own_wayland_display_and_nothing_of_the_users() {
-        let env = entry(&saying("cua-driver 0.78.0"), Where::Private, Path::new("/driver"), Some(Path::new("/screen/wayland-1"))).env;
+        let env = entry(
+            &saying("cua-driver 0.78.0"),
+            &DesktopEnv::of(|_| None),
+            Where::Private,
+            Path::new("/driver"),
+            Some(Path::new("/screen/wayland-1")),
+        )
+        .env;
         let got = |name: &str| env.get(name).map(String::as_str);
         assert_eq!(
             (got("WAYLAND_DISPLAY"), got("SWAYSOCK"), got(WAYLAND_BACKEND)),

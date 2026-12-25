@@ -1,4 +1,5 @@
 use super::Env;
+use crate::desktop::DesktopEnv;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::io::{Read, Seek};
@@ -115,7 +116,7 @@ struct State {
 }
 
 impl Job {
-    fn spawn(env: &Env, command: &str, cwd: &Path, timeout: Option<Duration>) -> Result<Arc<Job>> {
+    fn spawn(env: &Env, desktop: Option<&DesktopEnv>, command: &str, cwd: &Path, timeout: Option<Duration>) -> Result<Arc<Job>> {
         let shell = shell()?;
         if !cwd.exists() {
             bail!("Working directory does not exist: {}\nCannot execute bash commands.", cwd.display());
@@ -128,6 +129,9 @@ impl Job {
         let mut cmd = tokio::process::Command::new(&shell.program);
         cmd.args(&shell.args).current_dir(cwd).stdout(Stdio::from(out.try_clone()?)).stderr(Stdio::from(out));
         cmd.envs(env.shell_env.read().unwrap().iter()).env("DIRIGENT_THREAD_ID", &env.thread_id);
+        if let Some(desktop) = desktop {
+            desktop.lead(&mut cmd);
+        }
         let cgroup = crate::oom::command_cgroup(&id);
         if shell.stdin {
             cmd.stdin(Stdio::piped());
@@ -381,8 +385,15 @@ struct Table {
 }
 
 impl Jobs {
-    pub fn spawn(&self, env: &Env, command: &str, cwd: &Path, timeout: Option<Duration>) -> Result<Arc<Job>> {
-        let job = Job::spawn(env, command, cwd, timeout)?;
+    pub(crate) fn spawn(
+        &self,
+        env: &Env,
+        desktop: Option<&DesktopEnv>,
+        command: &str,
+        cwd: &Path,
+        timeout: Option<Duration>,
+    ) -> Result<Arc<Job>> {
+        let job = Job::spawn(env, desktop, command, cwd, timeout)?;
         let mut jobs = self.jobs.lock().unwrap();
         if jobs.closed {
             job.kill_now();
@@ -472,7 +483,7 @@ mod tests {
         let leave_the_group = "import os, time; os.setpgid(0, os.getpgid(os.getppid())); print('left', flush=True); time.sleep(12)";
         let command = format!("exec python3 -c \"{leave_the_group}\"");
         let timeout = Some(Duration::from_secs(2));
-        let job = Jobs::default().spawn(&Env::test(dir.path()), &command, dir.path(), timeout).unwrap();
+        let job = Jobs::default().spawn(&Env::test(dir.path()), None, &command, dir.path(), timeout).unwrap();
         tokio::time::timeout(Duration::from_secs(10), job.exited()).await.expect("the job holds its thread");
         let said = job.describe(true);
         assert!(said.contains(" timed out after ") && said.contains("\nleft\n") && said.ends_with(STILL_RUNS_NOTE), "{said}");
@@ -484,7 +495,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let jobs = Jobs::default();
         let command = "(trap '' TERM; for i in $(seq 100); do echo $i; sleep 0.1; done) & wait";
-        let job = jobs.spawn(&Env::test(dir.path()), command, dir.path(), None).unwrap();
+        let job = jobs.spawn(&Env::test(dir.path()), None, command, dir.path(), None).unwrap();
         let written = || std::fs::metadata(&job.log).unwrap().len();
         while written() == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;

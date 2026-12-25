@@ -30,6 +30,7 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 - Cua Driver 0.83.0; headless Linux hosts may need `libXtst` for computer use ([#285])
 - Fixed: on Linux, a command that ran out of memory stopped every agent ([#276], [#297])
 - Fixed: a restarting service failed when a desktop on its machine had taken its port ([#297])
+- Fixed: agents of a service that starts with the machine couldn't use a desktop you logged in to later ([#322])
 - Fixed: a message to a thread that was cut off showed twice ([#274])
 - Fixed: a message sent over a dead connection was lost; now it is back in the composer ([#313])
 - Fixed: a thread opened mid-reply missed what had streamed before ([#271])
@@ -79,6 +80,7 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 [#318]: https://forge.sebba.dev/izvir/dirigent/changes/318
 [#319]: https://forge.sebba.dev/izvir/dirigent/changes/319
 [#320]: https://forge.sebba.dev/izvir/dirigent/changes/320
+[#322]: https://forge.sebba.dev/izvir/dirigent/changes/322
 
 ## 0.0.12
 

@@ -282,7 +282,8 @@ async fn a_close_let_go_of_half_way_ends_the_commands_group() {
     use client::Transport;
     let script = r#"sleep 300 >/dev/null 2>&1 & echo "{\"started\": $!}"; trap '' TERM; while :; do sleep 1; done"#;
     let tmp = tempfile::tempdir().unwrap();
-    let (command, mut said) = stdio::Stdio::spawn("sh", &["-c".into(), script.into()], &Default::default(), tmp.path(), true).unwrap();
+    let (command, mut said) =
+        stdio::Stdio::spawn("sh", &["-c".into(), script.into()], None, &Default::default(), tmp.path(), true).unwrap();
     let started = said.recv().await.unwrap()["started"].to_string();
     assert!(runs(&started));
     assert!(tokio::time::timeout(Duration::from_millis(100), command.close()).await.is_err());
