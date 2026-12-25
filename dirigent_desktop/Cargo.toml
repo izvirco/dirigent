@@ -56,6 +56,7 @@ ratex-layout = { version = "0.1.16", default-features = false }
 ratex-parser = { version = "0.1.16", default-features = false }
 ratex-types = "0.1.16"
 ttf-parser = "0.25"
+mimalloc = { version = "0.1", default-features = false }
 
 [build-dependencies]
 sha2 = "0.11"
