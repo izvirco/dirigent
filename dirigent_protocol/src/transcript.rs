@@ -5,6 +5,7 @@
 use crate::Question;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
 /// One entry of a thread's history. A thread is a tree: each entry is a child of the one
@@ -68,6 +69,72 @@ impl Entry {
         }
         self
     }
+}
+
+/// An `Entry` as clients get it, with its body still the JSON a host stores.
+#[derive(Debug, Clone, Serialize)]
+pub struct StoredEntry {
+    pub seq: u64,
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub at: i64,
+    pub body: Box<RawValue>,
+}
+
+impl PartialEq for StoredEntry {
+    fn eq(&self, other: &Self) -> bool {
+        let head = |e: &Self| (e.seq, e.at);
+        head(self) == head(other) && self.id == other.id && self.parent_id == other.parent_id && self.body.get() == other.body.get()
+    }
+}
+
+/// `Entry::for_clients` of a stored body (`kind` is its `type`) without parsing it. `None` for
+/// one that has to be parsed: it may show images (`Entry::message_images`).
+pub fn stored_for_clients(kind: &str, json: &str) -> Option<Box<RawValue>> {
+    #[derive(Deserialize)]
+    struct KnownBody<'a> {
+        #[serde(borrow)]
+        content: Vec<KnownBlock<'a>>,
+        #[serde(rename = "stop")]
+        _stop: Option<Stop>,
+        #[serde(rename = "api")]
+        _api: Option<Api>,
+    }
+    #[derive(Deserialize)]
+    struct KnownBlock<'a> {
+        #[serde(rename = "type")]
+        _type: BlockType,
+        #[serde(borrow, default)]
+        signature: Option<&'a RawValue>,
+        #[serde(borrow, default)]
+        blobs: Option<&'a RawValue>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum BlockType {
+        Text,
+        Thinking,
+        ToolCall,
+        Image,
+    }
+    let sent_whole = kind == "assistant" || (kind == "tool_result" && json.len() <= SHOWN_RESULT_CHARS);
+    if !sent_whole {
+        return None;
+    }
+    let KnownBody { content, .. } = serde_json::from_str(json).ok()?;
+    let (mut shown, mut taken) = (String::with_capacity(json.len()), 0);
+    for block in content {
+        if block.blobs.is_some() {
+            return None;
+        }
+        let Some(signature) = block.signature.map(RawValue::get) else { continue };
+        let at = signature.as_ptr() as usize - json.as_ptr() as usize;
+        shown.push_str(&json[taken..at]);
+        shown.push_str("null");
+        taken = at + signature.len();
+    }
+    shown.push_str(&json[taken..]);
+    RawValue::from_string(shown).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -488,6 +555,44 @@ mod tests {
         let newer = json!({"id":"a","parent_id":null,"at":1,"body":{"type":"hologram","x":1}});
         assert_eq!(serde_json::from_value::<Entry>(newer).unwrap().body, Body::Unknown);
         assert_eq!(serde_json::from_value::<Event>(json!({"type":"hologram"})).unwrap(), Event::Unknown);
+    }
+
+    #[test]
+    fn a_stored_body_is_cut_for_clients_as_a_read_one_is() {
+        let thinking = json!({"type":"thinking","text":"\"signature\":\"no\"","signature":"{\"id\":\"rs_1\",\"x\":\"\\\\\"}"});
+        let hidden = json!({"type":"thinking","text":"","signature":"opaque","redacted":true});
+        let unsigned = json!({"type":"thinking","text":"é"});
+        let call = json!({"type":"tool_call","id":"c","name":"sign","input":{"signature":"kept","blobs":[1]}});
+        let text = json!({"type":"text","text":"done"});
+        let shows = json!({"type":"text","text":"![a](a.png)","blobs":{"a.png":"ab"}});
+        let reply = |content: Value| json!({"type":"assistant","content":content,"model":"m","api":"anthropic","stop":"end"});
+        let result = |text: String| json!({"type":"tool_result","call_id":"c","tool":"bash","content":[{"type":"text","text":text}]});
+        let bodies = [
+            (reply(json!([thinking, hidden, unsigned, call, text])), true),
+            (reply(json!([thinking, shows])), false),
+            (reply(json!([])), true),
+            (result("é\n".repeat(200)), true),
+            (result("é".repeat(SHOWN_RESULT_CHARS + 1)), false),
+            (result("é\n\"\\\u{1}".repeat(SHOWN_RESULT_CHARS / 5) + "\u{1}\u{2}\u{3}"), false),
+            (result("no text past what is shown".repeat(700)), true),
+            (json!({"type":"user","content":[text]}), false),
+            (reply(json!([{"type":"citation","of":"a newer block"}])), false),
+            (json!({"type":"assistant","content":[],"model":"m","api":"anthropic","stop":"a newer one"}), false),
+            (json!({"type":"tool_result","call_id":"c","tool":"t","content":[{"type":"a newer block"}]}), false),
+        ];
+        for (body, unparsed) in bodies {
+            let stored = body.to_string();
+            let sent = stored_for_clients(body["type"].as_str().unwrap(), &stored);
+            assert_eq!(sent.is_some(), unparsed, "{stored}");
+            let read =
+                Entry { body: serde_json::from_str(&stored).unwrap_or(Body::Unknown), ..entry("a", None, Body::Unknown) }.for_clients();
+            assert!(!serde_json::to_string(&read).unwrap().contains("opaque"));
+            if let Some(sent) = sent {
+                assert_eq!(serde_json::from_str::<Body>(sent.get()).unwrap(), read.body);
+                assert!(!sent.get().contains("opaque") && !sent.get().contains("rs_1"), "{sent}");
+            }
+        }
+        assert!(stored_for_clients("assistant", "no json").is_none() && stored_for_clients("tool_result", "{").is_none());
     }
 
     #[test]

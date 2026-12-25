@@ -1,5 +1,5 @@
 use dirigent_protocol::{ListPoint, ServerMessage, ThreadSummary};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub struct Listing {
     at: ListPoint,
@@ -18,21 +18,35 @@ impl Default for Listing {
 }
 
 impl Listing {
-    pub fn update(&mut self, threads: Vec<ThreadSummary>) {
+    pub fn update(&mut self, stored: Vec<ThreadSummary>, gone: Vec<String>, runtime: impl Fn(&mut ThreadSummary)) {
         let rev = self.at.rev + 1;
-        let ids: HashSet<&str> = threads.iter().map(|t| t.id.as_str()).collect();
-        for (id, listed) in &mut self.threads {
-            if listed.thread.is_some() && !ids.contains(id.as_str()) {
-                *listed = Listed { rev, thread: None };
+        for id in gone {
+            if self.get(&id).is_some() {
+                self.threads.insert(id, Listed { rev, thread: None });
                 self.at.rev = rev;
             }
         }
-        for thread in threads {
-            if self.threads.get(&thread.id).and_then(|l| l.thread.as_ref()) != Some(&thread) {
+        self.put(rev, stored, &runtime);
+        let listed = self.threads().cloned().collect();
+        self.put(rev, listed, &runtime);
+    }
+
+    fn put(&mut self, rev: u64, threads: Vec<ThreadSummary>, runtime: &impl Fn(&mut ThreadSummary)) {
+        for mut thread in threads {
+            runtime(&mut thread);
+            if self.get(&thread.id) != Some(&thread) {
                 self.threads.insert(thread.id.clone(), Listed { rev, thread: Some(thread) });
                 self.at.rev = rev;
             }
         }
+    }
+
+    pub fn threads(&self) -> impl Iterator<Item = &ThreadSummary> {
+        self.threads.values().filter_map(|l| l.thread.as_ref())
+    }
+
+    pub fn get(&self, id: &str) -> Option<&ThreadSummary> {
+        self.threads.get(id)?.thread.as_ref()
     }
 
     pub fn at(&self) -> &ListPoint {
@@ -40,7 +54,7 @@ impl Listing {
     }
 
     pub fn whole(&self, reply_to: Option<u64>) -> ServerMessage {
-        let mut threads: Vec<_> = self.threads.values().filter_map(|l| l.thread.clone()).collect();
+        let mut threads: Vec<_> = self.threads().cloned().collect();
         threads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.id.cmp(&a.id)));
         ServerMessage::Threads { reply_to, threads, at: Some(self.at.clone()) }
     }

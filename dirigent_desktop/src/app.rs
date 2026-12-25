@@ -1351,6 +1351,7 @@ impl Dirigent {
             ServerMessage::Search { .. }
             | ServerMessage::Hosts { .. }
             | ServerMessage::ThreadSettled { .. }
+            | ServerMessage::StoredThread { .. }
             | ServerMessage::ThreadsChanged { .. } => {}
             ServerMessage::ThreadCreated { reply_to, thread } => {
                 let pending = self.take_pending(&host, reply_to);

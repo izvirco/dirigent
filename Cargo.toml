@@ -22,7 +22,7 @@ serde = { version = "1", features = ["derive"] }
 # `preserve_order`: a tool call's input goes back to the model with its keys as the model wrote
 # them. Sorted keys are a prompt the provider hasn't cached.
 # (gpui turns it on for the desktop anyway; the service on a remote host is built without gpui.)
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 tokio = { version = "1", features = ["full"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 anyhow = "1"

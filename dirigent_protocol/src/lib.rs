@@ -18,7 +18,7 @@ pub mod wire;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use transcript::{Entry, Event};
+use transcript::{Entry, Event, StoredEntry};
 
 /// The wire's version. Raised when a change would make an older host or client misread a
 /// newer one (not for a field added with a default). 1 was pi's entries as opaque JSON,
@@ -557,6 +557,17 @@ pub enum ServerMessage {
         /// `sizes_of`. One without a size
         /// is of a kind the host can't read, or the host is from before sizes.
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        sizes: ImageSizes,
+    },
+    /// `Thread`, from a host that sends its entries without having parsed them. On the wire it is
+    /// a `Thread`, which is what a client reads.
+    #[serde(rename = "thread", skip_deserializing)]
+    StoredThread {
+        reply_to: u64,
+        thread_id: String,
+        entries: Vec<StoredEntry>,
+        after: Option<u64>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         sizes: ImageSizes,
     },
     ThreadCreated {
@@ -1508,6 +1519,22 @@ mod tests {
             after: Some(3),
             sizes: ImageSizes::new(),
         });
+        let body = serde_json::value::to_raw_value(&e.body).unwrap();
+        let stored = ServerMessage::StoredThread {
+            reply_to: 1,
+            thread_id: "t".into(),
+            entries: vec![StoredEntry { seq: e.seq, id: e.id.clone(), parent_id: None, at: e.at, body }],
+            after: Some(3),
+            sizes: ImageSizes::new(),
+        };
+        let read = ServerMessage::Thread {
+            reply_to: 1,
+            thread_id: "t".into(),
+            entries: vec![e.clone()],
+            after: Some(3),
+            sizes: ImageSizes::new(),
+        };
+        assert_eq!(serde_json::to_string(&stored).unwrap(), serde_json::to_string(&read).unwrap());
         let old: ServerMessage = serde_json::from_value(json!({"type":"thread","reply_to":1,"thread_id":"t","entries":[]})).unwrap();
         assert_eq!(
             old,

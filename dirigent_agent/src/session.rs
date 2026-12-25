@@ -201,12 +201,13 @@ impl Session {
             out,
             shell_env: Default::default(),
         });
-        let branch = match thread.entries.last() {
-            Some(last) => branch(&thread.entries, &last.id).into_iter().cloned().collect(),
-            None => vec![],
-        };
+        let mut entries = thread.entries;
+        if let Some(last) = entries.last() {
+            let on_branch: HashSet<String> = branch(&entries, &last.id).into_iter().map(|e| e.id.clone()).collect();
+            entries.retain(|e| on_branch.contains(&e.id));
+        }
         let state = State {
-            branch,
+            branch: entries,
             model: thread.model,
             effort: thread.effort,
             switches: thread.tools,

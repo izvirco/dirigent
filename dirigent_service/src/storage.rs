@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
-use dirigent_protocol::transcript::{self, Assistant, Body, Entry, Stop, Usage, text_of};
+use dirigent_protocol::transcript::{self, Assistant, Body, Entry, Stop, StoredEntry, Usage, stored_for_clients, text_of};
 use dirigent_protocol::{
     Ask, EntryRef, ForkedFrom, ImageSizes, Notify, Project, ProxySample, Report, SearchHit, Spend, ThreadSummary, UsageBucket, prompt_title,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -116,6 +116,19 @@ CREATE TABLE IF NOT EXISTS remote_children (
 CREATE INDEX IF NOT EXISTS remote_children_parent ON remote_children (parent_id);
 ";
 
+const WRITES_THAT_CHANGE_SUMMARIES: &[(&str, &str)] = &[
+    ("INSERT ON threads", "VALUES (new.id)"),
+    ("UPDATE ON threads", "VALUES (new.id)"),
+    ("DELETE ON threads", "VALUES (old.id)"),
+    ("INSERT ON entries", "VALUES (new.thread_id)"),
+    ("INSERT ON asks", "VALUES (new.thread_id)"),
+    ("DELETE ON asks", "VALUES (old.thread_id)"),
+    ("INSERT ON message_pins", "VALUES (new.thread_id)"),
+    ("DELETE ON message_pins", "VALUES (old.thread_id)"),
+    ("INSERT ON projects", "SELECT id FROM threads WHERE project_id = new.id"),
+    ("UPDATE ON projects", "SELECT id FROM threads WHERE project_id = new.id"),
+];
+
 const COLUMNS: &[(&str, &str, &str)] = &[("threads", "parent_service", "TEXT"), ("threads", "resumes", "INTEGER")];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +172,13 @@ pub struct Storage {
     conn: Connection,
 }
 
+pub struct ForClients {
+    pub entries: Vec<StoredEntry>,
+    /// They are the ones after this `seq`; `None`: all of them.
+    pub after: Option<u64>,
+    pub images: Vec<String>,
+}
+
 impl Storage {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
@@ -169,6 +189,12 @@ impl Storage {
         anyhow::ensure!(!pis, "{} is from Dirigent 0.0.9 or older: start Dirigent 0.0.10 on it once, which converts it", path.display());
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::init(conn)
+    }
+
+    pub fn open_to_read(path: &Path) -> Result<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags).with_context(|| format!("open {}", path.display()))?;
+        Ok(Self { conn })
     }
 
     #[cfg(test)]
@@ -183,6 +209,16 @@ impl Storage {
             if !exists {
                 conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), [])?;
             }
+        }
+        conn.execute_batch(
+            "PRAGMA temp_store = MEMORY;
+             CREATE TEMP TABLE changed (id TEXT PRIMARY KEY) WITHOUT ROWID;
+             INSERT INTO changed SELECT id FROM threads;",
+        )?;
+        for (n, (write, threads)) in WRITES_THAT_CHANGE_SUMMARIES.iter().enumerate() {
+            conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER changed_{n} AFTER {write} BEGIN INSERT OR IGNORE INTO changed {threads}; END"
+            ))?;
         }
         Ok(Self { conn })
     }
@@ -248,19 +284,34 @@ impl Storage {
             .optional()?)
     }
 
+    #[cfg(test)]
     pub fn list_threads(&self) -> Result<Vec<ThreadSummary>> {
-        self.summaries(None)
+        self.summaries("IS NOT NULL", &[])
     }
 
     pub fn thread(&self, id: &str) -> Result<Option<ThreadSummary>> {
-        Ok(self.summaries(Some(id))?.pop())
+        Ok(self.summaries("= ?1", &[id])?.pop())
     }
 
-    fn summaries(&self, only: Option<&str>) -> Result<Vec<ThreadSummary>> {
+    pub fn take_changed_threads(&self) -> Result<(Vec<ThreadSummary>, Vec<String>)> {
+        let threads = self.summaries("IN (SELECT id FROM changed)", &[])?;
+        let mut stmt = self.conn.prepare_cached("SELECT id FROM changed WHERE id NOT IN (SELECT id FROM threads)")?;
+        let gone = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        self.conn.execute("DELETE FROM changed", [])?;
+        Ok((threads, gone))
+    }
+
+    pub fn workspaces(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare_cached("SELECT id, workspace FROM threads WHERE workspace IS NOT NULL")?;
+        Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn summaries(&self, ids: &str, bind: &[&str]) -> Result<Vec<ThreadSummary>> {
+        let bind = || rusqlite::params_from_iter(bind);
         let mut asks: HashMap<String, Vec<Ask>> = HashMap::new();
         let mut stmt =
-            self.conn.prepare("SELECT thread_id, json FROM asks WHERE ?1 IS NULL OR thread_id = ?1 ORDER BY created_at, rowid")?;
-        for row in stmt.query_map([only], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            self.conn.prepare_cached(&format!("SELECT thread_id, json FROM asks WHERE thread_id {ids} ORDER BY created_at, rowid"))?;
+        for row in stmt.query_map(bind(), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (thread_id, json) = row?;
             if let Ok(ask) = serde_json::from_str(&json) {
                 asks.entry(thread_id).or_default().push(ask);
@@ -268,21 +319,21 @@ impl Storage {
         }
         let mut pins: HashMap<String, Vec<String>> = HashMap::new();
         let mut stmt =
-            self.conn.prepare("SELECT thread_id, entry_id FROM message_pins WHERE ?1 IS NULL OR thread_id = ?1 ORDER BY rowid")?;
-        for row in stmt.query_map([only], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            self.conn.prepare_cached(&format!("SELECT thread_id, entry_id FROM message_pins WHERE thread_id {ids} ORDER BY rowid"))?;
+        for row in stmt.query_map(bind(), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (thread_id, entry_id) = row?;
             pins.entry(thread_id).or_default().push(entry_id);
         }
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT t.id, p.id, t.cwd, t.name, t.model, t.effort, t.created_at, t.updated_at,
                     (SELECT COALESCE(MAX(e.seq) + 1, 0) FROM entries e WHERE e.thread_id = t.id), t.archived_at IS NOT NULL, t.last_run_ms, t.workspace,
                     t.parent_id, t.snoozed_at IS NOT NULL AND t.updated_at <= t.snoozed_at, t.prompted_at, t.pinned, t.seen_at,
                     t.spend_cost, t.spend_input, t.spend_output, t.spend_cached, t.forked_from, t.forked_at, t.locked, t.parent_service
              FROM threads t LEFT JOIN projects p ON p.id = t.project_id AND p.deleted_at IS NULL
-             WHERE ?1 IS NULL OR t.id = ?1
+             WHERE t.id {ids}
              ORDER BY t.updated_at DESC",
-        )?;
-        let rows = stmt.query_map([only], |r| {
+        ))?;
+        let rows = stmt.query_map(bind(), |r| {
             let id: String = r.get(0)?;
             Ok(ThreadSummary {
                 asks: asks.remove(&id).unwrap_or_default(),
@@ -571,9 +622,25 @@ impl Storage {
     }
 
     pub fn last_answer(&self, thread_id: &str) -> Result<Option<Assistant>> {
-        let Some(entries) = self.get_thread(thread_id)? else { return Ok(None) };
-        let mut since_prompt = current_branch(&entries).into_iter().rev().take_while(|e| !matches!(e.body, Body::User { .. }));
-        Ok(since_prompt.find_map(answer).cloned())
+        let mut stmt = self.conn.prepare("SELECT seq, id, parent_id, at, json FROM entries WHERE thread_id = ?1 ORDER BY seq DESC")?;
+        let mut rows = stmt.query([thread_id])?;
+        let mut next: Option<String> = None;
+        while let Some(r) = rows.next()? {
+            let on_another_branch = next.is_some() && next.as_deref() != Some(r.get_ref("id")?.as_str()?);
+            if on_another_branch {
+                continue;
+            }
+            let entry = entry(r, r.get_ref("json")?.as_str()?)?;
+            next = match entry.body {
+                Body::Assistant(answer) => return Ok(Some(answer)),
+                Body::User { .. } => None,
+                _ => entry.parent_id,
+            };
+            if next.is_none() {
+                break;
+            }
+        }
+        Ok(None)
     }
 
     pub fn conversation(&self, thread_id: &str) -> Result<(Vec<String>, Option<String>)> {
@@ -664,15 +731,15 @@ impl Storage {
             params![id, unread, now, entry_id, src],
         )?;
         for (seq, e) in branch.iter().enumerate() {
-            tx.execute(
+            tx.prepare_cached(
                 "INSERT INTO entries (thread_id, seq, id, parent_id, at, kind, json)
                  SELECT ?1, ?2, id, parent_id, at, kind, json FROM entries WHERE thread_id = ?3 AND seq = ?4",
-                params![id, seq as i64, src, e.seq as i64],
-            )?;
+            )?
+            .execute(params![id, seq as i64, src, e.seq as i64])?;
             index_text(&tx, id, &e.body)?;
         }
         tx.commit()?;
-        self.list_threads()?.into_iter().find(|t| t.id == id).ok_or_else(|| anyhow::anyhow!("fork vanished"))
+        self.thread(id)?.ok_or_else(|| anyhow::anyhow!("fork vanished"))
     }
 
     pub fn is_user_message(&self, thread_id: &str, entry_id: &str) -> Result<bool> {
@@ -696,35 +763,39 @@ impl Storage {
         if self.thread_cwd(id)?.is_none() {
             return Ok(None);
         }
-        Ok(Some(self.entries_past(id, -1)?))
+        let mut stmt = self.conn.prepare("SELECT seq, id, parent_id, at, json FROM entries WHERE thread_id = ?1 ORDER BY seq")?;
+        let entries = stmt.query_map([id], |r| entry(r, r.get_ref(4)?.as_str()?))?;
+        Ok(Some(entries.collect::<rusqlite::Result<_>>()?))
     }
 
-    /// The thread's entries after `after`, when its entry at `after.seq` has `after.id`;
-    /// `None` when it doesn't, or there is no such thread.
-    pub fn entries_after(&self, thread_id: &str, after: &EntryRef) -> Result<Option<Vec<Entry>>> {
-        let at: Option<String> = self
-            .conn
-            .query_row("SELECT id FROM entries WHERE thread_id = ?1 AND seq = ?2", params![thread_id, after.seq as i64], |r| r.get(0))
-            .optional()?;
-        if at.as_deref() != Some(after.id.as_str()) {
+    /// The thread's entries after `after`, when its entry at `after.seq` has `after.id`, else all
+    /// of them; `None` when there is no such thread.
+    pub fn for_clients(&self, thread_id: &str, after: Option<&EntryRef>) -> Result<Option<ForClients>> {
+        if self.thread_cwd(thread_id)?.is_none() {
             return Ok(None);
         }
-        Ok(Some(self.entries_past(thread_id, after.seq as i64)?))
-    }
-
-    fn entries_past(&self, thread_id: &str, seq: i64) -> Result<Vec<Entry>> {
+        let mut entry_at = self.conn.prepare("SELECT 1 FROM entries WHERE thread_id = ?1 AND seq = ?2 AND id = ?3")?;
+        let after = match after {
+            Some(after) if entry_at.exists(params![thread_id, after.seq as i64, after.id])? => Some(after.seq),
+            _ => None,
+        };
         let mut stmt =
-            self.conn.prepare("SELECT seq, id, parent_id, at, json FROM entries WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq")?;
-        let entries = stmt.query_map(params![thread_id, seq], |r| {
-            Ok(Entry {
-                seq: r.get::<_, i64>(0)? as u64,
-                id: r.get(1)?,
-                parent_id: r.get(2)?,
-                at: r.get(3)?,
-                body: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or(Body::Unknown),
-            })
-        })?;
-        Ok(entries.collect::<rusqlite::Result<_>>()?)
+            self.conn.prepare("SELECT seq, id, parent_id, at, kind, json FROM entries WHERE thread_id = ?1 AND seq > ?2 ORDER BY seq")?;
+        let mut rows = stmt.query(params![thread_id, after.map_or(-1, |seq| seq as i64)])?;
+        let (mut entries, mut images) = (vec![], vec![]);
+        while let Some(r) = rows.next()? {
+            let (kind, json) = (r.get_ref(4)?.as_str()?, r.get_ref(5)?.as_str()?);
+            let body = match stored_for_clients(kind, json) {
+                Some(body) => body,
+                None => {
+                    let entry = entry(r, json)?;
+                    images.extend(entry.message_images().into_iter().map(str::to_owned));
+                    serde_json::value::to_raw_value(&entry.for_clients().body)?
+                }
+            };
+            entries.push(StoredEntry { seq: r.get::<_, i64>(0)? as u64, id: r.get(1)?, parent_id: r.get(2)?, at: r.get(3)?, body });
+        }
+        Ok(Some(ForClients { entries, after, images }))
     }
 
     pub fn append_entry(&self, thread_id: &str, mut entry: Entry, now: i64) -> Result<Entry> {
@@ -850,6 +921,16 @@ impl Storage {
     pub fn blob(&self, id: &str) -> Result<Option<(String, Vec<u8>)>> {
         Ok(self.conn.query_row("SELECT mime, bytes FROM blobs WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
+}
+
+fn entry(row: &Row, json: &str) -> rusqlite::Result<Entry> {
+    Ok(Entry {
+        seq: row.get::<_, i64>("seq")? as u64,
+        id: row.get("id")?,
+        parent_id: row.get("parent_id")?,
+        at: row.get("at")?,
+        body: serde_json::from_str(json).unwrap_or(Body::Unknown),
+    })
 }
 
 fn word<T: serde::Serialize>(value: T) -> Result<Option<String>> {
@@ -1084,14 +1165,14 @@ mod tests {
         assert_eq!((threads[0].entry_count, threads[0].updated_at, threads[0].locked), (4, 12, false));
         assert!(s.get_thread("nope").unwrap().is_none());
         let after = |seq, id: &str| {
-            let newer = s.entries_after("t1", &EntryRef { seq, id: id.into() }).unwrap();
-            newer.map(|entries| entries.into_iter().map(|e| e.id).collect::<Vec<_>>())
+            let sent = s.for_clients("t1", Some(&EntryRef { seq, id: id.into() })).unwrap().unwrap();
+            (sent.after, sent.entries.into_iter().map(|e| e.id).collect::<Vec<_>>().concat())
         };
-        assert_eq!(after(1, "b"), Some(vec!["c".to_owned(), "d".into()]));
-        assert_eq!(after(3, "d"), Some(vec![]));
-        assert_eq!(after(1, "a"), None, "another entry at that seq");
-        assert_eq!(after(4, "e"), None, "no entry at that seq");
-        assert_eq!(s.entries_after("nope", &EntryRef { seq: 0, id: "a".into() }).unwrap(), None);
+        assert_eq!(after(1, "b"), (Some(1), "cd".into()));
+        assert_eq!(after(3, "d"), (Some(3), String::new()));
+        assert_eq!(after(1, "a"), (None, "abcd".into()), "another entry at that seq");
+        assert_eq!(after(4, "e"), (None, "abcd".into()), "no entry at that seq");
+        assert!(s.for_clients("nope", Some(&EntryRef { seq: 0, id: "a".into() })).unwrap().is_none());
         s.set_title_unless_renamed("t1", "Greeting").unwrap();
         assert_eq!(s.list_threads().unwrap()[0].name.as_deref(), Some("Greeting"));
         s.append_entry("t1", entry("w", Some("d"), 21, Body::Store { values: [("k".to_owned(), json!(1))].into() }), 21).unwrap();
@@ -1119,6 +1200,50 @@ mod tests {
         assert!(s.list_threads().unwrap().is_empty());
         assert!(s.get_thread("t1").unwrap().is_none());
         assert!(s.delete_thread("t1").is_err());
+    }
+
+    #[test]
+    fn clients_get_the_entries_that_are_stored_and_their_images() {
+        let s = Storage::in_memory().unwrap();
+        s.create_thread("t", "p", "/x", None, None, 1).unwrap();
+        let image = |blob: &str| Block::Image { mime: "image/png".into(), blob: blob.into() };
+        let mut linked = reply("b", "a", 2, Stop::End, "see ![it](it.png)", 0, 0.);
+        if let Body::Assistant(a) = &mut linked.body {
+            a.content = vec![Block::Text { text: "see ![it](it.png)".into(), blobs: [("it.png".to_owned(), "linked".to_owned())].into() }];
+        }
+        let shot = ToolResult { call_id: "c".into(), tool: "x".into(), content: vec![image("shot")], is_error: false, duration_ms: 0 };
+        let sent = [
+            entry("a", None, 1, Body::User { content: vec![Block::text("look"), image("attached")] }),
+            linked,
+            reply("c", "b", 3, Stop::ToolUse, "on it", 0, 0.),
+            entry("d", Some("c"), 4, Body::ToolResult(shot)),
+            entry("e", Some("d"), 5, Body::Notice(Notice::Info { text: "moved".into() })),
+        ];
+        let stored = sent.map(|e| s.append_entry("t", e, 1).unwrap());
+        s.conn.execute("INSERT INTO entries VALUES ('t', 5, 'f', 'e', 6, 'hologram', '{\"type\":\"hologram\"}')", []).unwrap();
+        s.conn.execute("INSERT INTO entries VALUES ('t', 6, 'g', 'f', 7, 'assistant', 'no json')", []).unwrap();
+        let got = s.for_clients("t", None).unwrap().unwrap();
+        assert_eq!(got.images, ["attached", "linked"], "a tool's images show once it is opened");
+        let got: Vec<Entry> = serde_json::from_str(&serde_json::to_string(&got.entries).unwrap()).unwrap();
+        let unread =
+            [Entry { seq: 5, ..entry("f", Some("e"), 6, Body::Unknown) }, Entry { seq: 6, ..entry("g", Some("f"), 7, Body::Unknown) }];
+        assert_eq!(got, stored.into_iter().map(Entry::for_clients).chain(unread).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_connection_to_read_with_sees_what_the_other_wrote_and_does_not_wait_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("service.db");
+        let s = Storage::open(&db).unwrap();
+        s.create_thread("t", "p", "/x", None, None, 1).unwrap();
+        s.append_entry("t", user("a", None, "hi"), 1).unwrap();
+        let writing = s.conn.unchecked_transaction().unwrap();
+        writing.execute("DELETE FROM entries", []).unwrap();
+        let reader = Storage::open_to_read(&db).unwrap();
+        assert_eq!(reader.get_thread("t").unwrap().unwrap().len(), 1);
+        writing.commit().unwrap();
+        assert!(reader.get_thread("t").unwrap().unwrap().is_empty());
+        assert!(reader.set_pinned("t", true).is_err());
     }
 
     #[test]
@@ -1300,6 +1425,62 @@ mod tests {
         s.set_parent_service("t", "5f0c").unwrap();
         assert_eq!(by_id(&s, "t").parent_service.as_deref(), Some("5f0c"));
         assert!(s.awaited_remote_children().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_change_to_what_a_summary_says_names_the_thread_whatever_made_it() {
+        let s = Storage::in_memory().unwrap();
+        s.get_or_add_project("p", "/x", None, 1).unwrap();
+        for id in ["t", "u"] {
+            s.create_thread(id, "p", "/x", None, None, 1).unwrap();
+        }
+        let ask = Ask { id: "a".into(), questions: vec![] };
+        let usage = Usage { input: 2, ..Usage::default() };
+        let ws = Some("/ws");
+        let store = || entry("s", Some("e"), 3, Body::Store { values: Default::default() });
+        type Write<'a> = Box<dyn Fn() -> Result<()> + 'a>;
+        let writes: Vec<(&str, Write)> = vec![
+            ("create", Box::new(|| s.create_thread("v", "p", "/x", Some("t"), None, 1).map(drop))),
+            ("parent service", Box::new(|| s.set_parent_service("v", "5f0c"))),
+            ("prompted", Box::new(|| s.set_prompted("t", Some("m"), Some("high"), 2))),
+            ("prompt title", Box::new(|| s.set_prompt_title_unless_named("t", "hi"))),
+            ("title", Box::new(|| s.set_title_unless_renamed("t", "Greeting"))),
+            ("name", Box::new(|| s.set_name("t", "Hello"))),
+            ("model", Box::new(|| s.set_model("t", Some("n"), None))),
+            ("entry", Box::new(|| s.append_entry("t", user("e", None, "hi"), 3).map(drop))),
+            ("an entry that is no news", Box::new(|| s.append_entry("t", store(), 3).map(drop))),
+            ("spend", Box::new(|| s.spend("t", 3, "p", "m", &usage))),
+            ("last run", Box::new(|| s.set_last_run("t", 5))),
+            ("ask", Box::new(|| s.add_ask("t", &ask, 4))),
+            ("answer", Box::new(|| s.take_ask("t", "a").map(drop))),
+            ("pin", Box::new(|| s.set_pinned("t", true))),
+            ("pin a message", Box::new(|| s.set_message_pin("t", "e", true))),
+            ("unpin a message", Box::new(|| s.set_message_pin("t", "e", false))),
+            ("seen", Box::new(|| s.set_seen("t", 3).map(drop))),
+            ("snooze", Box::new(|| s.set_snoozed("t", true))),
+            ("cwd", Box::new(|| s.set_cwd("t", "/ws", ws))),
+            ("archive", Box::new(|| s.set_archived("t", true, 6))),
+            ("unarchive", Box::new(|| s.unarchive("t").map(drop))),
+            ("fork", Box::new(|| s.fork_thread("t", "e", "f", 7).map(drop))),
+            ("remove the project", Box::new(|| s.remove_project("p", 8))),
+            ("delete", Box::new(|| s.delete_thread("t"))),
+        ];
+        let list = || s.list_threads().unwrap().into_iter().map(|t| (t.id.clone(), t)).collect::<HashMap<_, _>>();
+        let mut held = HashMap::new();
+        let mut catch_up = || {
+            let (threads, gone) = s.take_changed_threads().unwrap();
+            gone.iter().for_each(|id| drop(held.remove(id)));
+            held.extend(threads.into_iter().map(|t| (t.id.clone(), t)));
+            held.clone()
+        };
+        assert_eq!(catch_up(), list());
+        for (name, write) in writes {
+            let before = list();
+            write().unwrap();
+            assert_ne!(list(), before, "{name} is no change");
+            assert_eq!(catch_up(), list(), "{name}");
+            assert_eq!(s.take_changed_threads().unwrap(), (vec![], vec![]), "{name}");
+        }
     }
 
     #[test]
