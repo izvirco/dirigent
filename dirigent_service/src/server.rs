@@ -571,7 +571,7 @@ mod tests {
     #[tokio::test]
     async fn zstd_goes_both_ways() {
         let host = host(&["t"]).await;
-        let mut client = Client::connect(&host, Some(Wire { pushes: Pushes::Changes, zstd: true, pieces: false })).await;
+        let mut client = Client::connect(&host, Some(Wire { pushes: Pushes::Changes, zstd: true, ..Default::default() })).await;
         let requests = [ClientMessage::ListProjects { id: 1 }, ClientMessage::ListThreads { id: 2, since: None, only: None }];
         let text = requests.each_ref().map(|r| serde_json::to_string(r).unwrap()).join("\n");
         client.ws.send(tungstenite::Message::Binary(Encoder::new().unwrap().frame(&text).unwrap().into())).await.unwrap();

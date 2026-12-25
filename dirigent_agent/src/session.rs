@@ -18,7 +18,7 @@ use dirigent_protocol::{Ask, ImageAttachment, Notify, PromptMode};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -163,7 +163,7 @@ impl Drop for AwaitsShell<'_> {
 pub struct Session {
     pub env: Arc<Env>,
     pub(crate) llm: Arc<dyn Llm>,
-    pub(crate) prompt: SystemPrompt,
+    system_prompt: OnceLock<SystemPrompt>,
     tools: Vec<(String, Arc<dyn Tool>)>,
     pub mcp: Servers,
     computer: Arc<Computer>,
@@ -173,6 +173,7 @@ pub struct Session {
     streaming: Mutex<Streaming>,
     waiters: Mutex<Vec<mpsc::UnboundedSender<String>>>,
     shell_ready: watch::Sender<bool>,
+    shell_failed: Mutex<Option<String>>,
     await_shell: Mutex<usize>,
     pub(crate) unloaded: AtomicBool,
     images: Mutex<HashMap<String, (String, String)>>,
@@ -238,7 +239,7 @@ impl Session {
                 computer,
                 host_tools: host_names,
                 active: Mutex::new(std::time::Instant::now()),
-                prompt: SystemPrompt::load(dirs, &cwd),
+                system_prompt: OnceLock::new(),
                 env,
                 llm,
                 tools,
@@ -247,7 +248,8 @@ impl Session {
                 state: Mutex::new(state),
                 streaming: Mutex::default(),
                 waiters: Mutex::default(),
-                shell_ready: watch::channel(!nix).0,
+                shell_ready: watch::channel(true).0,
+                shell_failed: Mutex::default(),
                 await_shell: Mutex::default(),
                 unloaded: AtomicBool::new(false),
                 images: Mutex::default(),
@@ -260,16 +262,21 @@ impl Session {
         });
         tokio::spawn(crate::warm::keep(Arc::downgrade(&session), session.requested.subscribe()));
         if nix {
-            let this = session.clone();
-            tokio::spawn(async move {
-                match nix_env(&this.env.cwd).await {
-                    Ok(env) => *this.env.shell_env.write().unwrap() = env,
-                    Err(e) => this.warn(format!("nix develop failed: {e}")),
-                }
-                this.shell_ready.send_replace(true);
-            });
+            session.capture_dev_shell();
         }
         session
+    }
+
+    fn capture_dev_shell(self: &Arc<Self>) {
+        self.shell_ready.send_replace(false);
+        let this = self.clone();
+        tokio::spawn(async move {
+            match nix_env(&this.env.cwd).await {
+                Ok(env) => *this.env.shell_env.write().unwrap() = env,
+                Err(e) => *this.shell_failed.lock().unwrap() = Some(e.to_string()),
+            }
+            this.shell_ready.send_replace(true);
+        });
     }
 
     pub(crate) fn emit(&self, out: Out) {
@@ -313,6 +320,24 @@ impl Session {
         }
     }
 
+    pub(crate) fn system_prompt(&self) -> &SystemPrompt {
+        self.system_prompt.get_or_init(|| SystemPrompt::load(&self.env.dirs, &self.env.cwd))
+    }
+
+    /// The user writes a message to the thread: have at hand what its run would wait for.
+    /// `switches` are the tool switches the message will come with.
+    pub async fn prepare(&self, switches: &[String]) {
+        *self.active.lock().unwrap() = std::time::Instant::now();
+        for blob in blobs(&self.window()) {
+            self.image(blob);
+        }
+        self.mcp.ready(switches.iter().any(|switch| switch == CODEMODE), SERVERS_WAIT).await;
+        let sent_no_request_yet = self.system_prompt.get().is_none();
+        if sent_no_request_yet {
+            self.mcp.forget_failures();
+        }
+    }
+
     pub(crate) async fn servers_ready(&self) {
         self.mcp.ready(self.is_on(CODEMODE), SERVERS_WAIT).await;
     }
@@ -341,6 +366,9 @@ impl Session {
             biased;
             _ = cancel.cancelled() => bail!("Command aborted"),
             _ = shell => {}
+        }
+        if let Some(e) = self.shell_failed.lock().unwrap().take() {
+            self.warn(format!("nix develop failed: {e}"));
         }
         self.jobs.spawn(&self.env, command, &self.env.cwd, timeout)
     }
@@ -403,6 +431,10 @@ impl Session {
         self.append(state, first);
         if self.unloaded.load(Ordering::Relaxed) {
             return;
+        }
+        let failed_before_the_message_came = self.shell_failed.lock().unwrap().take().is_some();
+        if failed_before_the_message_came {
+            self.capture_dev_shell();
         }
         let cancel = CancellationToken::new();
         state.run = Some(cancel.clone());
@@ -695,11 +727,7 @@ impl Session {
     }
 
     pub(crate) fn keep_images(&self, entries: &[Entry]) {
-        let mut seen = HashSet::new();
-        for entry in entries {
-            let (Body::User { content } | Body::ToolResult(ToolResult { content, .. })) = &entry.body else { continue };
-            seen.extend(content.iter().filter_map(|block| if let Block::Image { blob, .. } = block { Some(blob.as_str()) } else { None }));
-        }
+        let seen: HashSet<&str> = blobs(entries).collect();
         self.images.lock().unwrap().retain(|blob, _| seen.contains(blob.as_str()));
     }
 
@@ -769,6 +797,14 @@ impl ScriptHost for Scripts {
             session.append(&mut session.state.lock().unwrap(), Body::Store { values });
         }
     }
+}
+
+fn blobs(entries: &[Entry]) -> impl Iterator<Item = &str> {
+    let content = entries.iter().flat_map(|entry| match &entry.body {
+        Body::User { content } | Body::ToolResult(ToolResult { content, .. }) => content.as_slice(),
+        _ => &[],
+    });
+    content.filter_map(|block| if let Block::Image { blob, .. } = block { Some(blob.as_str()) } else { None })
 }
 
 fn linked_image(cwd: &Path, target: &str) -> Option<(&'static str, Vec<u8>)> {
@@ -995,6 +1031,61 @@ mod tests {
             assert_eq!(transcript[5..], ["user: this way", "assistant: done"]);
             assert_eq!(awaits_shell(&host.outs.lock().unwrap()), [true, false]);
         }
+    }
+
+    #[tokio::test]
+    async fn a_dev_shell_that_fails_is_tried_again_with_the_message_and_told_of_with_a_command() {
+        if std::process::Command::new("nix").arg("--version").output().is_err() {
+            return;
+        }
+        for repaired in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let flake = |text: &str| std::fs::write(dir.path().join("flake.nix"), text).unwrap();
+            flake("half a fla");
+            let echo = |id: &str| call(id, "bash", json!({ "command": "echo ran" }));
+            let steps = vec![Step::Say(vec![text("hi")]), Step::Say(vec![echo("c1"), echo("c2")]), Step::Say(vec![text("done")])];
+            let (host, session) = session(dir.path(), Script::new(steps));
+            session.shell_ready.subscribe().wait_for(|ready| *ready).await.unwrap();
+            if repaired {
+                flake("{ outputs = { self }: { lib.x = 1; }; }");
+            }
+            let warnings = || host.outs.lock().unwrap().iter().filter(|out| matches!(out, Out::Event(Event::Warning { .. }))).count();
+            session.prompt(prompt("hello")).await.unwrap();
+            host.settled(1).await;
+            assert_eq!(warnings(), 0, "no command went without it yet");
+            session.prompt(prompt("go")).await.unwrap();
+            host.settled(2).await;
+            assert_eq!(warnings(), usize::from(!repaired));
+            assert_eq!(host.transcript()[4..6], ["result: ran\n", "result: ran\n"]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_prepared_thread_has_its_servers_and_reads_its_instructions_only_with_the_message() {
+        use crate::mcp::tests::{STDIO_SERVER, sh};
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = crate::config::Dirs { config: dir.path().join("config"), data: dir.path().join("data") };
+        crate::config::Config::update(&dirs, |config| {
+            config.mcp.insert("files".into(), sh(STDIO_SERVER));
+            config.mcp.insert("late".into(), sh(&format!("test -e up || exit 3; {STDIO_SERVER}")));
+            Ok(())
+        })
+        .unwrap();
+        let script = Script::new(vec![Step::Say(vec![text("done")])]);
+        let (host, session) = session(dir.path(), script.clone());
+        session.prepare(&[CODEMODE.to_owned()]).await;
+        assert!(session.mcp.tools().is_empty(), "with codemode a server connects when a script names it");
+        session.prepare(&[]).await;
+        assert!(!session.mcp.tools().is_empty());
+        assert!(host.outs.lock().unwrap().is_empty() && !session.busy(), "nothing shows");
+        std::fs::write(dir.path().join("AGENTS.md"), "Written while the user typed.").unwrap();
+        std::fs::write(dir.path().join("up"), "").unwrap();
+        session.prompt(prompt("go")).await.unwrap();
+        host.settled(1).await;
+        let (_, system, tools) = &script.requests.lock().unwrap()[0];
+        assert!(system.contains("Written while the user typed."));
+        assert!(tools.iter().any(|tool| tool == "mcp__late__echo"), "a server that came up meanwhile is missing: {tools:?}");
     }
 
     #[tokio::test]

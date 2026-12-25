@@ -128,6 +128,19 @@ pub enum ClientMessage {
     LeaveThread {
         id: u64,
     },
+    /// The user writes to the thread: the host gets it ready to run, so that the message finds
+    /// its session loaded, the nix dev shell captured and the MCP servers connected. With
+    /// `project_id` the thread may not exist yet: it is the `thread_id` of a `CreateThread` that
+    /// may follow, in the project's directory. For a host whose `Hello` says `Wire::prepares`.
+    PrepareThread {
+        id: u64,
+        thread_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        /// The tool switches the message will be sent with.
+        #[serde(default)]
+        tools: Vec<String>,
+    },
     /// `workspace` starts the thread in an isolated git worktree / jj workspace of the
     /// project instead of its directory, checked out at `base` (anything git / jj resolve:
     /// a branch, bookmark, commit, revset; default `HEAD` / the parents of `@`).
@@ -1262,6 +1275,12 @@ mod tests {
             piece: true,
         });
         roundtrip(ClientMessage::LeaveThread { id: 2 });
+        roundtrip(ClientMessage::PrepareThread {
+            id: 2,
+            thread_id: "t".into(),
+            project_id: Some("p".into()),
+            tools: vec!["codemode".into()],
+        });
         roundtrip(ClientMessage::CreateThread {
             id: 3,
             thread_id: Some("01a182e2-9989-7681-9439-c15c752508f6".into()),
@@ -1506,7 +1525,7 @@ mod tests {
             at: 1,
             body: transcript::Body::User { content: vec![transcript::Block::text("hi")] },
         };
-        let wire = Some(wire::Wire { pushes: wire::Pushes::Changes, zstd: true, pieces: true });
+        let wire = Some(wire::Wire { pushes: wire::Pushes::Changes, zstd: true, pieces: true, prepares: true });
         roundtrip(ServerMessage::Hello { host_name: "h".into(), version: "0".into(), service_id: "s".into(), protocol: PROTOCOL, wire });
         let old: ServerMessage = serde_json::from_value(json!({"type":"hello","host_name":"h","version":"0.0.10"})).unwrap();
         assert!(matches!(old, ServerMessage::Hello { protocol: 1, wire: None, .. }));

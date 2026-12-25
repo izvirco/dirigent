@@ -69,6 +69,11 @@ Host (service)                          dirigent_agent
   block whole. While the reply's tool calls run it sends a `ToolEnd` for each that is done, as
   their results become entries only once all are. The session folds what it emits into that copy (`Streaming`) under the lock
   it sends with, so a resend never holds a delta that also goes out after it.
+- `Session::prepare` runs while the user still writes a message (`ClientMessage::PrepareThread`), so
+  that its run waits for nothing: the session is loaded, which starts the capture of the dev shell,
+  the images of its context are read and its MCP servers connect. None of it shows, and the thread
+  may not exist yet. The system prompt's files are read with the first request instead, so an
+  `AGENTS.md` changed in the meantime counts.
 - A request is built from the branch every turn (`context`): notices become user messages,
   images are loaded from the host's blobs, a tool call left without a result (a crash, an
   abort) gets one saying so, in the request and not in the stored history.
@@ -122,8 +127,8 @@ Host (service)                          dirigent_agent
   they use counts for the thread (`Out::Spent`); none of them enters its history. A session
   whose sub-agents are busy is not unloaded as idle.
 - A session in a project with a `flake.nix` captures its nix dev shell as it loads. The model is
-  asked meanwhile, and a command it runs waits until the shell is there (`Session::spawn`). A script's
-  `timeout_ms` runs on during that wait.
+  asked meanwhile, and a command it runs waits until the shell is there (`Session::spawn`), or goes
+  without it and warns the user if the capture failed. A script's `timeout_ms` runs on during that wait.
 - Every command is a job with a log (`tools/shell.rs`): `bash` waits for its own, and hands
   one that takes long to the background when the thread allows it; `async_bash` starts them
   there. A job's end is a notice. The job stops itself at its timeout, so no command that hangs

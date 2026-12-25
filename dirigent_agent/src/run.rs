@@ -186,7 +186,7 @@ impl Session {
         self.append(&mut state, Body::Assistant(stand_in));
     }
 
-    fn window(&self) -> Vec<Entry> {
+    pub(crate) fn window(&self) -> Vec<Entry> {
         context::window(&self.state.lock().unwrap().branch).to_vec()
     }
 
@@ -207,7 +207,7 @@ impl Session {
     pub(crate) async fn parts(&self, model: &Model, window: &[Entry]) -> Parts {
         self.servers_ready().await;
         let tools = self.declared();
-        let system = self.prompt.system(&tools, self.scripted_servers(), &self.unconnected_servers());
+        let system = self.system_prompt().system(&tools, self.scripted_servers(), &self.unconnected_servers());
         let messages = context::messages(window, &model.id, model.images, &mut |blob| self.image(blob));
         Parts { system, tools, messages }
     }
