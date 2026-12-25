@@ -147,6 +147,7 @@ pub fn content(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> 
         .h(u(titlebar::HEIGHT))
         .pl_4()
         .pr_2()
+        .when(titlebar::CUSTOM && theme::compact(), |d| d.pr(u(titlebar::CONTROLS_WIDTH)))
         .child(
             div()
                 .h_full()
@@ -219,6 +220,7 @@ pub fn content(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> 
 
     let hidden = this.sidebar_hidden;
     let panel_icon = if hidden { "panel-left-open" } else { "panel-left-close" };
+    let toggle = theme::icon_button("sidebar-toggle", panel_icon, cx, move |this, cx| this.set_sidebar_hidden(!hidden, cx));
     let bottom = div()
         .flex()
         .flex_row()
@@ -227,7 +229,7 @@ pub fn content(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> 
         .h(u(40.))
         .pl(u(10.))
         .pr_2()
-        .child(theme::icon_button("sidebar-toggle", panel_icon, cx, move |this, cx| this.set_sidebar_hidden(!hidden, cx)))
+        .child(div().when(!theme::compact() && !theme::TOUCH, |d| d.child(toggle)))
         .child(
             div()
                 .flex()
@@ -351,7 +353,7 @@ fn header(section: Section, n_cards: usize, n_snoozed: usize, this: &Dirigent, c
         Section::Workpool => Pane::Workpool,
     };
     let open = !this.collapsed.contains(&section);
-    let selected = std::mem::discriminant(&this.pane) == std::mem::discriminant(&pane());
+    let selected = !theme::compact() && std::mem::discriminant(&this.pane) == std::mem::discriminant(&pane());
     let small = |color: u32| div().flex().flex_row().items_center().gap_0p5().text_size(text::xs()).text_color(rgba(color));
     let numbers = div()
         .flex()
@@ -462,7 +464,11 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
     let (h, id) = (host.to_owned(), t.id.clone());
     let selected = this.open().is_some_and(|o| o.host == host && o.id == t.id);
     let renaming = this.renaming == Some(Renaming::Thread { host: h.clone(), id: id.clone(), at: ThreadAt::Sidebar });
-    let hovered = this.menu.is_none() && !renaming && this.hovered_card.as_ref().is_some_and(|(hh, i)| hh == host && *i == t.id);
+    let hovered = !theme::compact()
+        && !theme::TOUCH
+        && this.menu.is_none()
+        && !renaming
+        && this.hovered_card.as_ref().is_some_and(|(hh, i)| hh == host && *i == t.id);
     let unread = this.unread(host, t);
     let place = this.project_name(host, t);
     let waiting = this.status(host, t) == Status::Waiting;
@@ -490,7 +496,7 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
             }))
             .child(icon(name, theme::t().fg_1))
     };
-    let actions = this.snoozable(host, t).then(|| {
+    let actions = (!theme::TOUCH && this.snoozable(host, t)).then(|| {
         let (h1, id1, h2, id2) = (h.clone(), id.clone(), h.clone(), id.clone());
         let at_rest = this.at_rest(host, t);
         div()
@@ -695,9 +701,7 @@ fn project_row(g: &Group, dragged: bool, this: &Dirigent, cx: &mut Context<Dirig
     let fg = if selected { theme::t().fg } else { theme::t().fg_1 };
     let k = key.clone();
     let target: Target = g.member_for(None).into();
-    let new_thread = trailing(SharedString::from(format!("gp/{key}")))
-        .opacity(0.)
-        .group_hover("row", |d| d.opacity(1.))
+    let new_thread = theme::revealed(trailing(SharedString::from(format!("gp/{key}"))), "row", false)
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
             this.new_draft(Some(target.clone()), cx)

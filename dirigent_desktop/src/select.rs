@@ -77,8 +77,8 @@ impl Selection {
     }
 
     pub fn clear(&self) -> bool {
+        let had = self.range().is_some();
         let mut s = self.0.borrow_mut();
-        let had = s.anchor.is_some();
         s.anchor = None;
         s.head = None;
         s.dragging = false;

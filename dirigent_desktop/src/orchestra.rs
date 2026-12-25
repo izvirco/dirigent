@@ -6,7 +6,7 @@ use crate::theme::{self, Status, text, u};
 use crate::thread::{self, duration, elapsed};
 use crate::transcripts::{load_when_hovered, open_when_pressed, press_opens_nothing};
 use dirigent_protocol::{Spend, ThreadSummary};
-use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, SharedString, Stateful, canvas, div, prelude::*, rgba};
+use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, MouseDownEvent, SharedString, Stateful, canvas, div, prelude::*, rgba};
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -169,7 +169,7 @@ fn thread_row(
     };
     let archive_confirm = thread::archive_confirm(host, &t.id, ThreadAt::Tree, Side::BelowRight { trigger_h: 20. }, this, cx);
     let asking = archive_confirm.is_some();
-    let action = (archived || this.at_rest(host, t)).then(|| {
+    let action = (!theme::TOUCH && (archived || this.at_rest(host, t))).then(|| {
         let (h, tid) = (h.clone(), tid.clone());
         div()
             .id(SharedString::from(format!("agent-archive/{h}/{tid}")))
@@ -208,8 +208,13 @@ fn thread_row(
                 .when(action.is_some(), |d| d.group_hover("agent", |d| d.opacity(0.))),
         )
         .children(action);
+    let show_menu = cx.listener({
+        let (h, tid) = (h.clone(), tid.clone());
+        move |this, ev: &MouseDownEvent, _, cx| this.show_thread_menu(&h, &tid, ThreadAt::Tree, ev.position, cx)
+    });
     tree_row(format!("agent/{h}/{tid}"), depth, ROW, selected)
         .on_mouse_down(MouseButton::Left, open_when_pressed(host, &t.id, cx))
+        .when(theme::TOUCH, |d| d.on_mouse_down(MouseButton::Right, show_menu))
         .on_hover(load_when_hovered(host, &t.id, cx))
         .group("agent")
         .child(status.glyph())

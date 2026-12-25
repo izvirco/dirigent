@@ -8,6 +8,7 @@ use crate::picker;
 use crate::pictures::{Blob, Blobs};
 use crate::ruler;
 use crate::select::{Doc, Keys};
+use crate::sidebar;
 use crate::theme::{self, Fonts, Status, dollars, kilo, text, u};
 use crate::titlebar;
 use crate::transcripts::{load_when_hovered, open_when_pressed};
@@ -29,6 +30,14 @@ pub const TAIL: usize = usize::MAX;
 const ROW_H: f32 = 22.;
 pub const LOG_WIDTH: f32 = 400.;
 
+fn gutter() -> Pixels {
+    u(if theme::compact() { BUBBLE_PAD + 4. } else { 24. })
+}
+
+fn composer_gutter() -> Pixels {
+    u(if theme::compact() { 8. } else { 24. })
+}
+
 pub fn render(this: &mut Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Div {
     let pane = div().size_full().flex().flex_col();
     if let Pane::Thread(t) = &mut this.pane
@@ -44,7 +53,9 @@ pub fn render(this: &mut Dirigent, window: &Window, cx: &mut Context<Dirigent>) 
     };
     let list_state = t.list.clone();
     let (host, id) = (t.host.clone(), t.id.clone());
-    let ask = t.asks.first().map(|form| ask_card(form, t.asks.len() - 1, cx));
+    let covered = window.insets().effective();
+    let room = window.viewport_size().height - covered.top - covered.bottom - u(ABOUT_ASK);
+    let ask = t.asks.first().map(|form| ask_card(form, t.asks.len() - 1, room, cx));
     let jump = jump_button(t, cx);
     let summary = this.summary(&host, &id).cloned();
     let missing = summary.as_ref().is_some_and(|s| s.workspace_missing);
@@ -78,15 +89,29 @@ pub fn render(this: &mut Dirigent, window: &Window, cx: &mut Context<Dirigent>) 
                 .flex()
                 .flex_col()
                 .items_center()
-                .px_6()
-                .pb_5()
+                .px(composer_gutter())
+                .pb(u(if theme::compact() { 8. } else { 20. }))
                 .pt_2()
                 .child(ask_layer(ask, cx))
                 .children(jump)
                 .children(banner)
                 .child(composer(this, window, cx)),
         )
-        .child(ruler::render(this, cx));
+        .when(!theme::compact(), |d| d.child(ruler::render(this, cx)));
+    if let Some(s) = summary.as_ref().filter(|_| theme::compact()) {
+        let title = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .child(status.glyph())
+            .children(pinned.then(theme::pin_mark))
+            .child(sidebar::title_line(&host, s, ThreadAt::Header, this).flex_1().min_w_0().when(this.renaming.is_some(), |d| d.occlude()));
+        let actions = header_actions(this, cx);
+        return pane.child(header(title, actions, cx)).child(column);
+    }
     let titling = this.titling(&host, &id);
     let branch = workspace.as_deref().map(|w| {
         let name = workspace_name(w);
@@ -118,7 +143,7 @@ pub fn render(this: &mut Dirigent, window: &Window, cx: &mut Context<Dirigent>) 
         .child(breadcrumb(project, parent, Some(status), title, pinned, titling, cx))
         .children(branch);
     let actions = (!panel_open).then(|| header_actions(this, cx)).flatten();
-    pane.child(header(crumb, actions).when(panel_open, |d| d.pr_4())).child(column)
+    pane.child(header(crumb, actions, cx).when(panel_open, |d| d.pr_4())).child(column)
 }
 
 fn header_actions(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
@@ -150,6 +175,18 @@ fn header_actions(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElem
             cx,
         )
     });
+    let panel = theme::icon_button("hdr-panel", if panel_open { "panel-right-close" } else { "panel-right-open" }, cx, |this, cx| {
+        this.toggle_panel(cx)
+    });
+    if theme::compact() {
+        let more = cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+            if !this.menu_dismissed {
+                this.show_thread_menu(&host, &id, ThreadAt::Header, ev.position, cx);
+            }
+        });
+        let more = theme::icon_button("hdr-more", "ellipsis", cx, |_, _| {}).on_mouse_down(MouseButton::Left, more).children(confirm);
+        return Some(div().flex().flex_row().items_center().gap_1().child(panel).child(more).into_any_element());
+    }
     let archive_confirm = archive_confirm(&host, &id, ThreadAt::Header, Side::BelowRight { trigger_h: 26. }, this, cx);
     let archive_open = archive_confirm.is_some();
     let fork_source = summary.and_then(|s| s.forked_from.clone()).and_then(|from| {
@@ -201,12 +238,7 @@ fn header_actions(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElem
                 .when(confirm_open, |d| d.bg(rgba(theme::t().hover)))
                 .children(confirm),
         )
-        .child(
-            theme::icon_button("hdr-panel", if panel_open { "panel-right-close" } else { "panel-right-open" }, cx, |this, cx| {
-                this.toggle_panel(cx)
-            })
-            .ml_2(),
-        )
+        .child(panel.ml_2())
         .into_any_element();
     Some(actions)
 }
@@ -218,7 +250,7 @@ fn ask_layer(ask: Option<Div>, cx: &mut Context<Dirigent>) -> Div {
         .left_0()
         .right_0()
         .h_0()
-        .px_6()
+        .px(composer_gutter())
         .flex()
         .flex_col()
         .items_center()
@@ -338,44 +370,84 @@ pub fn side_panel(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
     div()
         .relative()
         .size_full()
-        .border_l_1()
-        .border_color(rgba(theme::t().line_soft))
+        .when(!theme::compact(), |d| d.border_l_1().border_color(rgba(theme::t().line_soft)))
         .flex()
         .flex_col()
         .child(strip_cover)
-        .child(header(toggles, actions).justify_end())
+        .child(header(toggles, actions, cx).justify_end())
         .children(crate::screen::section(this, cx))
         .children(tree)
         .children(log)
         .children(empty)
-        .child(handle)
+        .when(!theme::compact(), |d| d.child(handle))
 }
 
 pub fn archive_confirm(host: &str, id: &str, at: ThreadAt, side: Side, this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
     if this.menu.as_ref() != Some(&Menu::ConfirmArchive { host: host.to_owned(), id: id.to_owned(), at }) {
         return None;
     }
-    let workspace = this.summary(host, id)?.workspace.clone();
+    Some(menu::popup(side, archive_choices(host, id, this, cx), cx))
+}
+
+fn archive_choices(host: &str, id: &str, this: &Dirigent, cx: &mut Context<Dirigent>) -> Vec<AnyElement> {
+    let workspace = this.summary(host, id).and_then(|s| s.workspace.clone());
     let dirty = workspace.as_deref().and_then(|w| this.vcs_of(host, w)).is_some_and(|v| v.dirty);
     let note = if dirty { "The workspace has uncommitted changes." } else { "The workspace is clean." };
     let (h, i) = (host.to_owned(), id.to_owned());
     let (h2, i2) = (host.to_owned(), id.to_owned());
-    Some(menu::popup(
-        side,
-        vec![
-            menu::header(note),
-            menu::danger("arch-rm", "Archive and remove workspace", move |this, cx| this.archive_with_workspace(&h, &i, false, cx), cx),
-            menu::item(
-                "arch-keep",
-                "Archive, keep workspace on disk",
-                "",
-                false,
-                move |this, cx| this.archive_with_workspace(&h2, &i2, true, cx),
-                cx,
-            ),
-        ],
-        cx,
-    ))
+    vec![
+        menu::header(note),
+        menu::danger("arch-rm", "Archive and remove workspace", move |this, cx| this.archive_with_workspace(&h, &i, false, cx), cx),
+        menu::item(
+            "arch-keep",
+            "Archive, keep workspace on disk",
+            "",
+            false,
+            move |this, cx| this.archive_with_workspace(&h2, &i2, true, cx),
+            cx,
+        ),
+    ]
+}
+
+pub fn menu_has_actions(at: ThreadAt) -> bool {
+    theme::TOUCH || at == ThreadAt::Header
+}
+
+fn thread_actions(host: &str, id: &str, at: ThreadAt, this: &Dirigent, cx: &mut Context<Dirigent>) -> Vec<AnyElement> {
+    let Some(t) = this.summary(host, id).filter(|_| menu_has_actions(at)) else { return vec![] };
+    type Action = fn(&mut Dirigent, &str, &str, &mut Context<Dirigent>);
+    let item = |name: &'static str, label: &'static str, act: Action, cx: &mut Context<Dirigent>| {
+        let (host, id) = (host.to_owned(), id.to_owned());
+        let act = move |this: &mut Dirigent, cx: &mut Context<Dirigent>| {
+            this.menu = None;
+            act(this, &host, &id, cx)
+        };
+        menu::item(name, label, "", false, act, cx)
+    };
+    let mut items = vec![menu::separator()];
+    items.push(match t.pinned {
+        true => item("pin", "Unpin", |this, host, id, cx| this.set_pinned(host, id, false, cx), cx),
+        false => item("pin", "Pin", |this, host, id, cx| this.set_pinned(host, id, true, cx), cx),
+    });
+    if this.snoozable(host, t) {
+        items.push(match this.status(host, t) == Status::Snoozed {
+            true => item("snooze", "Wake", |this, host, id, cx| this.set_snoozed(host, id, false, cx), cx),
+            false => item("snooze", "Snooze", |this, host, id, cx| this.set_snoozed(host, id, true, cx), cx),
+        });
+    }
+    if t.archived {
+        items.push(item("archive", "Unarchive", |this, host, id, cx| this.set_archived(host, id, false, ThreadAt::Header, cx), cx));
+    } else if this.at_rest(host, t) && t.workspace.is_some() && this.connected(host) {
+        items.push(menu::separator());
+        items.extend(archive_choices(host, id, this, cx));
+    } else if this.at_rest(host, t) {
+        items.push(item("archive", "Archive", |this, host, id, cx| this.set_archived(host, id, true, ThreadAt::Header, cx), cx));
+    }
+    if at == ThreadAt::Header {
+        items.push(menu::separator());
+        items.push(menu::danger("delete", "Delete thread…", |this, cx| this.toggle_menu(Menu::ConfirmDelete, cx), cx));
+    }
+    items
 }
 
 pub fn context_menu(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
@@ -389,6 +461,7 @@ pub fn context_menu(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyEl
             menu::item("retitle", "Regenerate title", "", false, move |this, cx| this.retitle(&h2, &id2, cx), cx),
         ]
     };
+    items.extend(thread_actions(host, id, *at, this, cx));
     items.push(menu::separator());
     items.extend(link_menu::items(&link_menu::Target::Thread(id.clone()), cx));
     Some(menu::popup(Side::At(*pointer), items, cx))
@@ -439,6 +512,9 @@ fn missing_banner(host: &str, id: &str, workspace: &str, mono: SharedString, cx:
 
 const TARGET_LIST_H: f32 = 270.;
 
+/// The height that the header, the composer and a question card's own rows take.
+const ABOUT_ASK: f32 = 260.;
+
 const TARGET_ROW_CHARS: usize = 44;
 
 fn draft_page(pane: Div, target: Option<Target>, this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Div {
@@ -479,7 +555,7 @@ fn draft_page(pane: Div, target: Option<Target>, this: &Dirigent, window: &Windo
             }
             items
         });
-        let body = div().w(u(360.)).flex().flex_col().child(search).child(menu::separator()).child(list).into_any();
+        let body = div().w(u(this.menu_width(360.))).flex().flex_col().child(search).child(menu::separator()).child(list).into_any();
         menu::popup(Side::Below { trigger_h: 26. }, vec![body], cx)
     });
     let host_chip = target.as_ref().filter(|_| this.hosts.len() > 1).map(|t| {
@@ -529,6 +605,7 @@ fn draft_page(pane: Div, target: Option<Target>, this: &Dirigent, window: &Windo
     let where_row = div()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap_2()
         .child(
@@ -554,7 +631,9 @@ fn draft_page(pane: Div, target: Option<Target>, this: &Dirigent, window: &Windo
         .child(where_row)
         .child(composer(this, window, cx))
         .child(div().absolute().bottom_0().left_0().right_0().h_0().flex().flex_col().items_center().children(draft_warnings(this, cx)));
-    pane.child(div().flex_1().flex().flex_col().items_center().justify_center().px_6().pb(u(40.)).child(card))
+    let header = theme::compact().then(|| header(div().child("New thread"), None, cx));
+    let gutter = composer_gutter();
+    pane.children(header).child(div().flex_1().flex().flex_col().items_center().justify_center().px(gutter).pb(u(40.)).child(card))
 }
 
 fn draft_warnings(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<Div> {
@@ -733,7 +812,7 @@ fn base_picker(this: &Dirigent, vcs: dirigent_protocol::Vcs, cx: &mut Context<Di
         items
     });
     let body = div()
-        .w(u(360.))
+        .w(u(this.menu_width(360.)))
         .flex()
         .flex_col()
         .child(in_project)
@@ -778,10 +857,7 @@ fn model_chips(this: &Dirigent, below: bool, cx: &mut Context<Dirigent>) -> (Sta
 }
 
 fn send_button(id: &'static str, ready: bool, cx: &mut Context<Dirigent>) -> Stateful<Div> {
-    arrow_button(id, ready).on_click(cx.listener(|this, _, window, cx| {
-        this.composer.update(cx, |_, cx| cx.emit(crate::input::Submitted::CtrlEnter));
-        window.focus(&this.composer.focus_handle(cx), cx);
-    }))
+    arrow_button(id, ready).on_click(cx.listener(|this, _, _, cx| send_as(this, crate::input::Submitted::CtrlEnter, cx)))
 }
 
 fn arrow_button(id: &'static str, ready: bool) -> Stateful<Div> {
@@ -836,7 +912,7 @@ fn editing_note() -> Div {
         .justify_center()
         .text_size(text::sm())
         .text_color(rgba(theme::t().fg_2))
-        .child("Editing a message above \u{b7} Esc to cancel")
+        .child(if theme::TOUCH { "Editing a message above" } else { "Editing a message above \u{b7} Esc to cancel" })
 }
 
 fn composer(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Div {
@@ -877,8 +953,10 @@ fn composer(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Div
     let stoppable = running && !blocked;
     let send_menu = (this.menu == Some(Menu::Send)).then(|| {
         use crate::input::{MOD, Submitted};
-        let steer = menu::item("send/steer", "Steer", format!("{MOD} enter"), true, |this, cx| send_as(this, Submitted::CtrlEnter, cx), cx);
-        let queue = menu::item("send/queue", "Queue", "shift enter", false, |this, cx| send_as(this, Submitted::ShiftEnter, cx), cx);
+        let keys = if theme::TOUCH { [String::new(), String::new()] } else { [format!("{MOD} enter"), "shift enter".into()] };
+        let [steer_keys, queue_keys] = keys;
+        let steer = menu::item("send/steer", "Steer", steer_keys, true, |this, cx| send_as(this, Submitted::CtrlEnter, cx), cx);
+        let queue = menu::item("send/queue", "Queue", queue_keys, false, |this, cx| send_as(this, Submitted::ShiftEnter, cx), cx);
         menu::popup(Side::AboveRight, vec![steer, queue], cx)
     });
     let send = if stoppable && ready {
@@ -909,7 +987,7 @@ fn composer(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Div
                 .pb_3()
                 .text_size(text::lg())
                 .line_height(u(22.))
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.focus_composer(cx)))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.type_message(cx)))
                 .child(this.composer.clone()),
         )
         .children(attachment_strip(this, cx))
@@ -951,7 +1029,7 @@ fn composer(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Div
         )
 }
 
-fn ask_card(form: &AskForm, waiting: usize, cx: &mut Context<Dirigent>) -> Div {
+fn ask_card(form: &AskForm, waiting: usize, room: Pixels, cx: &mut Context<Dirigent>) -> Div {
     let t = theme::t();
     let ask_id = form.ask.id.clone();
     let (qi, q) = (form.current, &form.ask.questions[form.current]);
@@ -1075,8 +1153,17 @@ fn ask_card(form: &AskForm, waiting: usize, cx: &mut Context<Dirigent>) -> Div {
         .border_1()
         .border_color(rgba(t.line))
         .shadow_sm()
-        .child(div().px_2().text_size(text::base()).line_height(u(19.)).child(q.text.clone()))
-        .child(div().flex().flex_col().gap_0p5().children(options).children(custom))
+        .child(
+            div()
+                .id(ElementId::Name(format!("ask/{}/{qi}/body", form.ask.id).into()))
+                .max_h(room.max(u(120.)))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(div().px_2().text_size(text::base()).line_height(u(19.)).child(q.text.clone()))
+                .child(div().flex().flex_col().gap_0p5().children(options).children(custom)),
+        )
         .child(
             div()
                 .min_h(u(24.))
@@ -1090,9 +1177,13 @@ fn ask_card(form: &AskForm, waiting: usize, cx: &mut Context<Dirigent>) -> Div {
         );
 
     let insert_id = ask_id.clone();
-    let insert = theme::button(format!("ask-insert/{ask_id}"), "corner-down-right", "Insert into composer")
-        .tooltip(theme::tooltip("Put the questions in the composer to answer in your own message"))
-        .on_click(cx.listener(move |this, _, window, cx| this.insert_ask(&insert_id, window, cx)));
+    let insert = theme::button(
+        format!("ask-insert/{ask_id}"),
+        "corner-down-right",
+        if theme::compact() { "Insert" } else { "Insert into composer" },
+    )
+    .tooltip(theme::tooltip("Put the questions in the composer to answer in your own message"))
+    .on_click(cx.listener(move |this, _, window, cx| this.insert_ask(&insert_id, window, cx)));
     let dismiss_id = ask_id.clone();
     let dismiss = theme::button(format!("ask-dismiss/{ask_id}"), "x", "Dismiss")
         .on_click(cx.listener(move |this, _, _, cx| this.dismiss_ask(&dismiss_id, cx)));
@@ -1121,7 +1212,7 @@ fn ask_card(form: &AskForm, waiting: usize, cx: &mut Context<Dirigent>) -> Div {
                 .text_size(text::sm())
                 .text_color(rgba(t.fg_1))
                 .child(icon("message-circle-question", t.warn))
-                .child("The agent asks")
+                .when(!theme::compact(), |d| d.child("The agent asks"))
                 .when(waiting > 0, |d| d.child(div().text_color(rgba(t.fg_2)).child(format!("· {waiting} more after this"))))
                 .child(div().flex_1())
                 .child(insert)
@@ -1139,8 +1230,7 @@ fn attachment_strip(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<Div> 
     }
     let thumbs = attachments.into_iter().map(|a| {
         let n = a.n;
-        let remove = div()
-            .id(ElementId::NamedInteger("att-rm".into(), n as u64))
+        let remove = theme::revealed(div().id(ElementId::NamedInteger("att-rm".into(), n as u64)), "att", false)
             .absolute()
             .top(u(-6.))
             .right(u(-6.))
@@ -1153,8 +1243,6 @@ fn attachment_strip(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<Div> 
             .border_1()
             .border_color(rgba(theme::t().line))
             .cursor_pointer()
-            .opacity(0.)
-            .group_hover("att", |d| d.opacity(1.))
             .hover(|d| d.bg(rgba(theme::t().line)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
@@ -1219,12 +1307,10 @@ fn copy_code<'a>(copied: Option<&'a ElementId>, cx: &'a Context<Dirigent>) -> im
     move |id, code| {
         let done = copied == Some(&id);
         let click = id.clone();
-        raised(theme::icon_button(id, if done { "check" } else { "copy" }, cx, move |this, cx| {
+        let button = raised(theme::icon_button(id, if done { "check" } else { "copy" }, cx, move |this, cx| {
             this.copy_item(click.clone(), code.to_string(), cx)
-        }))
-        .opacity(if done { 1. } else { 0. })
-        .group_hover(markdown::CODE_GROUP, |d| d.opacity(1.))
-        .into_any()
+        }));
+        theme::revealed(button, markdown::CODE_GROUP, done).into_any()
     }
 }
 
@@ -1377,7 +1463,7 @@ pub fn render_item(this: &mut Dirigent, ix: usize, cx: &mut Context<Dirigent>) -
         col = col.pt_4();
     }
     let overscroll = if ix == t.timeline.items.len() { t.ask_h } else { px(0.) };
-    div().w_full().flex().flex_col().items_center().px_6().pb(overscroll).child(col).into_any()
+    div().w_full().flex().flex_col().items_center().px(gutter()).pb(overscroll).child(col).into_any()
 }
 
 fn work_started(this: &Dirigent, t: &OpenThread) -> i64 {
@@ -1509,7 +1595,7 @@ fn reply_block(text: &str, ix: usize, t: &OpenThread, blobs: &Blobs, fonts: &Fon
         Some(&copy_code(t.copied.as_ref(), cx)),
         &[],
     );
-    let top = if markdown::starts_with_code(text) { 4. + CORNER_BUTTONS_H } else { 4. };
+    let top = if markdown::starts_with_code(text) && !theme::TOUCH { 4. + CORNER_BUTTONS_H } else { 4. };
     div()
         .group("msg")
         .relative()
@@ -1521,7 +1607,7 @@ fn reply_block(text: &str, ix: usize, t: &OpenThread, blobs: &Blobs, fonts: &Fon
         .line_height(u(22.))
         .child(body)
         .children(pin_bar(ix, t, BUBBLE_PAD + PIN_GAP).map(|b| b.top(u(top))))
-        .children(corner_buttons(ix, text, t, true, false, cx))
+        .children(corner_buttons(ix, text, t, true, false, 0., cx))
 }
 
 const PIN_GAP: f32 = 6.;
@@ -1531,41 +1617,32 @@ fn pin_bar(ix: usize, t: &OpenThread, left: f32) -> Option<Div> {
     t.is_pinned(ix).then(|| div().absolute().left(u(-left)).top_1().bottom_1().w(u(2.)).rounded_full().bg(rgba(theme::t().warn)))
 }
 
-fn corner_buttons(ix: usize, text: &str, t: &OpenThread, fork: bool, edit: bool, cx: &mut Context<Dirigent>) -> Option<Div> {
+fn corner_buttons(ix: usize, text: &str, t: &OpenThread, fork: bool, edit: bool, inset: f32, cx: &mut Context<Dirigent>) -> Option<Div> {
     if ix == TAIL {
         return None;
     }
+    let ground = |b| if theme::TOUCH { b } else { raised(b) };
     let copy_id = ElementId::from(("copy", ix));
     let (copied, pinned) = (t.copied.as_ref() == Some(&copy_id), t.is_pinned(ix));
     let text = text.to_owned();
     let tint = if pinned { theme::t().warn } else { theme::t().fg_1 };
     let edit = edit.then(|| {
-        raised(theme::icon_button(("edit", ix), "pencil", cx, move |this, cx| this.start_edit(ix, cx)))
+        ground(theme::icon_button(("edit", ix), "pencil", cx, move |this, cx| this.start_edit(ix, cx)))
             .tooltip(theme::tooltip("Edit and send again from here"))
     });
     let fork = fork.then(|| {
-        raised(theme::icon_button(("fork", ix), "git-fork", cx, move |this, cx| this.fork_at(ix, cx)))
+        ground(theme::icon_button(("fork", ix), "git-fork", cx, move |this, cx| this.fork_at(ix, cx)))
             .tooltip(theme::tooltip("Fork from here"))
     });
-    let pin = raised(theme::tinted_icon_button(("pin", ix), "pin", tint, cx, move |this, cx| this.toggle_pin(ix, cx)));
-    let copy = raised(theme::icon_button(copy_id.clone(), if copied { "check" } else { "copy" }, cx, move |this, cx| {
+    let pin = ground(theme::tinted_icon_button(("pin", ix), "pin", tint, cx, move |this, cx| this.toggle_pin(ix, cx)));
+    let copy = ground(theme::icon_button(copy_id.clone(), if copied { "check" } else { "copy" }, cx, move |this, cx| {
         this.copy_item(copy_id.clone(), text.clone(), cx)
     }));
-    Some(
-        div()
-            .absolute()
-            .top_0()
-            .right_0()
-            .flex()
-            .flex_row()
-            .gap_1()
-            .opacity(if copied { 1. } else { 0. })
-            .group_hover("msg", |d| d.opacity(1.))
-            .children(edit)
-            .children(fork)
-            .child(pin)
-            .child(copy),
-    )
+    let row = match theme::TOUCH {
+        true => div().pt_1().ml(u(-6.)),
+        false => theme::revealed(div(), "msg", copied).absolute().top(u(inset)).right(u(inset)),
+    };
+    Some(row.flex().flex_row().gap_1().children(edit).children(fork).child(pin).child(copy))
 }
 
 // MUST KILL: rearchitect: pair images by stored refs only (backfill older messages) instead of guessing from token order
@@ -1630,7 +1707,7 @@ fn user_bubble(
         .child(markdown::render(body, &fonts.mono, keys, None, None, None, &image_links(body, &refs, images)))
         .children(thumbs)
         .children(pin_bar(ix, t, PIN_GAP))
-        .children(corner_buttons(ix, body, t, fork, edit, cx).map(|b| b.top_2().right_2()))
+        .children(corner_buttons(ix, body, t, fork, edit, 8., cx))
 }
 
 fn edit_bubble(this: &Dirigent, bubble: u32, fonts: &Fonts, cx: &mut Context<Dirigent>) -> Div {
@@ -1808,14 +1885,11 @@ fn queued_actions(e: &Echo, cx: &mut Context<Dirigent>) -> Div {
 fn steer_row(key: (usize, usize), text: &str, pending: Option<&Pending>, keys: &mut Keys, cx: &mut Context<Dirigent>) -> Div {
     let remove = if let Some(Pending::Queued(e)) = pending { Some(e.clone()) } else { None };
     let remove = remove.map(|e| {
-        div()
-            .id(ElementId::NamedInteger(SharedString::from("steer-cancel"), step_id_n(key)))
+        theme::revealed(div().id(ElementId::NamedInteger(SharedString::from("steer-cancel"), step_id_n(key))), "steer", false)
             .flex_shrink_0()
             .cursor_pointer()
             .text_color(rgba(theme::t().fg_2))
             .hover(|d| d.text_color(rgba(theme::t().error)))
-            .opacity(0.)
-            .group_hover("steer", |d| d.opacity(1.))
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.act_on_queued(&e, QueuedAction::Remove, cx);
@@ -1849,7 +1923,8 @@ fn work_line(w: &Work, key: usize, live: bool, busy: Option<String>, t: &OpenThr
         (true, None) => vec![format!("Working for {}", elapsed(now - w.started)), "·".into(), tools],
         (false, _) => vec![duration(w.duration_ms()), "·".into(), tools],
     };
-    let parts: Vec<String> = [Some(model), w.effort.clone(), Some("·".into())].into_iter().flatten().chain(status).collect();
+    let by = if theme::compact() { [None, None, None] } else { [Some(model), w.effort.clone(), Some("·".into())] };
+    let parts: Vec<String> = by.into_iter().flatten().chain(status).collect();
     let row = row(step_id(key, usize::MAX))
         .my_1()
         .gap_2()

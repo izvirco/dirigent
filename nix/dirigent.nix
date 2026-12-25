@@ -42,6 +42,7 @@ let
       ../Cargo.lock
       ../changelog.md
       ../dirigent_agent
+      ../dirigent_android
       ../dirigent_api
       ../dirigent_auth
       ../dirigent_cli
@@ -53,7 +54,7 @@ let
   cargoDeps = rustPlatform.fetchCargoVendor {
     name = "dirigent";
     inherit src;
-    hash = "sha256-qPlYRaIutZF2ynNjKkpKN7e3qaHVF2/QMO04dazdERk=";
+    hash = "sha256-J82kTRY1qKLLwmfmDz8mhh/qwP3NFKI3sg5pDo3fsrk=";
   };
 
   cuaDriver = stdenvNoCC.mkDerivation rec {

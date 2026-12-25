@@ -7,7 +7,7 @@ use gpui::{
 };
 use std::path::PathBuf;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 pub const DEFAULT: &str = "vir-dark";
@@ -182,6 +182,19 @@ pub fn zoom() -> f32 {
     f32::from_bits(ZOOM.load(Ordering::Relaxed))
 }
 
+static COMPACT: AtomicBool = AtomicBool::new(false);
+const COMPACT_BELOW: f32 = 620.;
+
+/// Whether the window is too narrow for the sidebar, the pane and the side panel beside each
+/// other: it shows one of them at a time.
+pub fn compact() -> bool {
+    COMPACT.load(Ordering::Relaxed)
+}
+
+pub fn set_compact(window_width: f32) {
+    COMPACT.store(window_width < COMPACT_BELOW, Ordering::Relaxed);
+}
+
 pub fn u(n: f32) -> Pixels {
     px(n * zoom())
 }
@@ -208,6 +221,14 @@ pub mod text {
 }
 
 pub const GUTTER: f32 = 8.;
+
+/// A finger has no hover and no right button: what a hover reveals always shows (`revealed`) or
+/// is in a long press's menu.
+pub const TOUCH: bool = cfg!(target_os = "android");
+
+pub fn revealed<E: InteractiveElement + Styled>(el: E, group: &'static str, on: bool) -> E {
+    if on || TOUCH { el } else { el.opacity(0.).group_hover(group, |d| d.opacity(1.)) }
+}
 
 pub const COLUMN: f32 = 720.;
 

@@ -237,6 +237,8 @@ pub fn results(
 const GAP: f32 = 6.;
 const MARGIN: f32 = 8.;
 const PAD: f32 = 4.;
+pub const FRAME_W: f32 = 2. * (MARGIN + PAD + 1.);
+const MAX_W: f32 = 520.;
 const MAX_H: f32 = 400.;
 pub const ROW_H: f32 = 26.;
 
@@ -266,7 +268,6 @@ pub fn popup(side: Side, items: Vec<AnyElement>, cx: &mut Context<Dirigent>) -> 
         .occlude()
         .flex()
         .flex_col()
-        .max_w(u(520.))
         .overflow_y_scroll()
         .when_some(scroll, |d, s| d.track_scroll(&s))
         .p(u(PAD))
@@ -294,19 +295,27 @@ fn float(side: Side, menu: Stateful<Div>) -> AnyElement {
     let pin_right = matches!(side, Side::AboveRight | Side::BelowRight { .. } | Side::Right);
     canvas(
         move |bounds, window, cx| {
-            let height = window.viewport_size().height;
+            let (window_size, covered) = (window.viewport_size(), window.insets().effective());
+            let margin = covered.map(|edge| *edge + u(MARGIN));
             let y = bounds.origin.y + u(dy);
             let room = match side {
-                Side::Above | Side::AboveRight => y - u(MARGIN),
-                Side::Below { .. } | Side::BelowRight { .. } => height - y - u(MARGIN),
-                Side::Right | Side::At(_) => height - u(MARGIN) * 2.,
+                Side::Above | Side::AboveRight => y - margin.top,
+                Side::Below { .. } | Side::BelowRight { .. } => window_size.height - y - margin.bottom,
+                Side::Right | Side::At(_) => window_size.height - margin.top - margin.bottom,
             };
-            let mut anchored = anchored().anchor(anchor).offset(point(u(dx), u(dy))).snap_to_window_with_margin(u(MARGIN));
+            let menu = menu.max_w(u(MAX_W).min(window_size.width - margin.left - margin.right));
+            let menu = menu.max_h(room.clamp(u(60.), u(MAX_H)));
+            let available = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
             if let Side::At(p) = side {
-                anchored = anchored.position(p);
+                let mut menu = menu.into_any();
+                let size = menu.layout_as_root(available, window, cx);
+                let x = p.x.min(window_size.width - margin.right - size.width).max(margin.left);
+                let y = p.y.min(window_size.height - margin.bottom - size.height).max(margin.top);
+                return window.defer_draw(menu, point(x, y), 1, None);
             }
-            let mut popup = anchored.child(menu.max_h(room.clamp(u(60.), u(MAX_H)))).into_any();
-            popup.layout_as_root(size(AvailableSpace::MaxContent, AvailableSpace::MaxContent), window, cx);
+            let anchored = anchored().anchor(anchor).offset(point(u(dx), u(dy))).snap_to_window_with_margin(margin);
+            let mut popup = anchored.child(menu).into_any();
+            popup.layout_as_root(available, window, cx);
             window.defer_draw(popup, bounds.origin, 1, None);
         },
         |_, _, _, _| {},

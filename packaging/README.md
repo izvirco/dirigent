@@ -112,6 +112,37 @@ installing, or use the curl line.
 
 None of it is tested by us (no Mac): CI only proves it builds.
 
+## What an install is (Android)
+
+`dirigent-<version>-arm64-v8a.apk`: the app alone, for Android 9 and newer. A phone is no host. It runs no service
+and has no `local` (`net::RUNS_A_SERVICE`), and connects to the user's hosts over Tailscale or `wss://` (Remote
+hosts, below). `ssh://` needs an `ssh`, which Android has not.
+
+```sh
+nix develop .#android -c packaging/android/build.sh   # prints the APK's path, in target/android/
+adb install -r <the APK>
+```
+
+`dirigent_android` is the library that Android loads, and only hands over to `dirigent_desktop::android_main`. The
+APK is that library, gpui's one Java class (`GpuiActivity`, from the gpui checkout) and `packaging/android/AndroidManifest.xml`,
+put together without gradle. The dev shell has the SDK, the NDK and a JDK, all from nixpkgs. The service is linked
+in, for the hosts, forge and settings code it shares with the app, and so is QuickJS, whose bindings need `bindgen`
+on Android alone.
+
+- **Signing.** Android updates an app only with an APK signed by the same key. Releases have their own (Making a
+  release, below). On its own `build.sh` signs with a key it makes on its first run (`~/.android/dirigent.keystore`),
+  so its APK doesn't install over a release: uninstall that first, or build a nightly version
+  (`DIRIGENT_BUILD_VERSION`), an app beside it. `DIRIGENT_ANDROID_KEYSTORE` and
+  `DIRIGENT_ANDROID_KEYSTORE_PASSWORD` name another key, which has to exist.
+- **No updates by itself.** The app can't install an APK, so its build has no update url. Download a newer one
+  (`…/api/v0/download/<channel>/android-aarch64`, on the phone) and open it: it installs over the old one.
+- **Data** is the app's own (`/data/user/0/dev.sebba.dirigent/files/`), left out of Android's backups and of its copy to a
+  new phone, as it has the hosts' API keys. Uninstalling removes it.
+- **In the background** Android stops the app, and its connections go. It reconnects when it is opened again. So it
+  shows no notifications, and Settings has no tab for them.
+- **Not there yet:** attaching images (gpui's Android backend has no file picker, and its clipboard is text),
+  selecting text by touch, emoji on Android 13 and newer (the system's emoji font is in a format gpui can't draw).
+
 ## Dirigent Nightly: an app of its own
 
 A nightly build (a version with `-nightly.` in it, below; `dirigent_protocol::release::nightly`) is Dirigent
@@ -134,6 +165,7 @@ above holds for it with these names in the place of the stable ones:
 | app menu entry           | `dirigent.desktop`, Dirigent                    | `dirigent-nightly.desktop`, Dirigent Nightly   |
 | window class and title   | `dirigent`, Dirigent                            | `dirigent-nightly`, Dirigent Nightly           |
 | install (Windows)        | `…\Programs\Dirigent`, its own `AppId`          | `…\Programs\Dirigent Nightly`, its own `AppId` |
+| Android package          | `dev.sebba.dirigent`                            | `dev.sebba.dirigent.nightly`                   |
 | folder right-click entry | Open in Dirigent                                | Open in Dirigent Nightly                       |
 | icon                     | `dirigent.png` / `.ico`                         | `dirigent_nightly.png` / `.ico`                |
 
@@ -444,24 +476,34 @@ Channels are independent: each is a build of its own (the update url is baked in
 install only updates within its channel. A machine can have both; neither becomes the other. (The first installs
 were on `beta`, which gets no more releases: they move to `stable` by installing its installer by hand.)
 
+The other input, `platform`, is `all` or `android`: an Android release alone leaves the other platforms' channels
+as they are. The workflow runs from any branch pushed to GitHub, so that tries a branch on a phone.
+
 The workflow (`.github/workflows/release.yml`) works the version out once (its `version` job), then has a job per
 platform. Each builds the desktop, the command line and the service with that version (`DIRIGENT_BUILD_VERSION`,
 which becomes `dirigent_protocol::release::VERSION`; other builds are the workspace version) and the channel's update url baked
 in (`DIRIGENT_BUILD_UPDATE_URL`; dev builds have none and never check), fetches Cua Driver
 (`packaging/cua-driver.sh`; not on macOS), builds the installer (Windows) or the tarball (Linux, macOS) and runs
-`dirigent_api publish`, which signs it and uploads it to the bucket, the channel file last. If one job fails, re-run it alone ("Re-run failed jobs": it keeps
+`dirigent_api publish`, which signs it and uploads it to the bucket, the channel file last. Android's job builds the
+APK alone, in the flake's `android` shell and without the update url. If one job fails, re-run it alone ("Re-run failed jobs": it keeps
 the run's version; re-running all jobs makes a new nightly). Not once a newer nightly is out: the re-run would point
 its platform's channel back at the older one, so run a new nightly then. Testers download the latest from
-`https://dirigent.sebba.dev/api/v0/download/<channel>/<windows-x86_64|linux-x86_64|macos-aarch64>`. Unsigned by Authenticode for
+`https://dirigent.sebba.dev/api/v0/download/<channel>/<windows-x86_64|linux-x86_64|macos-aarch64|android-aarch64>`. Unsigned by Authenticode for
 now: SmartScreen asks once ("More info", "Run anyway"); updates aren't downloaded by a browser, so they don't ask.
 
 Repository settings: variables `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`; secrets `S3_ACCESS_KEY_ID`,
-`S3_SECRET_ACCESS_KEY` and `DIRIGENT_SIGNING_KEY` (the text of the secret key file below).
+`S3_SECRET_ACCESS_KEY`, `DIRIGENT_SIGNING_KEY` (the text of the secret key file below), `ANDROID_KEYSTORE` (the
+Android keystore below, in base64) and `ANDROID_KEYSTORE_PASSWORD`.
 
 **The signing key.** `dirigent_api keygen <file>` writes a new secret key and prints its public key, which goes
 into `release::KEYS`. The current secret key was generated on Seb's machine into
 `~/.config/dirigent-release.key`: keep a copy somewhere safe. Losing it means shipping a new key to every
 install with a release signed by the old one, which is then impossible.
+
+**The Android key** signs the APKs, stable's and nightly's: a PKCS12 keystore with one RSA key, `dirigent`, made
+with `keytool -genkeypair`. Android takes an update only from the same key, so losing it means that everyone
+uninstalls the app, with its hosts, to get a newer one. It is on Seb's machine in
+`~dirigent/.config/dirigent-release-android/` (`release.keystore`, `password`): keep a copy somewhere safe.
 
 ## The update api (`dirigent_api`)
 

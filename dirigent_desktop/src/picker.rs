@@ -14,7 +14,7 @@ pub fn menu(this: &Dirigent, no_target: bool, side: Side, cx: &mut Context<Dirig
         Some(Menu::AllModels) => all_models(this, no_target, cx),
         _ => presets(this, cx),
     };
-    menu::popup(side, vec![div().w(u(WIDTH)).flex().flex_col().children(page).into_any()], cx)
+    menu::popup(side, vec![div().w(u(this.menu_width(WIDTH))).flex().flex_col().children(page).into_any()], cx)
 }
 
 fn presets(this: &Dirigent, cx: &mut Context<Dirigent>) -> Vec<AnyElement> {
@@ -133,15 +133,12 @@ fn preset_row(
         .children(p.effort.clone().map(|e| div().flex_shrink_0().text_color(rgba(theme::t().accent_ink)).text_size(text::sm()).child(e)))
         .child(div().flex_1())
         .children(index.map(|i| {
-            div()
-                .id(ElementId::Name(format!("p/{i}/x").into()))
+            theme::revealed(div().id(ElementId::Name(format!("p/{i}/x").into())), "preset", false)
                 .size(u(20.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded_sm()
-                .opacity(0.)
-                .group_hover("preset", |d| d.opacity(1.))
                 .hover(|d| d.bg(rgba(theme::t().hover)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();

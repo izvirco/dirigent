@@ -18,7 +18,7 @@ pub fn render(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> D
     match &this.pane {
         Pane::Inbox => {
             let rows = this.inbox_all();
-            pane.child(header(div().child("Inbox"), None)).child(if rows.is_empty() {
+            pane.child(header(div().child("Inbox"), None, cx)).child(if rows.is_empty() {
                 theme::empty("Nothing waiting", "Threads land here when their agent finishes or asks you something.").into_any_element()
             } else {
                 thread_list("inbox", rows.into_iter().map(Item::row).collect(), true, cx).into_any_element()
@@ -26,8 +26,13 @@ pub fn render(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> D
         }
         Pane::Workpool => {
             let rows = this.busy_threads();
-            pane.child(header(div().child("Workpool"), None)).child(if rows.is_empty() {
-                theme::empty("No agents working", format!("Start one with {} n.", crate::input::MOD)).into_any_element()
+            pane.child(header(div().child("Workpool"), None, cx)).child(if rows.is_empty() {
+                let how = if theme::TOUCH {
+                    "Start one with + in the sidebar.".to_owned()
+                } else {
+                    format!("Start one with {} n.", crate::input::MOD)
+                };
+                theme::empty("No agents working", how).into_any_element()
             } else {
                 thread_list("workpool", rows.into_iter().map(Item::row).collect(), true, cx).into_any_element()
             })
@@ -81,12 +86,12 @@ fn projects_page(this: &Dirigent, pane: Div, window: &Window, cx: &mut Context<D
     });
 
     let add = theme::button("add-project", "plus", "Add project").on_click(cx.listener(|this, _, _, cx| this.open_add_project(cx)));
-    let pane = pane.child(header(div().child("Projects"), Some(add.into_any_element())));
+    let pane = pane.child(header(div().child("Projects"), Some(add.into_any_element()), cx));
     if groups.is_empty() && removed.is_none() {
         return pane.child(theme::empty("No projects yet", "Add a directory on one of your hosts with Add project."));
     }
-    let column =
-        div().w_full().max_w(u(ENTRY_MAX_W)).flex().flex_col().gap(u(ENTRY_GAP)).py_6().px(u(COLUMN_PAD)).child(rows).children(removed);
+    let pad = if theme::compact() { 8. } else { COLUMN_PAD };
+    let column = div().w_full().max_w(u(ENTRY_MAX_W)).flex().flex_col().gap(u(ENTRY_GAP)).py_6().px(u(pad)).child(rows).children(removed);
     pane.child(scroll("projects", div().flex().flex_col().items_center().child(column)))
 }
 
@@ -197,9 +202,7 @@ fn project_entry(g: &Group, dragged: bool, this: &Dirigent, window: &Window, cx:
         .child(icon("pin", if pinned { theme::t().warn } else { theme::t().fg_2 }).size(u(14.)));
     let open = menu_open || link_open;
     let k = key.clone();
-    let more = small_button(format!("pm/{key}"))
-        .opacity(if open { 1. } else { 0. })
-        .group_hover("row", |d| d.opacity(1.))
+    let more = theme::revealed(small_button(format!("pm/{key}")), "row", open)
         .when(open, |d| d.bg(rgba(theme::t().line)))
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
@@ -266,7 +269,7 @@ fn project_entry(g: &Group, dragged: bool, this: &Dirigent, window: &Window, cx:
             cx.new(|_| ghost.clone())
         })
         .child(pin)
-        .child(name.w(u(160.)).flex_shrink_0().font_weight(FontWeight::MEDIUM))
+        .child(name.w(u(if theme::compact() { 120. } else { 160. })).flex_shrink_0().font_weight(FontWeight::MEDIUM))
         .child(div().flex_1().min_w_0().flex().flex_row().justify_end().child(places))
         .child(more);
     div().flex().flex_col().child(row).children(members).into_any_element()
@@ -320,8 +323,7 @@ fn member_line(g: &Group, m: &projects::Member, this: &Dirigent, cx: &mut Contex
     let copy_id = ElementId::from(SharedString::from(format!("copy/{id}")));
     let done = this.copied.as_ref() == Some(&copy_id);
     let copy_path = path.to_string();
-    let copy = div()
-        .id(copy_id.clone())
+    let copy = theme::revealed(div().id(copy_id.clone()), "member", done)
         .size(u(24.))
         .flex_shrink_0()
         .flex()
@@ -329,8 +331,6 @@ fn member_line(g: &Group, m: &projects::Member, this: &Dirigent, cx: &mut Contex
         .justify_center()
         .rounded_md()
         .cursor_pointer()
-        .opacity(if done { 1. } else { 0. })
-        .group_hover("member", |d| d.opacity(1.))
         .hover(|d| d.bg(rgba(theme::t().line)))
         .on_click(cx.listener(move |this, _, _, cx| this.copy_item(copy_id.clone(), copy_path.clone(), cx)))
         .child(icon(if done { "check" } else { "copy" }, theme::t().fg_1));
@@ -377,7 +377,7 @@ fn link_picker(g: &Group, this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyEle
         items
     });
     div()
-        .w(u(LINK_W))
+        .w(u(this.menu_width(LINK_W)))
         .flex()
         .flex_col()
         .child(menu::header(format!("Link into {}", g.name)))
@@ -387,7 +387,7 @@ fn link_picker(g: &Group, this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyEle
         .into_any()
 }
 
-pub fn header(title: impl IntoElement, actions: Option<AnyElement>) -> Div {
+pub fn header(title: impl IntoElement, actions: Option<AnyElement>, cx: &mut Context<Dirigent>) -> Div {
     div()
         .flex()
         .flex_row()
@@ -395,6 +395,11 @@ pub fn header(title: impl IntoElement, actions: Option<AnyElement>) -> Div {
         .h(u(titlebar::HEIGHT))
         .flex_shrink_0()
         .px_4()
+        .when(theme::compact(), |d| {
+            d.px_2()
+                .gap_1()
+                .child(theme::icon_button("back", "chevron-left", cx, |this, cx| this.leave_shown(cx)).flex_shrink_0().occlude())
+        })
         .when(titlebar::CUSTOM, |d| d.pr(u(titlebar::CONTROLS_WIDTH)))
         .font_weight(FontWeight::MEDIUM)
         .child(div().flex_1().min_w_0().flex().flex_row().items_center().gap_1p5().child(title))
@@ -468,7 +473,7 @@ fn project_page(this: &Dirigent, group_key: &str, pane: Div, cx: &mut Context<Di
     } else {
         let Some(g) = groups.iter().find(|g| g.key == group_key) else {
             return pane
-                .child(header(div().child("Project"), None))
+                .child(header(div().child("Project"), None, cx))
                 .child(theme::empty("This project is gone", "It was removed on its host."));
         };
         (g.name.clone(), g.threads_newest_first.iter().map(|(h, t)| (h.as_str(), t)).collect(), Some(g.member_for(None).into()))
@@ -492,7 +497,7 @@ fn project_page(this: &Dirigent, group_key: &str, pane: Div, cx: &mut Context<Di
         }
         thread_list(SharedString::from(format!("threads/{group_key}")), items, false, cx).into_any_element()
     };
-    pane.child(header(title, new_thread)).child(body)
+    pane.child(header(title, new_thread, cx)).child(body)
 }
 
 fn section_label(text: String) -> Div {
@@ -513,7 +518,7 @@ pub fn scroll(id: &'static str, content: Div) -> Stateful<Div> {
 }
 
 fn pane_width(this: &Dirigent, window: &Window) -> f32 {
-    let docked_sidebar = if this.sidebar_hidden { 0. } else { this.sidebar_width };
+    let docked_sidebar = if this.sidebar_hidden || theme::compact() { 0. } else { this.sidebar_width };
     f32::from(window.viewport_size().width) / theme::zoom() - docked_sidebar
 }
 
@@ -565,6 +570,23 @@ fn thread_row(host: &str, t: &ThreadSummary, cols: Columns, now: i64, this: &Dir
     let pinned = t.pinned;
     let archive_icon = if archived { "archive-restore" } else { "archive" };
     let archive_confirm = thread::archive_confirm(host, &t.id, ThreadAt::List, Side::BelowRight { trigger_h: 24. }, this, cx);
+    let snooze = if this.snoozable(host, t) {
+        let color = if snoozed { theme::t().warn } else { theme::t().fg_1 };
+        row_action(format!("snooze/{h3}/{id3}"), "moon", color, snoozed, cx, move |this, cx| this.set_snoozed(&h3, &id3, !snoozed, cx))
+            .into_any_element()
+    } else {
+        div().size(u(ACTION)).flex_shrink_0().into_any_element()
+    };
+    let archive = if archived || this.at_rest(host, t) {
+        row_action(format!("arch/{h2}/{id2}"), archive_icon, theme::t().fg_1, archive_confirm.is_some(), cx, move |this, cx| {
+            this.set_archived(&h2, &id2, !archived, ThreadAt::List, cx)
+        })
+        .relative()
+        .children(archive_confirm)
+        .into_any_element()
+    } else {
+        div().size(u(ACTION)).flex_shrink_0().into_any_element()
+    };
 
     div()
         .id(SharedString::from(format!("row/{h}/{id}")))
@@ -602,23 +624,7 @@ fn thread_row(host: &str, t: &ThreadSummary, cols: Columns, now: i64, this: &Dir
         .child(
             column(TIME_W).text_right().text_size(text::xs()).text_color(rgba(theme::t().fg_2)).child(theme::rel_time(now - t.updated_at)),
         )
-        .child(if this.snoozable(host, t) {
-            let color = if snoozed { theme::t().warn } else { theme::t().fg_1 };
-            row_action(format!("snooze/{h3}/{id3}"), "moon", color, snoozed, cx, move |this, cx| this.set_snoozed(&h3, &id3, !snoozed, cx))
-                .into_any_element()
-        } else {
-            div().size(u(ACTION)).flex_shrink_0().into_any_element()
-        })
-        .child(if archived || this.at_rest(host, t) {
-            row_action(format!("arch/{h2}/{id2}"), archive_icon, theme::t().fg_1, archive_confirm.is_some(), cx, move |this, cx| {
-                this.set_archived(&h2, &id2, !archived, ThreadAt::List, cx)
-            })
-            .relative()
-            .children(archive_confirm)
-            .into_any_element()
-        } else {
-            div().size(u(ACTION)).flex_shrink_0().into_any_element()
-        })
+        .when(!theme::TOUCH, |d| d.child(snooze).child(archive))
 }
 
 const HOST_W: f32 = 90.;
@@ -628,7 +634,8 @@ const TIME_W: f32 = 32.;
 const ACTION: f32 = 24.;
 const ROW_PAD: f32 = 16.;
 const GAP: f32 = 12.;
-const ROW_FIXED: f32 = 2. * ROW_PAD + Status::GLYPH_W + TIME_W + 2. * ACTION + 4. * GAP;
+const ACTIONS: f32 = if theme::TOUCH { 0. } else { 2. * (ACTION + GAP) };
+const ROW_FIXED: f32 = 2. * ROW_PAD + Status::GLYPH_W + TIME_W + ACTIONS + 2. * GAP;
 const TITLE_MIN: f32 = 200.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -26,6 +26,65 @@
           directory = ./nix/packages;
         };
       dirigent = dirigentFor pkgs;
+      androidShell =
+        extra:
+        let
+          android =
+            (import nixpkgs {
+              inherit system;
+              config = {
+                allowUnfree = true;
+                android_sdk.accept_license = true;
+              };
+            }).androidenv.composeAndroidPackages
+              (
+                {
+                  platformVersions = [ "36" ];
+                  buildToolsVersions = [ "36.0.0" ];
+                  includeNDK = true;
+                }
+                // extra
+              );
+          sdk = "${android.androidsdk}/libexec/android-sdk";
+          llvm = "${sdk}/ndk-bundle/toolchains/llvm/prebuilt/linux-x86_64";
+          triples = [
+            "aarch64-linux-android"
+            "x86_64-linux-android"
+          ];
+          envOf =
+            triple:
+            let
+              name = lib.replaceStrings [ "-" ] [ "_" ] triple;
+              clang = "${llvm}/bin/${triple}28-clang";
+            in
+            {
+              "CC_${name}" = clang;
+              "CXX_${name}" = "${clang}++";
+              "AR_${name}" = "${llvm}/bin/llvm-ar";
+              "CARGO_TARGET_${lib.toUpper name}_LINKER" = clang;
+              "BINDGEN_EXTRA_CLANG_ARGS_${name}" = "--target=${triple}28 --sysroot=${llvm}/sysroot";
+            };
+        in
+        pkgs.mkShell {
+          packages = [
+            (dirigent.toolchain.override { targets = triples; })
+            android.androidsdk
+            android.platform-tools
+            pkgs.jdk21_headless
+            pkgs.jq
+            pkgs.zip
+            pkgs.python3 # stylo's build script runs it (blitz-dom)
+            pkgs.llvm
+          ];
+          env = lib.mergeAttrsList (map envOf triples) // {
+            ANDROID_HOME = sdk;
+            # For rquickjs' bindgen. Without CLANG_PATH it takes the headers of any clang on PATH, such
+            # as a GitHub runner's, and the stdint.h of two clangs hide Android's from each other.
+            LIBCLANG_PATH = "${llvm}/lib";
+            CLANG_PATH = "${llvm}/bin/clang";
+            DIRIGENT_LILEX_DIR = dirigent.lilexDir;
+          };
+        };
     in
     {
       overlays.default = final: _prev: packagesFor final;
@@ -105,6 +164,15 @@
             # aws-lc-sys (rustls) includes pthread.h, which this gcc comes without.
             CFLAGS_x86_64_pc_windows_gnu = "-I${pkgs.pkgsCross.mingwW64.windows.pthreads}/include";
           };
+        };
+
+        android = androidShell { };
+        # Its own shell: the emulator is some 4 GB more to download.
+        android-emulator = androidShell {
+          includeEmulator = true;
+          includeSystemImages = true;
+          systemImageTypes = [ "google_apis" ];
+          abiVersions = [ "x86_64" ];
         };
       };
     };

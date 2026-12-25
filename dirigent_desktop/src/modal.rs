@@ -1,12 +1,24 @@
-use crate::app::Dirigent;
+use crate::app::{Dirigent, Modal};
 use crate::theme::{self, u};
 use gpui::{AnyElement, Context, Div, MouseButton, div, prelude::*, rgba};
 
 const LARGE_W: f32 = 900.;
 const LARGE_H: f32 = 640.;
 
-pub fn frame(card: Div, cx: &mut Context<Dirigent>) -> AnyElement {
+pub fn frame(card: Div, this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
     let t = theme::t();
+    if theme::compact() {
+        let title = if this.add_project.is_some() { Some("Add project") } else { this.modal.map(Modal::label) };
+        return theme::stack()
+            .id("modal")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .bg(rgba(theme::alpha(t.panel, 0xff)))
+            .child(crate::lists::header(div().children(title), None, cx))
+            .child(card.flex_1().min_h_0().w_full().max_w_full().max_h_full().flex().flex_col())
+            .into_any_element();
+    }
     div()
         .id("modal-dim")
         .occlude()

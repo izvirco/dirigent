@@ -3,10 +3,9 @@ use crate::input::{self, Submitted, TextInput};
 use crate::login::{Login, action, explain_unknown_request, hint, host_chip, login_panel};
 use crate::menu::{self, Side};
 use crate::net::HostStatus;
-use crate::settings::{self, field, kept_in, locked, section, switch};
+use crate::settings::{self, field, kept_in, locked, name_cell, section, switch};
 use crate::theme::{self, text, u};
 use dirigent_protocol::{ClientMessage, McpServer, McpServerStatus, McpState};
-use dirigent_service::hosts;
 use gpui::{AnyElement, Context, Div, Entity, Focusable, FontWeight, SharedString, Stateful, div, prelude::*, rgba};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -133,9 +132,7 @@ impl State {
 
 impl Dirigent {
     pub(crate) fn enter_mcp(&mut self, cx: &mut Context<Self>) {
-        if self.host(&self.shown_host.host).is_none() {
-            self.show_host(hosts::LOCAL.to_owned());
-        }
+        self.show_some_host();
         self.mcp.checks.retain(|_, c| matches!(c, Check::Running(_)));
         self.request_mcp();
         self.focus_mcp(cx);
@@ -591,7 +588,7 @@ fn body(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
     let login = this.shown_host.login.as_ref();
     let content = match (login, &this.mcp.list) {
         (Some(l), _) => login_panel(l, this, cx),
-        (None, List::Unlisted) if !this.connected(host) => hint(format!("{host} is offline")),
+        (None, List::Unlisted) if !this.connected(host) => hint(this.shown_host_offline()),
         (None, List::Unlisted) => hint("Loading…"),
         (None, List::Failed(e)) => div().text_size(text::sm()).text_color(rgba(theme::t().error)).child(e.clone()),
         (None, List::Listed { servers, declared, .. }) => list(servers, *declared, this, cx),
@@ -662,17 +659,19 @@ fn row(this: &Dirigent, s: &McpServer, declared: bool, cx: &mut Context<Dirigent
         .hover(|d| d.bg(rgba(t.hover)))
         .on_click(cx.listener(move |this, _, _, cx| this.toggle_mcp_row(&name, cx)))
         .child(theme::dot(dot))
-        .child(div().w(u(120.)).flex_shrink_0().truncate().font_weight(FontWeight::MEDIUM).child(s.name.clone()))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .font_family(this.fonts.mono.clone())
-                .text_size(text::sm())
-                .text_color(rgba(t.fg_1))
-                .child(transport(&s.config)),
-        )
+        .child(name_cell(s.name.clone(), 120.))
+        .when(!theme::compact(), |d| {
+            d.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(this.fonts.mono.clone())
+                    .text_size(text::sm())
+                    .text_color(rgba(t.fg_1))
+                    .child(transport(&s.config)),
+            )
+        })
         .child(div().flex_shrink_0().text_size(text::sm()).text_color(rgba(color)).child(word))
         .children(needs_auth.then(|| {
             action(format!("mcp-sign-in/{}", s.name), "Sign in", None).on_click(cx.listener(move |this, _, _, cx| {

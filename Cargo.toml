@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
   "dirigent_agent",
+  "dirigent_android",
   "dirigent_api",
   "dirigent_auth",
   "dirigent_cli",

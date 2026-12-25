@@ -5,7 +5,6 @@ use crate::net::HostStatus;
 use crate::settings::field;
 use crate::theme::{self, text, u};
 use dirigent_protocol::{ClientMessage, LoginStep};
-use dirigent_service::hosts;
 use gpui::{AnyElement, ClipboardItem, Context, Div, Entity, FontWeight, SharedString, Stateful, div, prelude::*, rgba};
 use std::collections::HashSet;
 
@@ -46,11 +45,23 @@ impl HostTabs {
     pub fn new(cx: &mut Context<Dirigent>) -> Self {
         let answer = cx.new(|cx| TextInput::new(cx, "", true));
         cx.subscribe(&answer, |this, _, _: &crate::input::Submitted, cx| this.answer_login(cx)).detach();
-        Self { host: hosts::LOCAL.to_owned(), login: None, answer, cancelled: HashSet::new() }
+        Self { host: String::new(), login: None, answer, cancelled: HashSet::new() }
     }
 }
 
 impl Dirigent {
+    pub(crate) fn show_some_host(&mut self) {
+        if self.host(&self.shown_host.host).is_none()
+            && let Some(own) = self.default_host().map(|h| h.name.clone())
+        {
+            self.show_host(own);
+        }
+    }
+
+    pub(crate) fn shown_host_offline(&self) -> String {
+        if self.hosts.is_empty() { "Add a host first".into() } else { format!("{} is offline", self.shown_host.host) }
+    }
+
     pub(crate) fn show_host(&mut self, host: String) {
         if host != self.shown_host.host {
             self.shown_host.host = host;
