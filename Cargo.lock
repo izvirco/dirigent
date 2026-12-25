@@ -1578,6 +1578,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tokio-util",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "ttf-parser",

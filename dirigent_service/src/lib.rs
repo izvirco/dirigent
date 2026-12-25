@@ -361,12 +361,19 @@ impl Service {
                 let entries = turns.ok_or_else(|| anyhow!("no such thread"))?;
                 ServerMessage::Thread { reply_to: id, thread_id, entries, after: None, sizes: Default::default() }
             }
-            ClientMessage::GetThread { id, thread_id, after, turns: false, sizes_of } => {
+            ClientMessage::GetThread { id, thread_id, after, piece: true, .. } => {
+                let of = thread_id.clone();
+                let read = self.read(move |storage| storage.for_clients(&of, after.as_ref(), storage::PIECE)).await?;
+                let ForClients { entries, after, images } = read.ok_or_else(|| anyhow!("no such thread"))?;
+                let sizes = self.image_sizes(images.iter().map(String::as_str));
+                ServerMessage::StoredThread { reply_to: id, thread_id, entries, after, sizes }
+            }
+            ClientMessage::GetThread { id, thread_id, after, turns: false, sizes_of, piece: false } => {
                 if let Some(session) = self.agent.session(&thread_id) {
                     session.resend_queue();
                 }
                 let of = thread_id.clone();
-                let read = self.read(move |storage| storage.for_clients(&of, after.as_ref())).await?;
+                let read = self.read(move |storage| storage.for_clients(&of, after.as_ref(), usize::MAX)).await?;
                 let ForClients { entries, after, images } = read.ok_or_else(|| anyhow!("no such thread"))?;
                 let sizes = self.image_sizes(images.iter().chain(&sizes_of).map(String::as_str));
                 if let Some(session) = self.agent.session(&thread_id) {

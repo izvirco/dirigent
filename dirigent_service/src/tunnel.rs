@@ -165,6 +165,13 @@ pub fn retain<'a>(urls: impl IntoIterator<Item = &'a str>) {
     });
 }
 
+/// Stop the tunnel to `url`, if there is one. The next `open` starts another.
+pub fn close(url: &str) {
+    if let Some(t) = TUNNELS.lock().unwrap().remove(url) {
+        t.stop();
+    }
+}
+
 pub fn close_all() {
     retain([]);
 }

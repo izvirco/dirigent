@@ -51,7 +51,7 @@ impl Remote {
             bail!("{error}");
         }
         let mut request = host.url.as_str().into_client_request()?;
-        request.headers_mut().insert(wire::HEADER, Wire { pushes: Pushes::None, zstd: true }.header().parse()?);
+        request.headers_mut().insert(wire::HEADER, Wire { pushes: Pushes::None, zstd: true, pieces: false }.header().parse()?);
         if let Some(bearer) = &host.bearer {
             request.headers_mut().insert(AUTHORIZATION, format!("Bearer {bearer}").parse()?);
         }

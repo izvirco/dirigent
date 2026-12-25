@@ -70,6 +70,11 @@ pub async fn serve(svc: Arc<Service>, listeners: Vec<(TcpListener, Option<Arc<Ga
 #[cfg(target_os = "linux")]
 const NOTSENT_LOWAT: u32 = 128 << 10;
 
+/// A client that acknowledges nothing for this long is gone: its connection fails, instead of
+/// holding on to every push for the kernel's quarter of an hour.
+#[cfg(target_os = "linux")]
+const UNACKNOWLEDGED: Duration = Duration::from_secs(180);
+
 fn tune(tcp: &mut TcpStream) {
     if let Err(e) = tcp.set_nodelay(true) {
         warn!("set TCP_NODELAY: {e}");
@@ -77,6 +82,10 @@ fn tune(tcp: &mut TcpStream) {
     #[cfg(target_os = "linux")]
     if let Err(e) = socket2::SockRef::from(&*tcp).set_tcp_notsent_lowat(NOTSENT_LOWAT) {
         warn!("set TCP_NOTSENT_LOWAT: {e}");
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(e) = socket2::SockRef::from(&*tcp).set_tcp_user_timeout(Some(UNACKNOWLEDGED)) {
+        warn!("set TCP_USER_TIMEOUT: {e}");
     }
 }
 
@@ -342,8 +351,11 @@ async fn connection(socket: WebSocket, svc: Arc<Service>, wire: Wire, peer: Sock
             match serde_json::from_str::<ClientMessage>(text) {
                 Ok(ClientMessage::ListThreads { id, since, only: None }) => drop(asked.send((id, since))),
                 Ok(req) => {
+                    let ahead = matches!(req, ClientMessage::GetThread { piece: true, .. });
                     match &req {
-                        ClientMessage::GetThread { thread_id, turns: false, .. } => *conn.open.lock().unwrap() = Some(thread_id.clone()),
+                        ClientMessage::GetThread { thread_id, turns: false, piece: false, .. } => {
+                            *conn.open.lock().unwrap() = Some(thread_id.clone())
+                        }
                         ClientMessage::LeaveThread { .. } => *conn.open.lock().unwrap() = None,
                         _ => {}
                     }
@@ -352,6 +364,7 @@ async fn connection(socket: WebSocket, svc: Arc<Service>, wire: Wire, peer: Sock
                         let reply = svc.handle(req, &conn).await;
                         let queue = match reply {
                             ServerMessage::Blob { .. } => &blobs,
+                            _ if ahead => &blobs,
                             ServerMessage::Screen { .. } => &screens,
                             _ => &conn.out,
                         };
@@ -446,7 +459,7 @@ mod tests {
     }
 
     fn wire(pushes: Pushes) -> Option<Wire> {
-        Some(Wire { pushes, zstd: false })
+        Some(Wire { pushes, ..Default::default() })
     }
 
     fn sorted<'a>(ids: impl Iterator<Item = &'a String>) -> Vec<&'a str> {
@@ -539,7 +552,9 @@ mod tests {
         assert_eq!(got(&mut older).await, ["t: a"]);
 
         for (id, thread) in [(1, "u"), (2, "t")] {
-            client.send(ClientMessage::GetThread { id, thread_id: thread.into(), after: None, turns: false, sizes_of: vec![] }).await;
+            client
+                .send(ClientMessage::GetThread { id, thread_id: thread.into(), after: None, turns: false, sizes_of: vec![], piece: false })
+                .await;
         }
         while !matches!(client.next().await, ServerMessage::Thread { reply_to: 2, .. }) {}
         event("t", text("a"));
@@ -556,7 +571,7 @@ mod tests {
     #[tokio::test]
     async fn zstd_goes_both_ways() {
         let host = host(&["t"]).await;
-        let mut client = Client::connect(&host, Some(Wire { pushes: Pushes::Changes, zstd: true })).await;
+        let mut client = Client::connect(&host, Some(Wire { pushes: Pushes::Changes, zstd: true, pieces: false })).await;
         let requests = [ClientMessage::ListProjects { id: 1 }, ClientMessage::ListThreads { id: 2, since: None, only: None }];
         let text = requests.each_ref().map(|r| serde_json::to_string(r).unwrap()).join("\n");
         client.ws.send(tungstenite::Message::Binary(Encoder::new().unwrap().frame(&text).unwrap().into())).await.unwrap();
@@ -670,7 +685,7 @@ mod tests {
         assert_eq!(pushed, sizes);
         let held = Some(dirigent_protocol::EntryRef { seq: 0, id: "e".into() });
         for (after, sizes_of) in [(None, vec![]), (held, vec![sized, broken])] {
-            client.send(ClientMessage::GetThread { id: 1, thread_id: "t".into(), after, turns: false, sizes_of }).await;
+            client.send(ClientMessage::GetThread { id: 1, thread_id: "t".into(), after, turns: false, sizes_of, piece: false }).await;
             loop {
                 if let ServerMessage::Thread { sizes: replied, .. } = client.next().await {
                     assert_eq!(replied, sizes);
@@ -678,6 +693,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_thread_comes_in_pieces_and_stays_unopened() {
+        use dirigent_protocol::EntryRef;
+        use dirigent_protocol::transcript::{Block, Body, Entry};
+        let host = host(&["t", "open"]).await;
+        let long = "long ".repeat(8 << 10);
+        for n in 0..12 {
+            let body = Body::User { content: vec![Block::text(long.clone())] };
+            let entry = Entry { seq: 0, id: format!("e{n}"), parent_id: None, at: 1, body };
+            host.svc.storage.lock().unwrap().append_entry("t", entry, 1).unwrap();
+        }
+        let mut client = Client::connect(&host, wire(Pushes::Changes)).await;
+        let mut get = async |thread_id: &str, after: Option<EntryRef>, piece| {
+            let request = ClientMessage::GetThread { id: 1, thread_id: thread_id.into(), after, turns: false, sizes_of: vec![], piece };
+            client.send(request).await;
+            let ServerMessage::Thread { entries, after, .. } = client.next().await else { panic!("not the thread") };
+            (entries, after)
+        };
+        get("open", None, false).await;
+
+        let mut held: Vec<Entry> = vec![];
+        while held.len() < 12 {
+            let last = held.last().map(|e| EntryRef { seq: e.seq, id: e.id.clone() });
+            let (piece, after) = get("t", last, true).await;
+            assert!((1..12).contains(&piece.len()), "{} entries", piece.len());
+            assert_eq!(after, held.last().map(|e| e.seq));
+            held.extend(piece);
+        }
+        assert_eq!(held.iter().map(|e| e.seq).collect::<Vec<_>>(), (0..12).collect::<Vec<_>>());
+        let another = Some(EntryRef { seq: 3, id: "another".into() });
+        let (from_the_start, after) = get("t", another, true).await;
+        assert_eq!((from_the_start[0].seq, after), (0, None));
+
+        for (thread_id, delta) in [("t", "a"), ("open", "b")] {
+            let event = Event::Text { index: 0, delta: delta.into() };
+            host.svc.push(ServerMessage::Event { thread_id: thread_id.into(), event });
+        }
+        let ServerMessage::Event { thread_id, .. } = client.next().await else { panic!("not what streams") };
+        assert_eq!(thread_id, "open");
     }
 
     #[tokio::test]

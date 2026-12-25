@@ -9,6 +9,8 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 - Turn on system notifications in Settings › Notifications, for when Dirigent isn't in focus ([#288])
 - Remote hosts send only what's new, compressed once both sides are on 0.0.13 ([#284], [#303], [#304], [#305], [#306])
 - Images load as you scroll to them ([#307])
+- A dead connection to a remote host is replaced within seconds, after sleep too ([#313])
+- Threads you missed on a remote host load in the background, so they open without a wait ([#313])
 - In a project with a `flake.nix`, the model answers without waiting for the dev shell ([#311])
 - A host answers at once, even while it sends a long thread ([#312])
 - Right-click a thread in any list to rename it or copy its link ([#287])
@@ -24,6 +26,7 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 - Fixed: on Linux, a command that ran out of memory stopped every agent ([#276], [#297])
 - Fixed: a restarting service failed when a desktop on its machine had taken its port ([#297])
 - Fixed: a message to a thread that was cut off showed twice ([#274])
+- Fixed: a message sent over a dead connection was lost; now it is back in the composer ([#313])
 - Fixed: a thread opened mid-reply missed what had streamed before ([#271])
 - Fixed: queued messages showed up late in long threads ([#284])
 - Fixed: messages between agents often came too late ([#300])
@@ -64,6 +67,7 @@ Agents that carry on after a crash, much less traffic with remote hosts, and mat
 [#307]: https://forge.sebba.dev/izvir/dirigent/changes/307
 [#311]: https://forge.sebba.dev/izvir/dirigent/changes/311
 [#312]: https://forge.sebba.dev/izvir/dirigent/changes/312
+[#313]: https://forge.sebba.dev/izvir/dirigent/changes/313
 [#320]: https://forge.sebba.dev/izvir/dirigent/changes/320
 
 ## 0.0.12

@@ -103,7 +103,7 @@ impl Dirigent {
     fn set_proxy(&mut self, url: String, key: String, management_key: String, cx: &mut Context<Self>) {
         let host = self.shown_host.host.clone();
         if !self.connected(&host) {
-            return self.toast(format!("{host} is offline"), cx);
+            return self.toast_offline_and_reconnect(&host, cx);
         }
         self.proxy.request = Some(self.request(&host, |id| ClientMessage::SetProxy { id, url, key, management_key }));
         self.proxy.saving = true;
