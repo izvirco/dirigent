@@ -49,7 +49,7 @@ pub enum Out {
         running: u32,
         free: u32,
     },
-    /// The session started (`true`) or finished capturing the project's nix dev shell.
+    /// Commands of the session wait for the project's nix dev shell (`true`), or no longer do.
     NixShell(bool),
     Screen(Screen),
 }

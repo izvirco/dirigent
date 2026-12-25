@@ -82,12 +82,9 @@ impl Tool for Bash {
         let input: BashInput = serde_json::from_value(input)?;
         let session = session(&self.session)?;
         let timeout = valid_timeout(input.timeout.unwrap_or(DEFAULT_BASH_TIMEOUT_S))?;
-        if call.cancel.is_cancelled() {
-            bail!("Command aborted");
-        }
-        let job = session.jobs.spawn(&session.env, &input.command, &session.env.cwd, Some(timeout))?;
         let may_background = timeout > BASH_GRACE && !call.script && session.is_on("async_bash") && session.is_on("bash_background");
         let _may_leave_work = may_background.then(|| Counted::new(&session.may_leave_work));
+        let job = session.spawn(&input.command, Some(timeout), &call.cancel).await?;
         let grace = async {
             match may_background {
                 true => tokio::time::sleep(BASH_GRACE).await,
@@ -382,11 +379,8 @@ impl Tool for AsyncBash {
 }
 
 async fn start(session: &Arc<Session>, command: &str, tell: Tell, timeout: Option<Duration>, cancel: &CancellationToken) -> Result<String> {
-    if cancel.is_cancelled() {
-        bail!("Command aborted");
-    }
     let _may_leave_work = Counted::new(&session.may_leave_work);
-    let job = session.jobs.spawn(&session.env, command, &session.env.cwd, timeout)?;
+    let job = session.spawn(command, timeout, cancel).await?;
     tokio::select! {
         _ = job.exited() => {}
         _ = cancel.cancelled() => {

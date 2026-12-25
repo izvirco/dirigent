@@ -85,8 +85,9 @@ scripts/ui.sh log 400 | grep 'bench scroll'
 - **`ssh://` hosts**: a fake `ssh` in a `UI_PATH` directory (put before `PATH`) that forwards
   `-L 127.0.0.1:L:127.0.0.1:R` to a test service. Always name the port (`ssh://…/<port>`): 7777 is Seb's.
 - **Workspaces**: to see `Creating a workspace…` / `Activating nix dev shell…`, `sleep` in the test repo's
-  `.git/hooks/post-checkout` and its flake's `shellHook`. Missing-workspace banner: delete the dir under
-  `<session>/data/workspaces/`, or `jj workspace forget dirigent-xxxxxxxx`, and reopen the thread (within 10 s).
+  `.git/hooks/post-checkout` and its flake's `shellHook` (the latter shows once the model runs a command).
+  Missing-workspace banner: delete the dir under `<session>/data/workspaces/`, or
+  `jj workspace forget dirigent-xxxxxxxx`, and reopen the thread (within 10 s).
   Keep test repos outside the session dir.
 - **A long thread** (the ruler scrolls past 32 marks): `rpc` prompts in a loop.
 - **Sub-agents**: prompt "use the dirigent tool to spawn a sub-agent named … with model

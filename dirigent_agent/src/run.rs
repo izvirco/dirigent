@@ -74,14 +74,6 @@ where
 
 impl Session {
     async fn turns(self: &Arc<Self>, cancel: &CancellationToken) -> Result<()> {
-        tokio::select! {
-            biased;
-            _ = self.shell_ready() => {}
-            _ = cancel.cancelled() => {
-                self.end_aborted_run();
-                return Ok(());
-            }
-        }
         loop {
             self.take_steers();
             let reply = self.turn(cancel).await?;

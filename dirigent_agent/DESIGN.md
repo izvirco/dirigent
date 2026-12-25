@@ -51,7 +51,7 @@ Host (service)                          dirigent_agent
   ensure_loaded ───────────────► Agent::load(thread: id, cwd, entries, model, effort, tools)
   prompt ──────────────────────► Session::prompt(text, images, mode, …)
                                    the message in → Out::Entry
-                                   run: wait for the project's nix dev shell, then loop {
+                                   run: loop {
                                      steers / notices in  → Out::Entry
                                      compact if the context is near the window
                                      llm.stream(request) → Out::Event (deltas) → Out::Entry (the reply)
@@ -121,6 +121,9 @@ Host (service)                          dirigent_agent
   gone and is the last, so a cache that does not last the hour costs one write per wait. What
   they use counts for the thread (`Out::Spent`); none of them enters its history. A session
   whose sub-agents are busy is not unloaded as idle.
+- A session in a project with a `flake.nix` captures its nix dev shell as it loads. The model is
+  asked meanwhile, and a command it runs waits until the shell is there (`Session::spawn`). A script's
+  `timeout_ms` runs on during that wait.
 - Every command is a job with a log (`tools/shell.rs`): `bash` waits for its own, and hands
   one that takes long to the background when the thread allows it; `async_bash` starts them
   there. A job's end is a notice. The job stops itself at its timeout, so no command that hangs

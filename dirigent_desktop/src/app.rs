@@ -841,9 +841,8 @@ impl Dirigent {
         }
         match self.summary(host, id).and_then(|s| s.setup) {
             Some(Setup::Workspace) => Some("Still creating the thread's workspace"),
-            Some(Setup::NixShell) => Some("Still activating the nix dev shell"),
-            None if self.is_pending(host, id) => Some("The thread is still starting"),
-            None => None,
+            _ if self.is_pending(host, id) => Some("The thread is still starting"),
+            _ => None,
         }
     }
 
