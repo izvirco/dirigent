@@ -3,7 +3,7 @@ use crate::icons::icon;
 use crate::menu::{self, Side};
 use crate::projects::Group;
 use crate::theme::{self, Status, text, u};
-use crate::transcripts::load_when_hovered;
+use crate::transcripts::{load_when_hovered, open_when_pressed, press_opens_nothing};
 use crate::{projects, sidebar, thread, titlebar};
 use dirigent_protocol::ThreadSummary;
 use gpui::{
@@ -423,10 +423,8 @@ pub fn breadcrumb(
     let (via_glyph, via_name) = via
         .map(|v| {
             let open = |id: &'static str| {
-                let (h, pid) = (v.host.clone(), v.id.clone());
-                let load = load_when_hovered(&h, &pid, cx);
-                let open = cx.listener(move |this, _, _, cx| this.select_thread(&h, &pid, cx));
-                div().id(id).occlude().cursor_pointer().on_hover(load).on_click(open)
+                let (load, open) = (load_when_hovered(&v.host, &v.id, cx), open_when_pressed(&v.host, &v.id, cx));
+                div().id(id).occlude().cursor_pointer().on_hover(load).on_mouse_down(MouseButton::Left, open)
             };
             (
                 open("crumb-parent-glyph").flex_shrink_0().child(v.status.glyph()),
@@ -582,7 +580,7 @@ fn thread_row(host: &str, t: &ThreadSummary, cols: Columns, now: i64, this: &Dir
         .border_color(rgba(theme::t().line_soft))
         .cursor_pointer()
         .hover(|d| d.bg(rgba(theme::t().raised)))
-        .on_click(cx.listener(move |this, _, _, cx| this.select_thread(&h, &id, cx)))
+        .on_mouse_down(MouseButton::Left, open_when_pressed(host, &t.id, cx))
         .on_hover(load_when_hovered(host, &t.id, cx))
         .on_mouse_down(
             MouseButton::Right,
@@ -679,6 +677,7 @@ fn row_action(
         .opacity(if on { 1. } else { 0. })
         .group_hover("row", |d| d.opacity(1.))
         .hover(|d| d.bg(rgba(theme::t().hover)))
+        .on_mouse_down(MouseButton::Left, press_opens_nothing)
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
             on_click(this, cx)

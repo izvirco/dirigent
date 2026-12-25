@@ -4,9 +4,9 @@ use crate::menu::Side;
 use crate::projects::Threads;
 use crate::theme::{self, Status, text, u};
 use crate::thread::{self, duration, elapsed};
-use crate::transcripts::load_when_hovered;
+use crate::transcripts::{load_when_hovered, open_when_pressed, press_opens_nothing};
 use dirigent_protocol::{Spend, ThreadSummary};
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Stateful, canvas, div, prelude::*, rgba};
+use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, SharedString, Stateful, canvas, div, prelude::*, rgba};
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -185,6 +185,7 @@ fn thread_row(
             .group_hover("agent", |d| d.opacity(1.))
             .when(asking, |d| d.bg(rgba(theme::t().line)))
             .hover(|d| d.bg(rgba(theme::t().line)))
+            .on_mouse_down(MouseButton::Left, press_opens_nothing)
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.set_archived(&h, &tid, !archived, ThreadAt::Tree, cx)
@@ -207,7 +208,8 @@ fn thread_row(
                 .when(action.is_some(), |d| d.group_hover("agent", |d| d.opacity(0.))),
         )
         .children(action);
-    tree_row(format!("agent/{h}/{tid}"), depth, ROW, selected, cx, move |this, cx| this.select_thread(&h, &tid, cx))
+    tree_row(format!("agent/{h}/{tid}"), depth, ROW, selected)
+        .on_mouse_down(MouseButton::Left, open_when_pressed(host, &t.id, cx))
         .on_hover(load_when_hovered(host, &t.id, cx))
         .group("agent")
         .child(status.glyph())
@@ -229,7 +231,8 @@ fn thread_row(
 fn fold_row(parent: &str, count: usize, open: bool, depth: usize, cx: &mut Context<Dirigent>) -> AnyElement {
     let p = parent.to_owned();
     let chevron = icon(if open { "chevron-down" } else { "chevron-right" }, theme::t().fg_2).size(u(12.));
-    tree_row(format!("archived/{parent}"), depth, FOLD_ROW, false, cx, move |this, cx| this.toggle_unfolded(&p, cx))
+    tree_row(format!("archived/{parent}"), depth, FOLD_ROW, false)
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_unfolded(&p, cx)))
         .text_size(text::xs())
         .text_color(rgba(theme::t().fg_2))
         .child(div().w(u(14.)).flex_shrink_0().flex().justify_center().child(chevron))
@@ -254,14 +257,7 @@ fn spend_line(s: Spend) -> Div {
     div().flex().justify_end().pr_2().pt_1().child(small(text))
 }
 
-fn tree_row(
-    id: String,
-    depth: usize,
-    height: f32,
-    selected: bool,
-    cx: &mut Context<Dirigent>,
-    on_click: impl Fn(&mut Dirigent, &mut Context<Dirigent>) + 'static,
-) -> Stateful<Div> {
+fn tree_row(id: String, depth: usize, height: f32, selected: bool) -> Stateful<Div> {
     div()
         .id(SharedString::from(id))
         .flex()
@@ -276,7 +272,6 @@ fn tree_row(
         .cursor_pointer()
         .when(selected, |d| d.bg(rgba(theme::t().hover)))
         .hover(|d| d.bg(rgba(theme::t().hover)))
-        .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
 }
 
 fn small(text: impl Into<SharedString>) -> Div {

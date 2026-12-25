@@ -3222,7 +3222,7 @@ impl Dirigent {
         cx.notify();
     }
 
-    fn finish_rename(&mut self, refocus: bool, cx: &mut Context<Self>) {
+    pub fn finish_rename(&mut self, refocus: bool, cx: &mut Context<Self>) {
         let Some(target) = self.renaming.take() else { return };
         let name = self.rename_input.read(cx).text().trim().to_owned();
         match target {

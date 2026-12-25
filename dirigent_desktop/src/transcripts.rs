@@ -3,7 +3,7 @@ use crate::cache::{Cache, History, Reader};
 use crate::view::Timeline;
 use dirigent_protocol::ImageSizes;
 use dirigent_protocol::transcript::{self, Entry};
-use gpui::{App, AppContext, Context, Task, Window};
+use gpui::{App, AppContext, Context, MouseDownEvent, Task, Window};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -180,6 +180,22 @@ pub fn drop_in_background(gone: Vec<Transcript>, cx: &App) {
 pub fn load_when_hovered(host: &str, id: &str, cx: &Context<Dirigent>) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
     let (host, id) = (host.to_owned(), id.to_owned());
     cx.listener(move |this, over, _, cx| this.pointer_on_thread(&host, &id, *over, cx))
+}
+
+pub fn open_when_pressed(host: &str, id: &str, cx: &Context<Dirigent>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
+    let (host, id) = (host.to_owned(), id.to_owned());
+    cx.listener(move |this, _, window, cx| {
+        let pressed_a_button_on_it = window.default_prevented();
+        if !pressed_a_button_on_it {
+            window.prevent_default();
+            this.finish_rename(false, cx);
+            this.open_by_id(&id, &host, cx);
+        }
+    })
+}
+
+pub fn press_opens_nothing(_: &MouseDownEvent, window: &mut Window, _: &mut App) {
+    window.prevent_default();
 }
 
 impl Dirigent {

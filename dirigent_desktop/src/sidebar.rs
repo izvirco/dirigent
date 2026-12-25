@@ -11,7 +11,7 @@ use crate::theme::{self, Status, text, u};
 use crate::thread::{self, duration, elapsed};
 use crate::titlebar;
 use crate::toasts;
-use crate::transcripts::load_when_hovered;
+use crate::transcripts::{load_when_hovered, open_when_pressed, press_opens_nothing};
 use crate::update::{Offer, Stage};
 use dirigent_protocol::{ThreadSummary, release};
 use gpui::{
@@ -324,12 +324,7 @@ fn proxy_update_button(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<An
     Some(button.tooltip(theme::tooltip(tip)).into_any_element())
 }
 
-fn row(
-    id: impl Into<SharedString>,
-    selected: bool,
-    cx: &mut Context<Dirigent>,
-    on_click: impl Fn(&mut Dirigent, &mut Context<Dirigent>) + 'static,
-) -> Stateful<Div> {
+fn row(id: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
     div()
         .id(gpui::ElementId::Name(id.into()))
         .group("row")
@@ -343,7 +338,6 @@ fn row(
         .cursor_pointer()
         .when(selected, |d| d.bg(rgba(theme::t().hover)))
         .hover(|d| d.bg(rgba(theme::t().hover)))
-        .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
 }
 
 fn header(section: Section, n_cards: usize, n_snoozed: usize, this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
@@ -374,7 +368,8 @@ fn header(section: Section, n_cards: usize, n_snoozed: usize, this: &Dirigent, c
         }))
         .child(icon(if open { open_chevron } else { "chevron-right" }, theme::t().fg_2).size(u(14.)));
     div().flex_shrink_0().px_2().child(
-        row(id, selected, cx, move |this, cx| this.show(pane(), cx))
+        row(id, selected)
+            .on_click(cx.listener(move |this, _, _, cx| this.show(pane(), cx)))
             .child(div().flex_1().text_color(rgba(color)).when(selected, |d| d.font_weight(FontWeight::MEDIUM)).child(label))
             .child(numbers)
             .child(fold),
@@ -458,6 +453,7 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
             .justify_center()
             .rounded_sm()
             .hover(|d| d.bg(rgba(theme::t().line)))
+            .on_mouse_down(MouseButton::Left, press_opens_nothing)
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 on_click(this, cx)
@@ -506,7 +502,7 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
         .cursor_pointer()
         .when(selected, |d| d.bg(rgba(theme::t().hover)))
         .hover(|d| d.bg(rgba(theme::t().hover)))
-        .on_click(cx.listener(move |this, _, _, cx| this.select_thread(&h, &id, cx)))
+        .on_mouse_down(MouseButton::Left, open_when_pressed(host, &t.id, cx))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.show_thread_menu(&h2, &id2, ThreadAt::Sidebar, ev.position, cx)),
@@ -641,7 +637,8 @@ fn pinned_thread_row(host: &str, t: &ThreadSummary, this: &Dirigent, cx: &mut Co
     div()
         .px(u(LIST_PAD))
         .child(
-            row(SharedString::from(format!("pt/{h}/{id}")), selected, cx, move |this, cx| this.select_thread(&h, &id, cx))
+            row(SharedString::from(format!("pt/{h}/{id}")), selected)
+                .on_mouse_down(MouseButton::Left, open_when_pressed(host, &t.id, cx))
                 .pr_2()
                 .on_hover(load_when_hovered(host, &t.id, cx))
                 .on_mouse_down(
@@ -689,19 +686,18 @@ fn project_row(g: &Group, dragged: bool, this: &Dirigent, cx: &mut Context<Dirig
         .px(u(LIST_PAD))
         .when(dragged, |d| d.opacity(0.))
         .child(
-            row(SharedString::from(format!("p/{key}")), selected, cx, move |this, cx| {
-                this.show(Pane::Project { group_key: k.clone() }, cx)
-            })
-            .on_drag(DragProject { key: key.clone(), sidebar: true }, move |drag, _, _, cx| {
-                let drag = drag.clone();
-                let _ = entity.update(cx, |this, cx| {
-                    this.dragging = Some(drag);
-                    cx.notify();
-                });
-                cx.new(|_| ghost.clone())
-            })
-            .child(div().flex_1().min_w_0().truncate().text_color(rgba(fg)).child(g.name.clone()))
-            .child(new_thread),
+            row(SharedString::from(format!("p/{key}")), selected)
+                .on_click(cx.listener(move |this, _, _, cx| this.show(Pane::Project { group_key: k.clone() }, cx)))
+                .on_drag(DragProject { key: key.clone(), sidebar: true }, move |drag, _, _, cx| {
+                    let drag = drag.clone();
+                    let _ = entity.update(cx, |this, cx| {
+                        this.dragging = Some(drag);
+                        cx.notify();
+                    });
+                    cx.new(|_| ghost.clone())
+                })
+                .child(div().flex_1().min_w_0().truncate().text_color(rgba(fg)).child(g.name.clone()))
+                .child(new_thread),
         )
         .into_any()
 }
