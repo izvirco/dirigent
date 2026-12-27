@@ -1,15 +1,28 @@
 //! A screenshot of a big screen is tens of MB as a PNG: more than a request can carry, and
 //! more than models take (Anthropic scales anything past ~1568 px on the long edge down and rejects images over 5 MB).
 
-use dirigent_service::images::{fit as fit_within, jpeg};
+use dirigent_service::images::{fit as fit_within, jpeg, upright_size};
 use image::{DynamicImage, ImageDecoder, ImageReader};
 use std::io::Cursor;
+use std::path::PathBuf;
 
 pub const MAX_EDGE: u32 = 1568;
 /// Size past which an image is re-encoded, whatever its pixel size; well under the 5 MB the
 /// API takes, base64 included.
 pub const MAX_BYTES: usize = 2 << 20;
 const JPEG_QUALITY: u8 = 85;
+
+pub fn read(path: PathBuf) -> Option<gpui::Image> {
+    let format = ImageReader::open(&path)
+        .and_then(ImageReader::with_guessed_format)
+        .inspect_err(|e| tracing::warn!("{}: {e}", path.display()))
+        .ok()?
+        .format()?;
+    let format = gpui::ImageFormat::from_mime_type(format.to_mime_type())?;
+    let bytes = std::fs::read(&path).ok()?;
+    let decodes = upright_size(&bytes).is_some();
+    decodes.then(|| gpui::Image::from_bytes(format, bytes))
+}
 
 pub fn fit(image: gpui::Image) -> gpui::Image {
     match shrink(&image.bytes) {
@@ -49,6 +62,23 @@ mod tests {
         let mut out = Vec::new();
         img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
         out
+    }
+
+    #[test]
+    fn only_a_file_with_an_image_is_read() {
+        let dir = std::env::temp_dir().join(format!("dirigent-images-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            dir.join(name)
+        };
+        let image = png(&RgbImage::new(4, 4));
+        let mislabelled = read(file("photo.jpg", &image)).unwrap();
+        assert_eq!((mislabelled.format, mislabelled.bytes), (gpui::ImageFormat::Png, image.clone()));
+        assert!(read(file("cut off.png", &image[..12])).is_none());
+        assert!(read(file("notes.txt", b"no image")).is_none());
+        assert!(read(dir.join("gone.png")).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn size(bytes: &[u8]) -> (u32, u32) {

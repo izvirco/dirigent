@@ -34,6 +34,7 @@ icons!(
     "git-branch",
     "git-fork",
     "hourglass",
+    "image",
     "list",
     "lock",
     "logs",

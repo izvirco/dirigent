@@ -861,6 +861,14 @@ fn model_chips(this: &Dirigent, below: bool, cx: &mut Context<Dirigent>) -> (Sta
     (model, effort)
 }
 
+fn attach_button(cx: &mut Context<Dirigent>) -> Option<Stateful<Div>> {
+    let pick = |this: &mut Dirigent, cx: &mut Context<Dirigent>| {
+        this.pick_images(cx);
+        this.focus_composer(cx);
+    };
+    (!theme::TOUCH).then(|| theme::icon_button("attach", "image", cx, pick).flex_shrink_0().tooltip(theme::tooltip("Attach images")))
+}
+
 fn send_button(id: &'static str, ready: bool, cx: &mut Context<Dirigent>) -> Stateful<Div> {
     arrow_button(id, ready).on_click(cx.listener(|this, _, _, cx| send_as(this, crate::input::Submitted::CtrlEnter, cx)))
 }
@@ -1032,6 +1040,7 @@ fn composer(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Div
                 )
                 .children(offline_note(this))
                 .children(stoppable.then(|| stop_button(cx).flex_shrink_0()))
+                .children(attach_button(cx))
                 .child(send.relative().children(send_menu).flex_shrink_0()),
         )
 }
@@ -1767,6 +1776,7 @@ fn edit_bubble(this: &Dirigent, bubble: u32, fonts: &Fonts, cx: &mut Context<Dir
                 .child(div().flex_1().min_w_0().flex().flex_row().items_center().gap_1().child(model).child(effort))
                 .children(offline_note(this))
                 .child(cancel.flex_shrink_0())
+                .children(attach_button(cx))
                 .child(send_button("edit-send", ready, cx).flex_shrink_0()),
         )
 }

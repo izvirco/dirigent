@@ -63,6 +63,13 @@ needs `/dev/kvm`.
   autocorrect): tap its keys to test those.
 - A small phone: `scripts/phone.sh adb shell wm density 480` (360 dp wide; 420 is the default, 411 dp).
 - More in the log: `adb root`, then `adb shell "setprop wrap.dev.sebba.dirigent 'DIRIGENT_LOG=dirigent_desktop=debug'"`.
+- **Images to pick**: `adb push` them to `/sdcard/Pictures`, then for each
+  `adb shell content call --uri content://media --method scan_file --arg <its path>`. The emulator reads a HEIC with 8
+  bits a channel only, and a photo's size only in tiles (`heif-enc --cut-tiles 512`).
+- **An image on the clipboard**: a page in Chrome that calls `navigator.clipboard.write` on a tap, served from this
+  machine through `adb reverse` (it has to be `localhost`). Then `adb shell input keycombination 113 50` (ctrl+v).
+- **Android ending the app behind the image picker**: with the picker open go home (`input keyevent 3`), `adb root` and
+  `kill -9` the app, and come back through the recent apps (`input keyevent 187`).
 - Release builds only: a debug one crashes in the emulator's Vulkan driver.
 - The layout for a narrow window (`theme::compact`) needs no phone: float the window on the private screen and
   make it 480 wide (Window placement, below). What touch changes (`theme::TOUCH`) does.
@@ -173,6 +180,11 @@ scripts/ui.sh log 400 | grep 'bench scroll'
   - The taskbar icon needs X11: `Xvfb`, `openbox` and the binary started by hand with the session's `--data-dir` and
     `--config-dir`, without `WAYLAND_DISPLAY`. `xprop WM_HINTS` then says `urgency`.
   - Windows and macOS are untried.
+- **The attach button's file dialog** comes from the desktop portal, over the user's session bus: on a private screen it
+  would open on the desktop. Give the app a bus of its own (Notifications, above) with `xdg-desktop-portal-gtk` and then
+  `xdg-desktop-portal` (`nixpkgs`, in their `libexec/`) running on it. Both need the screen's `WAYLAND_DISPLAY`, an
+  `XDG_RUNTIME_DIR` of their own, `XDG_CURRENT_DESKTOP=gtk`, and `XDG_DESKTOP_PORTAL_DIR` set to the gtk one's
+  `share/xdg-desktop-portal/portals`.
 - **The changelog modal**: lower `kv.last_version` in `data/desktop.db` and `start`. Esc closes it.
 - **Window placement** (`kv.window`, `placement.rs`): a tiled window fills the screen whatever it asks for, so
   float it, for as long as the screen lives: `scripts/ui.sh run swaymsg 'for_window [app_id="^dirigent"] floating enable'`.

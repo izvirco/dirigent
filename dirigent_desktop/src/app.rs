@@ -25,14 +25,16 @@ use dirigent_protocol::{
     TitleGen, Vcs, prompt_title,
 };
 use futures::StreamExt;
+use futures::channel::oneshot;
 use gpui::EntityInputHandler;
 use gpui::{
     AnyElement, AnyWindowHandle, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable, FollowMode, FontFeatureTag,
-    FontFeatures, ListAlignment, ListOffset, ListState, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, TouchPhase,
-    Window, actions, div, prelude::*, px, rgba,
+    FontFeatures, ListAlignment, ListOffset, ListState, MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point,
+    ScrollHandle, TouchPhase, Window, actions, div, prelude::*, px, rgba,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -56,6 +58,7 @@ const COLLAPSED_KEY: &str = "collapsed";
 const PINNED_PROJECTS_KEY: &str = "pinned_projects";
 const GROUP_ORDER_KEY: &str = "group_order";
 const PANE_KEY: &str = "pane";
+const PICKING_IN_DRAFT_KEY: &str = "picking_in_draft";
 const SIDEBAR_MIN: f32 = 180.;
 pub const PANE_MIN: f32 = 32.;
 const LOG_WIDTH_KEY: &str = "log_width";
@@ -371,6 +374,8 @@ pub struct Attachment {
 
 type Draft = (String, Vec<Attachment>);
 
+type ComposerAt = Option<(String, String)>;
+
 const IMAGE_NOT_LOADED: &str = "The image hasn't loaded yet";
 
 struct PendingDraft {
@@ -655,11 +660,12 @@ impl Dirigent {
         })
         .detach();
 
-        let composer = cx.new(|cx| TextInput::new(cx, "IMANU x Flux Pavilion - Kintsugi (feat. Tasha Baxter)", false));
+        let composer = cx.new(|cx| TextInput::new(cx, "IMANU x Flux Pavilion - Kintsugi (feat. Tasha Baxter)", false).taking_images());
         let path_input = cx.new(|cx| TextInput::new(cx, "~/path/to/project", true));
         cx.subscribe_in(&composer, window, |this, _, s: &Submitted, window, cx| this.send(*s == Submitted::ShiftEnter, window, cx))
             .detach();
         cx.subscribe(&composer, |this, _, p: &ImagePasted, cx| this.attach(p.0.clone(), cx)).detach();
+        cx.subscribe(&composer, |this, _, _: &input::PickImages, cx| this.pick_images(cx)).detach();
         cx.subscribe(&composer, |this, _, _: &input::UserEdited, cx| {
             this.save_draft(cx);
             this.prepare_thread(cx);
@@ -800,6 +806,8 @@ impl Dirigent {
             Err(e) => this.toast(format!("{e:#}"), cx),
         }
         this.restore_pane(cx);
+        #[cfg(target_os = "android")]
+        this.resume_pick(cx);
         if onboard {
             this.open_onboarding(cx);
         } else if updated {
@@ -3631,32 +3639,94 @@ impl Dirigent {
     }
 
     fn attach(&mut self, image: gpui::Image, cx: &mut Context<Self>) {
-        let key = composer_key(&self.pane).map(|(h, id)| (h.to_owned(), id.to_owned()));
-        let fitted = cx.background_spawn(async move {
-            let image = images::fit(image);
-            Blob::new(image)
-        });
+        self.attach_each(vec![image], Some, self.composer_at(), cx);
+    }
+
+    fn attach_each<T: Send + 'static>(
+        &mut self,
+        sources: Vec<T>,
+        read: fn(T) -> Option<gpui::Image>,
+        at: ComposerAt,
+        cx: &mut Context<Self>,
+    ) {
         self.fitting += 1;
         cx.spawn(async move |this, cx| {
-            let blob = fitted.await;
+            for source in sources {
+                let blob = cx.background_spawn(async move { read(source).map(|image| Blob::new(images::fit(image))) }).await;
+                this.update(cx, |this, cx| match blob {
+                    Some(blob) => this.insert_image(blob, &at, cx),
+                    None => this.toast("Couldn't read a picked file as an image", cx),
+                })
+                .ok();
+            }
+            this.update(cx, |this, _| this.fitting -= 1).ok();
+        })
+        .detach();
+    }
+
+    fn insert_image(&mut self, blob: Blob, at: &ComposerAt, cx: &mut Context<Self>) {
+        if self.composer_at() != *at {
+            return;
+        }
+        let n = self.attachments.iter().map(|a| a.n).max().unwrap_or(0) + 1;
+        self.attachments.push(Attachment { n, blob });
+        self.update_composer(cx, |input, window, cx| input.insert(&format!("{} ", image_token(n)), window, cx));
+        cx.notify();
+    }
+
+    fn update_composer(&self, cx: &mut Context<Self>, update: impl FnOnce(&mut TextInput, &mut Window, &mut Context<TextInput>)) {
+        let composer = self.composer.clone();
+        self.window.update(cx, |_, window, cx| composer.update(cx, |input, cx| update(input, window, cx))).ok();
+    }
+
+    pub fn pick_images(&mut self, cx: &mut Context<Self>) {
+        let images = PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) };
+        let picked = cx.prompt_for_paths(images);
+        if matches!(self.pane, Pane::Draft { .. }) {
+            let _ = self.cache.lock().unwrap().set(PICKING_IN_DRAFT_KEY, "1");
+        }
+        // Android copies the images after its picker has closed: a message sent then would go without them.
+        self.attach_picked(picked, theme::TOUCH, cx);
+    }
+
+    fn attach_picked(&mut self, picked: oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>>, holds_send: bool, cx: &mut Context<Self>) {
+        let at = self.composer_at();
+        let held = usize::from(holds_send);
+        self.fitting += held;
+        cx.spawn(async move |this, cx| {
+            let picked = picked.await;
             this.update(cx, |this, cx| {
-                this.fitting -= 1;
-                if composer_key(&this.pane).map(|(h, id)| (h.to_owned(), id.to_owned())) != key {
-                    return;
+                this.fitting -= held;
+                let Ok(picked) = picked else { return };
+                let _ = this.cache.lock().unwrap().remove(PICKING_IN_DRAFT_KEY);
+                match picked {
+                    Ok(Some(paths)) => {
+                        if this.composer_at() == at {
+                            // A pasted image replaces the selected text, a picked one goes after it.
+                            this.update_composer(cx, |input, window, cx| input.move_to(input.content().selection.end, window, cx));
+                        }
+                        this.attach_each(paths, images::read, at, cx);
+                    }
+                    Ok(None) => {}
+                    Err(e) => this.toast(format!("{e}"), cx),
                 }
-                let n = this.attachments.iter().map(|a| a.n).max().unwrap_or(0) + 1;
-                this.attachments.push(Attachment { n, blob });
-                let (window, composer) = (this.window, this.composer.clone());
-                window
-                    .update(cx, |_, window, cx| {
-                        composer.update(cx, |input, cx| input.replace_text_in_range(None, &format!("{} ", image_token(n)), window, cx))
-                    })
-                    .ok();
-                cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Android may end the app while the image picker is in front of it, and starts it again
+    /// for what the user picked.
+    #[cfg(target_os = "android")]
+    fn resume_pick(&mut self, cx: &mut Context<Self>) {
+        let in_draft = self.cache.lock().unwrap().get(PICKING_IN_DRAFT_KEY).is_some();
+        if in_draft {
+            let _ = self.cache.lock().unwrap().remove(PICKING_IN_DRAFT_KEY);
+            // `restore_pane` never opens a draft.
+            self.new_draft(None, cx);
+        }
+        self.attach_picked(gpui_platform_android::resumed_prompt(), false, cx);
     }
 
     pub fn attachments(&self, cx: &App) -> Vec<Attachment> {
@@ -3674,6 +3744,10 @@ impl Dirigent {
         self.save_draft(cx);
         self.focus_composer(cx);
         cx.notify();
+    }
+
+    fn composer_at(&self) -> ComposerAt {
+        composer_key(&self.pane).map(|(host, id)| (host.to_owned(), id.to_owned()))
     }
 
     fn save_draft(&self, cx: &App) {
@@ -3809,7 +3883,7 @@ impl Dirigent {
         }
         let text = self.composer.read(cx).text().trim().to_owned();
         if self.fitting > 0 {
-            self.toast("Still shrinking the pasted image", cx);
+            self.toast("Still attaching an image", cx);
             return;
         }
         if text.is_empty() {
