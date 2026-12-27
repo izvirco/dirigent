@@ -28,8 +28,8 @@ use futures::StreamExt;
 use gpui::EntityInputHandler;
 use gpui::{
     AnyElement, AnyWindowHandle, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable, FollowMode, FontFeatureTag,
-    FontFeatures, ListAlignment, ListOffset, ListState, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Window,
-    actions, div, prelude::*, px, rgba,
+    FontFeatures, ListAlignment, ListOffset, ListState, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, TouchPhase,
+    Window, actions, div, prelude::*, px, rgba,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -2734,7 +2734,7 @@ impl Dirigent {
     pub fn render_part(&mut self, part: Part, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.take_drawn_frames(cx);
         menu::Nav::begin(menu::Renderer::Part(part), self.menu.as_ref(), cx);
-        match part {
+        let shown = match part {
             Part::Sidebar => sidebar::content(self, window, cx).into_any_element(),
             Part::Pane => {
                 let _span = perf::span("pane");
@@ -2754,7 +2754,13 @@ impl Dirigent {
                 thread::side_panel(self, cx).into_any_element()
             }
             Part::Perf => perf::overlay(self),
-        }
+        };
+        let doc = match part {
+            Part::Pane if theme::TOUCH => Doc::Thread,
+            Part::Panel if theme::TOUCH => Doc::Log,
+            _ => return shown,
+        };
+        div().size_full().child(shown).child(self.selection.touch_controls(doc)).into_any()
     }
 
     pub fn render_with_visuals(&mut self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -4142,6 +4148,10 @@ impl Dirigent {
         if self.renaming.is_some() {
             self.finish_rename(false, cx);
         }
+        self.pressed_elsewhere(cx);
+    }
+
+    fn pressed_elsewhere(&mut self, cx: &mut Context<Self>) {
         if !self.selection.is_dragging() && self.selection.clear() {
             cx.notify();
         }
@@ -4168,7 +4178,22 @@ impl Dirigent {
         cx.notify();
     }
 
-    fn drag_selection(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
+    fn on_touch(&mut self, phase: TouchPhase, finger: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.selection.is_dragging() {
+            return;
+        }
+        match phase {
+            TouchPhase::Started => {}
+            TouchPhase::Moved => self.drag_selection(finger, cx),
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                self.selection.end_drag();
+                self.redraw_selection(cx);
+            }
+        }
+    }
+
+    fn drag_selection(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        let p = pointer - self.selection.grip();
         let list = match (self.selection.doc(), &self.pane) {
             (Some(Doc::Thread), Pane::Thread(t)) => Some(&t.list),
             (Some(Doc::Log), Pane::Thread(t)) => Some(&t.log_list),
@@ -4221,6 +4246,10 @@ impl Dirigent {
     fn copy_selection(&mut self, _: &input::Copy, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = self.selected_text(cx) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            if theme::TOUCH {
+                self.selection.clear();
+                cx.notify();
+            }
         }
     }
 
@@ -4739,9 +4768,25 @@ fn track_mouse(cx: &mut Context<Dirigent>) -> impl IntoElement {
                     moved.update(cx, |this, cx| this.on_mouse_move(ev, window, cx)).ok();
                 }
             });
-            window.on_mouse_event(|ev: &gpui::LongPressEvent, phase, window, cx| {
-                if phase == gpui::DispatchPhase::Bubble && ev.phase == gpui::TouchPhase::Started && !window.default_prevented() {
+            let held = this.clone();
+            window.on_mouse_event(move |ev: &gpui::LongPressEvent, phase, window, cx| {
+                if phase != gpui::DispatchPhase::Bubble {
+                    return;
+                }
+                if ev.phase == TouchPhase::Started && !window.default_prevented() {
                     right_click(ev.start_position, window, cx);
+                }
+                held.update(cx, |this, cx| match ev.phase {
+                    TouchPhase::Started if this.selection.is_dragging() => this.close_menu(cx),
+                    TouchPhase::Started => this.pressed_elsewhere(cx),
+                    phase => this.on_touch(phase, ev.position, cx),
+                })
+                .ok();
+            });
+            let dragged = this.clone();
+            window.on_mouse_event(move |ev: &gpui::TouchDragEvent, phase, _, cx| {
+                if phase == gpui::DispatchPhase::Bubble {
+                    dragged.update(cx, |this, cx| this.on_touch(ev.phase, ev.position, cx)).ok();
                 }
             });
             let released = this.clone();
@@ -4797,7 +4842,7 @@ fn drive_bench(app: gpui::WeakEntity<Dirigent>, window: &mut Window) {
                     // The wheel moves the content: down, to scroll up.
                     delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), -by)),
                     modifiers: gpui::Modifiers::default(),
-                    touch_phase: gpui::TouchPhase::Moved,
+                    touch_phase: TouchPhase::Moved,
                     source: gpui::ScrollSource::Pointer,
                 };
                 window.dispatch_event(gpui::InputEvent::to_platform_input(wheel), cx);
@@ -4972,6 +5017,7 @@ impl Render for Dirigent {
                     Modal::Changelog => changelog::render(self, cx),
                 }
             }))
+            .when(theme::TOUCH, |d| d.child(self.selection.touch_controls(Doc::Changelog)))
             .children(self.preview.clone().map(|image| thread::preview(image, cx)))
             .children(crate::screen::preview(self, window.viewport_size(), cx))
             .children(link_menu::render(self, cx))

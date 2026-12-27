@@ -40,6 +40,7 @@ mod theme;
 mod thread;
 mod titlebar;
 mod toasts;
+mod touch;
 mod transcripts;
 mod update;
 mod usage;

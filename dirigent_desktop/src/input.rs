@@ -1,11 +1,12 @@
 use crate::select::{self, word_at};
-use crate::theme::u;
+use crate::theme::{self, u};
+use crate::touch::{self, Edge};
 use gpui::{
     App, Autocapitalize, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, Corners, CursorStyle, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, SharedString, Style, TextInputAction,
-    TextInputConfiguration, TextRun, TextStyle, UTF16Selection, Window, WrappedLine, actions, div, fill, point, prelude::*, px, quad,
-    relative, rgba, size,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior,
+    InspectorElementId, LayoutId, LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
+    SharedString, Style, TextInputAction, TextInputConfiguration, TextRun, TextStyle, TouchDragEvent, TouchPhase, UTF16Selection, Window,
+    WrappedLine, actions, div, fill, point, prelude::*, px, quad, relative, rgba, size,
 };
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -102,13 +103,21 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<Layout>,
     last_bounds: Option<Bounds<Pixels>>,
-    drag_anchor: Option<Range<usize>>,
+    dragging: Option<Drag>,
+    /// The text and the caret that the menu opened at with nothing selected: it closes when either
+    /// changes. No flag, as the on-screen keyboard also sets both to what they are.
+    menu_at: Option<(SharedString, Range<usize>)>,
     scroll_y: Pixels,
     scroll_x: Pixels,
     follow_cursor: bool,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
     last_edit: Option<(Edit, Instant)>,
+}
+
+struct Drag {
+    anchor: Range<usize>,
+    grip: Point<Pixels>,
 }
 
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -197,20 +206,30 @@ impl Layout {
         point(px(0.), y - self.line_height)
     }
 
-    fn index(&self, pos: Point<Pixels>) -> usize {
-        if pos.y < px(0.) {
-            return 0;
-        }
+    fn line_at(&self, pos: Point<Pixels>) -> Option<(&WrappedLine, usize, Point<Pixels>)> {
         let mut y = px(0.);
         for (line, &start) in self.lines.iter().zip(&self.starts) {
             let h = line.size(self.line_height).height;
             if pos.y < y + h {
-                let local = point(pos.x.max(px(0.)), pos.y - y);
-                return start + line.closest_index_for_position(local, self.line_height).unwrap_or_else(|i| i);
+                return Some((line, start, point(pos.x.max(px(0.)), pos.y - y)));
             }
             y += h;
         }
-        self.text.len()
+        None
+    }
+
+    fn index(&self, pos: Point<Pixels>) -> usize {
+        if pos.y < px(0.) {
+            return 0;
+        }
+        self.line_at(pos).map_or(self.text.len(), |(line, start, pos)| {
+            start + line.closest_index_for_position(pos, self.line_height).unwrap_or_else(|i| i)
+        })
+    }
+
+    fn char_at(&self, pos: Point<Pixels>) -> Option<usize> {
+        let (line, start, pos) = self.line_at(pos)?;
+        line.index_for_position(pos, self.line_height).ok().map(|i| start + i)
     }
 }
 
@@ -241,7 +260,8 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
-            drag_anchor: None,
+            dragging: None,
+            menu_at: None,
             scroll_y: px(0.),
             scroll_x: px(0.),
             follow_cursor: false,
@@ -460,21 +480,80 @@ impl TextInput {
                 _ => 0..self.content.len(),
             }
         };
-        self.drag_anchor = Some(anchor);
-        self.drag(event.position, window, cx);
+        self.start_drag(anchor, event.position, window, cx);
         // Android's Back closes the on-screen keyboard and leaves the focus here.
         window.request_virtual_keyboard();
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.drag_anchor.take().is_some() && !self.selected_range.is_empty() && !self.secret {
+        if self.dragging.take().is_some() && !self.selected_range.is_empty() && !self.secret {
             write_to_primary(self.content[self.selected_range.clone()].to_string(), cx);
         }
     }
 
-    fn drag(&mut self, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
-        let Some(anchor) = self.drag_anchor.clone() else { return };
+    fn start_drag(&mut self, anchor: Range<usize>, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        self.dragging = Some(Drag { anchor, grip: Point::default() });
+        self.menu_at = None;
+        self.drag(position, window, cx);
+    }
+
+    fn on_long_press(&mut self, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
         let idx = self.index_for_mouse_position(position);
+        let char_at = self.last_layout.as_ref().zip(self.last_bounds).and_then(|(l, b)| l.char_at(position - self.text_origin(&b)));
+        let word = char_at.map(|i| word_at(&self.content, self.text_offset(i))).filter(|w| !self.content[w.clone()].trim().is_empty());
+        self.start_drag(word.unwrap_or(idx..idx), position, window, cx);
+    }
+
+    fn pressed_elsewhere(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() || self.menu_at.is_some() {
+            self.menu_at = None;
+            self.move_to(self.cursor_offset(), window, cx);
+        }
+    }
+
+    fn grab(&mut self, edge: Edge, grip: Point<Pixels>, cx: &mut Context<Self>) {
+        let still = match edge {
+            Edge::Start => self.selected_range.end,
+            Edge::End => self.selected_range.start,
+        };
+        self.dragging = Some(Drag { anchor: still..still, grip });
+        cx.notify();
+    }
+
+    fn on_touch(&mut self, phase: TouchPhase, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        match phase {
+            TouchPhase::Started => {}
+            TouchPhase::Moved => self.drag(position, window, cx),
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                if self.dragging.take().is_none() {
+                    return;
+                }
+                self.menu_at = self.selected_range.is_empty().then(|| (self.content.clone(), self.selected_range.clone()));
+                // Android opens the keyboard on focus: any earlier, the field moves under the finger.
+                window.focus(&self.focus_handle, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn touch_menu(&self) -> touch::Items {
+        let mut items: touch::Items = vec![];
+        let selected = !self.selected_range.is_empty();
+        if selected && !self.secret {
+            items.push(("Cut", Box::new(Cut)));
+            items.push(("Copy", Box::new(Copy)));
+        }
+        items.push(("Paste", Box::new(Paste)));
+        if self.selected_range != (0..self.content.len()) {
+            items.push(("Select all", Box::new(SelectAll)));
+        }
+        items
+    }
+
+    fn drag(&mut self, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        // The text may have been replaced since the drag began.
+        let Some(Drag { anchor, grip }) = self.dragging.as_ref().filter(|d| self.content.get(d.anchor.clone()).is_some()) else { return };
+        let (anchor, idx) = (anchor.clone(), self.index_for_mouse_position(position - *grip));
         self.selected_range = anchor.start.min(idx)..anchor.end.max(idx);
         self.selection_reversed = idx < anchor.start;
         self.follow_cursor = true;
@@ -496,27 +575,40 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_at = None;
+        cx.notify();
         let Some(item) = cx.read_from_clipboard() else { return };
         if let Some(text) = item.text() {
             let text = if self.single_line { text.replace('\n', " ") } else { text };
-            self.replace_text_in_range(None, &text, window, cx);
+            self.insert(&text, window, cx);
         } else if let Some(ClipboardEntry::Image(image)) = item.entries.into_iter().find(|e| matches!(e, ClipboardEntry::Image(_))) {
             cx.emit(ImagePasted(image));
         }
     }
 
-    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if theme::TOUCH {
+            // Android's keyboards compose the word that the caret is at: it would be replaced.
+            self.marked_range = None;
+        }
+        self.replace_text_in_range(None, text, window, cx);
+    }
+
+    fn copy(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_range.is_empty() {
             cx.propagate();
         } else if !self.secret {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
+            if theme::TOUCH {
+                self.move_to(self.selected_range.end, window, cx);
+            }
         }
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() && !self.secret {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
-            self.replace_text_in_range(None, "", window, cx)
+            self.insert("", window, cx)
         }
     }
 
@@ -788,10 +880,44 @@ struct TextElement {
 }
 
 struct Prepaint {
+    hitbox: Hitbox,
     layout: Layout,
     cursor: Option<Bounds<Pixels>>,
     selection: Vec<select::Row>,
     scroll: Point<Pixels>,
+}
+
+impl TextElement {
+    fn touch_controls(
+        &self,
+        layout: &Layout,
+        rows: &[select::Row],
+        origin: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let input = self.input.read(cx);
+        let selected = input.selected_range.clone();
+        if selected.is_empty() && input.menu_at.is_none() {
+            return;
+        }
+        let view = bounds.intersect(&window.content_mask().bounds);
+        let caret = |edge, offset| {
+            let top = select::edge_of(rows, edge).unwrap_or_else(|| origin + layout.position(input.shown_offset(offset)));
+            touch::caret(top, layout.line_height, view)
+        };
+        let (start, end) = (caret(Edge::Start, selected.start), caret(Edge::End, selected.end));
+        let Some(bounds) = touch::bounds(rows, layout.line_height, view).or(start) else { return };
+        let shown = touch::Shown { bounds, start, end };
+        if input.dragging.is_none() {
+            touch::menu(shown, input.touch_menu(), window, cx);
+        }
+        if !selected.is_empty() {
+            let input = self.input.clone();
+            touch::handles(shown, move |edge, grip, _, cx| input.update(cx, |input, cx| input.grab(edge, grip, cx)), window, cx);
+        }
+    }
 }
 
 fn wrap_width(width: Pixels, single_line: bool) -> Option<Pixels> {
@@ -855,9 +981,13 @@ impl Element for TextElement {
         let layout = Layout::shape(&text, placeholder, wrap_width(bounds.size.width, self.input.read(cx).single_line), &font, window);
         let lh = layout.line_height;
         let width = layout.lines.iter().map(|l| l.width()).fold(px(0.), Pixels::max) + CURSOR_WIDTH;
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let scroll = self.input.update(cx, |input, _| {
+            input.menu_at.take_if(|(text, at)| *text != input.content || *at != input.selected_range);
             let max = point((width - bounds.size.width).max(px(0.)), (layout.height() - bounds.size.height).max(px(0.)));
-            if input.follow_cursor && !placeholder {
+            // The on-screen keyboard opened, or the phone was turned.
+            let shrunk = theme::TOUCH && input.last_bounds.is_some_and(|last| bounds.size.height < last.size.height);
+            if (input.follow_cursor || shrunk) && !placeholder {
                 input.follow_cursor = false;
                 let p = layout.position(input.shown_offset(input.cursor_offset()));
                 if p.y < input.scroll_y {
@@ -887,7 +1017,10 @@ impl Element for TextElement {
             let range = input.shown_offset(input.selected_range.start)..input.shown_offset(input.selected_range.end);
             (None, select::range_rows(lines, o, lh, range))
         };
-        Prepaint { layout, cursor, selection, scroll }
+        if theme::TOUCH && input.focus_handle.is_focused(window) {
+            self.touch_controls(&layout, &selection, o, bounds, window, cx);
+        }
+        Prepaint { hitbox, layout, cursor, selection, scroll }
     }
 
     fn paint(
@@ -904,8 +1037,36 @@ impl Element for TextElement {
         window.handle_input(&focus_handle, ElementInputHandler::new(bounds, self.input.clone()), cx);
         let input = self.input.clone();
         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
-            if phase.bubble() && input.read(cx).drag_anchor.is_some() {
+            if phase.bubble() && input.read(cx).dragging.is_some() {
                 input.update(cx, |input, cx| input.drag(ev.position, window, cx));
+            }
+        });
+        let (input, hitbox) = (self.input.clone(), prepaint.hitbox.clone());
+        window.on_mouse_event(move |ev: &LongPressEvent, phase, window, cx| {
+            if !phase.bubble() {
+                return;
+            }
+            input.update(cx, |input, cx| {
+                if ev.phase != TouchPhase::Started {
+                    input.on_touch(ev.phase, ev.position, window, cx);
+                } else if hitbox.is_hovered(window) {
+                    input.on_long_press(ev.start_position, window, cx);
+                    window.prevent_default();
+                } else {
+                    input.pressed_elsewhere(window, cx);
+                }
+            });
+        });
+        let (input, hitbox) = (self.input.clone(), prepaint.hitbox.clone());
+        window.on_mouse_event(move |_: &MouseDownEvent, phase, window, cx| {
+            if theme::TOUCH && phase.capture() && !hitbox.is_hovered(window) {
+                input.update(cx, |input, cx| input.pressed_elsewhere(window, cx));
+            }
+        });
+        let input = self.input.clone();
+        window.on_mouse_event(move |ev: &TouchDragEvent, phase, window, cx| {
+            if phase.bubble() {
+                input.update(cx, |input, cx| input.on_touch(ev.phase, ev.position, window, cx));
             }
         });
         let lh = prepaint.layout.line_height;
