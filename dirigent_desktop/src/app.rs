@@ -2082,7 +2082,7 @@ impl Dirigent {
         cx.notify();
     }
 
-    pub fn archive_with_workspace(&mut self, host: &str, thread_id: &str, detach: bool, cx: &mut Context<Self>) {
+    pub fn archive_with_workspace(&mut self, host: &str, thread_id: &str, detach: bool, at: ThreadAt, cx: &mut Context<Self>) {
         if !self.connected(host) {
             return self.toast_offline_and_reconnect(host, cx);
         }
@@ -2090,7 +2090,7 @@ impl Dirigent {
         if let Some(t) = self.host_mut(host).and_then(|h| h.threads.iter_mut().find(|t| t.id == thread_id)) {
             t.workspace = None;
         }
-        self.set_archived(host, thread_id, true, ThreadAt::Header, cx);
+        self.set_archived(host, thread_id, true, at, cx);
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -2282,9 +2282,25 @@ impl Dirigent {
             return;
         }
         let Some(updated_at) = self.summary(host, thread_id).map(|t| t.updated_at) else { return };
+        let place = self.inbox_cards().iter().position(|(h, t)| *h == host && t.id == thread_id);
         self.change(host, Change::Archive { thread_id: thread_id.to_owned(), archived, updated_at });
         self.menu = None;
+        if archived && at == ThreadAt::Sidebar && self.is_open(host, thread_id) {
+            self.open_from_inbox(place.unwrap_or(0), cx);
+        }
         cx.notify();
+    }
+
+    fn open_from_inbox(&mut self, place: usize, cx: &mut Context<Self>) {
+        let cards = self.inbox_cards();
+        match cards.get(place).or(cards.last()).map(|(h, t)| ((*h).to_owned(), t.id.clone())) {
+            Some((host, id)) => self.select_thread(&host, &id, cx),
+            None => {
+                // A draft isn't remembered as the last pane: without this, the next launch opens the archived thread.
+                self.show(Pane::Inbox, cx);
+                self.new_draft(None, cx);
+            }
+        }
     }
 
     pub fn delete_thread(&mut self, host: &str, thread_id: &str, cx: &mut Context<Self>) {

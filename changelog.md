@@ -7,6 +7,7 @@
 - An open Workpool shows its header above its threads too, not only below ([#331])
 - On Android, hold a finger on text to select it, then copy, cut or paste ([#323])
 - Attach images with a button next to Send; on Android, hold a finger on the composer ([#324])
+- Archive the open thread in the sidebar and the next one in the inbox opens ([#325])
 - Fixed: a thread or project lost its highlight when its menu opened ([#335])
 - Fixed: on Android, editing a message with a long reply no longer closes the keyboard ([#329])
 - Fixed: a sub-agent given a reasoning effort its model doesn't have ran at the default without a word ([#326])
@@ -21,6 +22,7 @@
 [#331]: https://forge.sebba.dev/izvir/dirigent/changes/331
 [#332]: https://forge.sebba.dev/izvir/dirigent/changes/332
 [#335]: https://forge.sebba.dev/izvir/dirigent/changes/335
+[#325]: https://forge.sebba.dev/izvir/dirigent/changes/325
 
 ## 0.0.13
 

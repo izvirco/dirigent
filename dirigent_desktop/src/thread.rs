@@ -391,10 +391,10 @@ pub fn archive_confirm(host: &str, id: &str, at: ThreadAt, side: Side, this: &Di
     if this.menu.as_ref() != Some(&Menu::ConfirmArchive { host: host.to_owned(), id: id.to_owned(), at }) {
         return None;
     }
-    Some(menu::popup(side, archive_choices(host, id, this, cx), cx))
+    Some(menu::popup(side, archive_choices(host, id, at, this, cx), cx))
 }
 
-fn archive_choices(host: &str, id: &str, this: &Dirigent, cx: &mut Context<Dirigent>) -> Vec<AnyElement> {
+fn archive_choices(host: &str, id: &str, at: ThreadAt, this: &Dirigent, cx: &mut Context<Dirigent>) -> Vec<AnyElement> {
     let workspace = this.summary(host, id).and_then(|s| s.workspace.clone());
     let dirty = workspace.as_deref().and_then(|w| this.vcs_of(host, w)).is_some_and(|v| v.dirty);
     let note = if dirty { "The workspace has uncommitted changes." } else { "The workspace is clean." };
@@ -402,13 +402,13 @@ fn archive_choices(host: &str, id: &str, this: &Dirigent, cx: &mut Context<Dirig
     let (h2, i2) = (host.to_owned(), id.to_owned());
     vec![
         menu::header(note),
-        menu::danger("arch-rm", "Archive and remove workspace", move |this, cx| this.archive_with_workspace(&h, &i, false, cx), cx),
+        menu::danger("arch-rm", "Archive and remove workspace", move |this, cx| this.archive_with_workspace(&h, &i, false, at, cx), cx),
         menu::item(
             "arch-keep",
             "Archive, keep workspace on disk",
             "",
             false,
-            move |this, cx| this.archive_with_workspace(&h2, &i2, true, cx),
+            move |this, cx| this.archive_with_workspace(&h2, &i2, true, at, cx),
             cx,
         ),
     ]
@@ -444,9 +444,10 @@ fn thread_actions(host: &str, id: &str, at: ThreadAt, this: &Dirigent, cx: &mut 
         items.push(item("archive", "Unarchive", |this, host, id, cx| this.set_archived(host, id, false, ThreadAt::Header, cx), cx));
     } else if this.at_rest(host, t) && t.workspace.is_some() && this.connected(host) {
         items.push(menu::separator());
-        items.extend(archive_choices(host, id, this, cx));
+        items.extend(archive_choices(host, id, at, this, cx));
     } else if this.at_rest(host, t) {
-        items.push(item("archive", "Archive", |this, host, id, cx| this.set_archived(host, id, true, ThreadAt::Header, cx), cx));
+        let (host, id) = (host.to_owned(), id.to_owned());
+        items.push(menu::item("archive", "Archive", "", false, move |this, cx| this.set_archived(&host, &id, true, at, cx), cx));
     }
     if at == ThreadAt::Header {
         items.push(menu::separator());
