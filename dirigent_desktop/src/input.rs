@@ -14,7 +14,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 actions!(
     input,
-    [Backspace, Delete, BackspaceWord, DeleteWord, SelectAll, Paste, Cut, Copy, Undo, Redo, Newline, Submit, SubmitQueued, PickImages]
+    [Backspace, Delete, BackspaceWord, DeleteWord, SelectAll, Paste, Cut, Copy, Undo, Redo, Newline, Submit, SubmitQueued, PickFiles]
 );
 
 #[derive(Clone, PartialEq, gpui::Action)]
@@ -111,7 +111,7 @@ pub struct TextInput {
     placeholder: SharedString,
     single_line: bool,
     secret: bool,
-    takes_images: bool,
+    takes_files: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -269,7 +269,7 @@ impl TextInput {
             placeholder: placeholder.into(),
             single_line,
             secret: false,
-            takes_images: false,
+            takes_files: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -286,8 +286,8 @@ impl TextInput {
         }
     }
 
-    pub fn taking_images(self) -> Self {
-        Self { takes_images: true, ..self }
+    pub fn taking_files(self) -> Self {
+        Self { takes_files: true, ..self }
     }
 
     pub fn text(&self) -> &str {
@@ -569,8 +569,8 @@ impl TextInput {
         if self.selected_range != (0..self.content.len()) {
             items.push(("Select all", Box::new(SelectAll)));
         }
-        if self.takes_images {
-            items.push(("Attach image", Box::new(PickImages)));
+        if self.takes_files {
+            items.push(("Attach file", Box::new(PickFiles)));
         }
         items
     }
@@ -611,10 +611,10 @@ impl TextInput {
         }
     }
 
-    fn pick_images(&mut self, _: &PickImages, _: &mut Window, cx: &mut Context<Self>) {
+    fn pick_files(&mut self, _: &PickFiles, _: &mut Window, cx: &mut Context<Self>) {
         self.menu_at = None;
         cx.notify();
-        cx.emit(PickImages);
+        cx.emit(PickFiles);
     }
 
     pub fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -777,7 +777,7 @@ fn word_boundary<'a>(graphemes: impl Iterator<Item = (usize, &'a str)>, from: us
 impl EventEmitter<Submitted> for TextInput {}
 impl EventEmitter<Arrow> for TextInput {}
 impl EventEmitter<ImagePasted> for TextInput {}
-impl EventEmitter<PickImages> for TextInput {}
+impl EventEmitter<PickFiles> for TextInput {}
 impl EventEmitter<UserEdited> for TextInput {}
 
 impl EntityInputHandler for TextInput {
@@ -1170,7 +1170,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::move_cursor))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::paste))
-            .on_action(cx.listener(Self::pick_images))
+            .on_action(cx.listener(Self::pick_files))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::undo))
