@@ -212,7 +212,7 @@ fn thread_row(
         let (h, tid) = (h.clone(), tid.clone());
         move |this, ev: &MouseDownEvent, _, cx| this.show_thread_menu(&h, &tid, ThreadAt::Tree, ev.position, cx)
     });
-    tree_row(format!("agent/{h}/{tid}"), depth, ROW, selected)
+    tree_row(format!("agent/{h}/{tid}"), depth, ROW, selected || this.thread_menu_open(host, &t.id, ThreadAt::Tree))
         .on_mouse_down(MouseButton::Left, open_when_pressed(host, &t.id, cx))
         .when(theme::TOUCH, |d| d.on_mouse_down(MouseButton::Right, show_menu))
         .on_hover(load_when_hovered(host, &t.id, cx))
@@ -262,7 +262,7 @@ fn spend_line(s: Spend) -> Div {
     div().flex().justify_end().pr_2().pt_1().child(small(text))
 }
 
-fn tree_row(id: String, depth: usize, height: f32, selected: bool) -> Stateful<Div> {
+fn tree_row(id: String, depth: usize, height: f32, lit: bool) -> Stateful<Div> {
     div()
         .id(SharedString::from(id))
         .flex()
@@ -275,7 +275,7 @@ fn tree_row(id: String, depth: usize, height: f32, selected: bool) -> Stateful<D
         .rounded_md()
         .text_size(text::sm())
         .cursor_pointer()
-        .when(selected, |d| d.bg(rgba(theme::t().hover)))
+        .when(lit, |d| d.bg(rgba(theme::t().hover)))
         .hover(|d| d.bg(rgba(theme::t().hover)))
 }
 

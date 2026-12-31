@@ -178,16 +178,21 @@ fn header_actions(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElem
     let panel = theme::icon_button("hdr-panel", if panel_open { "panel-right-close" } else { "panel-right-open" }, cx, |this, cx| {
         this.toggle_panel(cx)
     });
+    let archive_confirm = archive_confirm(&host, &id, ThreadAt::Header, Side::BelowRight { trigger_h: 26. }, this, cx);
     if theme::compact() {
+        let menu_open = confirm_open || this.thread_menu_open(&host, &id, ThreadAt::Header);
         let more = cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
             if !this.menu_dismissed {
                 this.show_thread_menu(&host, &id, ThreadAt::Header, ev.position, cx);
             }
         });
-        let more = theme::icon_button("hdr-more", "ellipsis", cx, |_, _| {}).on_mouse_down(MouseButton::Left, more).children(confirm);
+        let more = theme::icon_button("hdr-more", "ellipsis", cx, |_, _| {})
+            .when(menu_open, |d| d.bg(rgba(theme::t().hover)))
+            .on_mouse_down(MouseButton::Left, more)
+            .children(confirm)
+            .children(archive_confirm);
         return Some(div().flex().flex_row().items_center().gap_1().child(panel).child(more).into_any_element());
     }
-    let archive_confirm = archive_confirm(&host, &id, ThreadAt::Header, Side::BelowRight { trigger_h: 26. }, this, cx);
     let archive_open = archive_confirm.is_some();
     let fork_source = summary.and_then(|s| s.forked_from.clone()).and_then(|from| {
         let name = this.summary(&host, &from.thread_id)?.name.clone().unwrap_or_else(|| "Untitled".into());
@@ -960,10 +965,12 @@ fn composer(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Div
         menu::popup(Side::AboveRight, vec![steer, queue], cx)
     });
     let send = if stoppable && ready {
-        arrow_button("send", true).on_click(cx.listener(|this, _, _, cx| {
-            this.toggle_menu(Menu::Send, cx);
-            this.focus_composer(cx);
-        }))
+        arrow_button("send", true)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_menu(Menu::Send, cx);
+                this.focus_composer(cx);
+            }))
+            .when(send_menu.is_some(), |d| d.bg(rgba(theme::t().accent_active)))
     } else {
         send_button("send", ready, cx)
     };
@@ -1434,7 +1441,7 @@ pub fn render_item(this: &mut Dirigent, ix: usize, cx: &mut Context<Dirigent>) -
             col = col.child(if editing {
                 edit_bubble(this, bubble, &fonts, cx).into_any()
             } else {
-                render_timeline_item(&t.timeline.items[ix], ix, t, bubble, idle, blobs, now, &fonts, keys, cx)
+                render_timeline_item(&t.timeline.items[ix], ix, t, bubble, idle, this, &fonts, keys, cx)
             });
         }
     } else {
@@ -1443,7 +1450,7 @@ pub fn render_item(this: &mut Dirigent, ix: usize, cx: &mut Context<Dirigent>) -
             col = col.child(user_bubble(&e.text, &[], blobs, TAIL, t, bubble, false, &fonts, keys, cx));
         }
         if let Some((key, work)) = live_work(this) {
-            col = col.child(work_block(&work, key, true, busy, t, bubble, blobs, now, &fonts, keys, cx));
+            col = col.child(work_block(&work, key, true, busy, t, bubble, this, &fonts, keys, cx));
             if let Some(text) = work.latest_text().filter(|r| !r.trim().is_empty()) {
                 col = col.child(reply_block(text, TAIL, t, blobs, &fonts, keys, cx));
             }
@@ -1502,15 +1509,15 @@ fn render_timeline_item(
     t: &OpenThread,
     bubble: u32,
     idle: bool,
-    blobs: &Blobs,
-    now: i64,
+    this: &Dirigent,
     fonts: &Fonts,
     keys: &mut Keys,
     cx: &mut Context<Dirigent>,
 ) -> AnyElement {
+    let blobs = &this.blobs;
     match item {
         Item::User { text, images, .. } => user_bubble(text, images, blobs, ix, t, bubble, idle, fonts, keys, cx).into_any(),
-        Item::Work(w) => work_block(w, ix, false, None, t, bubble, blobs, now, fonts, keys, cx).into_any(),
+        Item::Work(w) => work_block(w, ix, false, None, t, bubble, this, fonts, keys, cx).into_any(),
         Item::Assistant(text) => reply_block(text, ix, t, blobs, fonts, keys, cx).into_any(),
         Item::Error(text) => div()
             .w_full()
@@ -1522,14 +1529,16 @@ fn render_timeline_item(
             .into_any(),
         Item::Compaction { summary } => compaction_block(summary, ix, t, fonts, keys, cx),
         Item::Notice(text) => notice_line(keys.plain(text.clone())),
-        Item::Child { thread_id, text } => child_line(format!("child/{ix}"), &t.host, thread_id, text, cx),
+        Item::Child { thread_id, text } => child_line(format!("child/{ix}"), &t.host, thread_id, text, this, cx),
     }
 }
 
-fn child_line(id: String, host: &str, thread_id: &str, text: &str, cx: &mut Context<Dirigent>) -> AnyElement {
+fn child_line(id: String, host: &str, thread_id: &str, text: &str, this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
     let target = link_menu::Target::Thread(thread_id.to_owned());
+    let id = ElementId::Name(id.into());
+    let menu_open = matches!(&this.menu, Some(Menu::LinkActions { line, .. }) if line.as_ref() == Some(&id));
     div()
-        .id(ElementId::Name(id.into()))
+        .id(id.clone())
         .w_full()
         .py_1()
         .flex()
@@ -1537,7 +1546,7 @@ fn child_line(id: String, host: &str, thread_id: &str, text: &str, cx: &mut Cont
         .items_center()
         .gap_1p5()
         .text_size(text::sm())
-        .text_color(rgba(theme::t().fg_2))
+        .text_color(rgba(if menu_open { theme::t().fg } else { theme::t().fg_2 }))
         .cursor_pointer()
         .hover(|d| d.text_color(rgba(theme::t().fg)))
         .on_hover(load_when_hovered(host, thread_id, cx))
@@ -1546,7 +1555,7 @@ fn child_line(id: String, host: &str, thread_id: &str, text: &str, cx: &mut Cont
             MouseButton::Right,
             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 window.prevent_default();
-                this.show_link_menu(target.clone(), ev.position, cx);
+                this.show_link_menu(target.clone(), ev.position, Some(id.clone()), cx);
             }),
         )
         .child(icon("corner-down-right", theme::t().fg_2).size(u(12.)))
@@ -1778,8 +1787,7 @@ fn work_block(
     busy: Option<String>,
     t: &OpenThread,
     bubble: u32,
-    blobs: &Blobs,
-    now: i64,
+    this: &Dirigent,
     fonts: &Fonts,
     keys: &mut Keys,
     cx: &mut Context<Dirigent>,
@@ -1790,7 +1798,7 @@ fn work_block(
         .enumerate()
         .filter_map(|(six, s)| match s {
             Step::Steer { text, images, pending: None } => {
-                Some(steer_bubble(text, images, (key, six), None, bubble, blobs, fonts, keys, cx))
+                Some(steer_bubble(text, images, (key, six), None, bubble, &this.blobs, fonts, keys, cx))
             }
             _ => None,
         })
@@ -1800,11 +1808,11 @@ fn work_block(
         .iter()
         .enumerate()
         .filter_map(|(i, s)| match s {
-            Step::Child { thread_id, text } => Some(child_line(format!("child/{key}/{i}"), &t.host, thread_id, text, cx)),
+            Step::Child { thread_id, text } => Some(child_line(format!("child/{key}/{i}"), &t.host, thread_id, text, this, cx)),
             _ => None,
         })
         .collect();
-    div().w_full().flex().flex_col().children(taken).child(work_line(w, key, live, busy, t, now, cx)).children(children)
+    div().w_full().flex().flex_col().children(taken).child(work_line(w, key, live, busy, t, this.clock, cx)).children(children)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2015,7 +2023,7 @@ pub fn render_step(this: &mut Dirigent, work: &Work, live: bool, six: usize, cx:
             render_tool(call, (key, six), run_began, t, blobs, this.clock, keys, cx)
         }
         Step::Steer { text, pending, .. } => steer_row((key, six), text, pending.as_ref(), keys, cx).into_any(),
-        Step::Child { thread_id, text } => child_line(format!("log-child/{key}/{six}"), &t.host, thread_id, text, cx),
+        Step::Child { thread_id, text } => child_line(format!("log-child/{key}/{six}"), &t.host, thread_id, text, this, cx),
         Step::CacheMiss(text) => div()
             .h(u(ROW_H))
             .flex()

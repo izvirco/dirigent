@@ -2,7 +2,7 @@ use crate::app::{Dirigent, Menu};
 use crate::menu::{self, Side};
 use crate::select::LinkMenu;
 use crate::theme::{self, text, u};
-use gpui::{AnyElement, ClipboardItem, Context, Pixels, Point, Window, div, prelude::*, rgba};
+use gpui::{AnyElement, ClipboardItem, Context, ElementId, Pixels, Point, Window, div, prelude::*, rgba};
 
 /// What a link points to, in the form the clipboard gets.
 #[derive(Clone, PartialEq, Debug)]
@@ -83,7 +83,7 @@ pub fn copy(id: &'static str, label: &'static str, text: String, cx: &mut Contex
 }
 
 pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
-    let Some(Menu::LinkActions { target, at }) = &this.menu else { return None };
+    let Some(Menu::LinkActions { target, at, .. }) = &this.menu else { return None };
     let shown = div()
         .px_2()
         .h(u(menu::ROW_H))
@@ -98,15 +98,15 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement>
 }
 
 impl Dirigent {
-    pub fn show_link_menu(&mut self, target: Target, at: Point<Pixels>, cx: &mut Context<Self>) {
-        self.menu = Some(Menu::LinkActions { target, at });
+    pub fn show_link_menu(&mut self, target: Target, at: Point<Pixels>, line: Option<ElementId>, cx: &mut Context<Self>) {
+        self.menu = Some(Menu::LinkActions { target, at, line });
         cx.notify();
     }
 
     pub fn on_link_menu(&mut self, link: &LinkMenu, _: &mut Window, cx: &mut Context<Self>) {
         let cwd = self.open().and_then(|t| self.summary(&t.host, &t.id)).map(|s| s.cwd.as_str());
         if let Some(target) = Target::of(&link.url, cwd) {
-            self.show_link_menu(target, link.at, cx);
+            self.show_link_menu(target, link.at, None, cx);
         }
     }
 }

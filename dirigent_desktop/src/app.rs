@@ -470,7 +470,7 @@ pub enum Menu {
     Update,
     Toasts,
     ThreadActions { host: String, id: String, at: ThreadAt, pointer: Point<Pixels> },
-    LinkActions { target: link_menu::Target, at: Point<Pixels> },
+    LinkActions { target: link_menu::Target, at: Point<Pixels>, line: Option<ElementId> },
 }
 
 #[derive(Clone)]
@@ -3338,6 +3338,15 @@ impl Dirigent {
         }
         self.menu = Some(Menu::ThreadActions { host: host.to_owned(), id: id.to_owned(), at, pointer });
         cx.notify();
+    }
+
+    pub fn thread_menu_open(&self, host: &str, id: &str, at: ThreadAt) -> bool {
+        match &self.menu {
+            Some(Menu::ThreadActions { host: h, id: i, at: a, .. } | Menu::ConfirmArchive { host: h, id: i, at: a }) => {
+                h == host && i == id && *a == at
+            }
+            _ => false,
+        }
     }
 
     pub fn retitling(&self, host: &str, thread_id: &str) -> bool {

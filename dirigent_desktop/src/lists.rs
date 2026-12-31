@@ -259,6 +259,7 @@ fn project_entry(g: &Group, dragged: bool, this: &Dirigent, window: &Window, cx:
     };
     let entity = cx.weak_entity();
     let row = entry_row(format!("proj/{key}"), &key, cx)
+        .when(open, |d| d.bg(rgba(theme::t().hover)))
         .when(dragged, |d| d.opacity(0.))
         .on_drag(DragProject { key: key.clone(), sidebar: false }, move |drag, _, _, cx| {
             let drag = drag.clone();
@@ -582,6 +583,7 @@ fn thread_row(host: &str, t: &ThreadSummary, cols: Columns, now: i64, this: &Dir
             this.set_archived(&h2, &id2, !archived, ThreadAt::List, cx)
         })
         .relative()
+        .when(archive_confirm.is_some(), |d| d.bg(rgba(theme::t().hover)))
         .children(archive_confirm)
         .into_any_element()
     } else {
@@ -601,6 +603,7 @@ fn thread_row(host: &str, t: &ThreadSummary, cols: Columns, now: i64, this: &Dir
         .border_b_1()
         .border_color(rgba(theme::t().line_soft))
         .cursor_pointer()
+        .when(this.thread_menu_open(host, &t.id, ThreadAt::List), |d| d.bg(rgba(theme::t().raised)))
         .hover(|d| d.bg(rgba(theme::t().raised)))
         .on_mouse_down(MouseButton::Left, open_when_pressed(host, &t.id, cx))
         .on_hover(load_when_hovered(host, &t.id, cx))
