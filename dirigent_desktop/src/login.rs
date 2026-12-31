@@ -260,7 +260,7 @@ fn step(s: &LoginStep, open: bool, this: &Dirigent, cx: &mut Context<Dirigent>) 
                 .flex_row()
                 .gap_2()
                 .items_center()
-                .child(field(this.shown_host.answer.clone()).flex_1().h(u(ACTION_H)).py_0().flex().items_center())
+                .child(field(this.shown_host.answer.clone()).flex_1().h(u(ACTION_H)))
                 .child(action("auth-answer".into(), "Continue", None).on_click(cx.listener(|this, _, _, cx| this.answer_login(cx))));
             theme::stack().gap_1p5().child(question).child(answer).into_any()
         }

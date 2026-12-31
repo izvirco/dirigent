@@ -307,6 +307,7 @@ mod tests {
             parent_id: parent.map(str::to_owned),
             parent_service: None,
             snoozed: false,
+            snoozed_until: None,
             pinned: false,
             seen_at: None,
             pinned_entries: vec![],

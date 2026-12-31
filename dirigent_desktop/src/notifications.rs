@@ -154,7 +154,7 @@ impl Dirigent {
             self.show_thread(&host, &id, cx);
         }
         match action {
-            Some(Action::Snooze) => self.set_snoozed(&host, &id, true, cx),
+            Some(Action::Snooze) => self.snooze(&host, &id, None, cx),
             Some(Action::Pin) => self.set_pinned(&host, &id, true, cx),
             Some(Action::Archive) => {
                 self.menu_dismissed = false;

@@ -259,7 +259,7 @@ impl Tool for Dirigent {
                         let snoozed = p.snoozed.unwrap_or(true);
                         (
                             if snoozed { "Snoozed" } else { "Woke" },
-                            Box::new(move |id| ClientMessage::SnoozeThread { id, thread_id, snoozed }),
+                            Box::new(move |id| ClientMessage::SnoozeThread { id, thread_id, snoozed, until: None }),
                         )
                     }
                     "pin" => {

@@ -35,6 +35,7 @@ pub struct Config {
     pub fonts: FontConfig,
     pub background: BackgroundConfig,
     pub notifications: NotificationsConfig,
+    pub snooze: SnoozeConfig,
     pub title: TitleGen,
     pub tools: ToolsConfig,
     pub compaction: CompactionConfig,
@@ -77,6 +78,18 @@ impl NotificationsConfig {
         if !kinds.remove(&kind) {
             kinds.insert(kind);
         }
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SnoozeConfig {
+    pub timers: Vec<String>,
+}
+
+impl Default for SnoozeConfig {
+    fn default() -> Self {
+        Self { timers: ["1 hour", "6 hours", "1 day"].map(String::from).into() }
     }
 }
 
@@ -157,6 +170,7 @@ impl Default for Config {
             fonts: FontConfig::default(),
             background: BackgroundConfig::default(),
             notifications: NotificationsConfig::default(),
+            snooze: SnoozeConfig::default(),
             title: TitleGen { model: "claude-haiku-5-5".into(), reasoning: "low".into(), prompt: DEFAULT_TITLE_PROMPT.into() },
             tools: ToolsConfig::default(),
             compaction: CompactionConfig::default(),
@@ -371,6 +385,9 @@ mod tests {
             all.filter(|(channel, kind)| c.notifications.has(*channel, *kind)).collect::<Vec<_>>()
         };
         assert_eq!(on(&c), [(Channel::Icon, Kind::Question)]);
+        assert_eq!(c.snooze.timers, ["1 hour", "6 hours", "1 day"]);
+        let c: Config = toml::from_str("[snooze]\ntimers = [\"tomorrow 9:00\"]\n").unwrap();
+        assert_eq!(c.snooze.timers, ["tomorrow 9:00"]);
         let mut c: Config = toml::from_str("[notifications]\nicon = []\nsystem = [\"question\", \"finished\"]\n").unwrap();
         assert_eq!(on(&c), [(Channel::System, Kind::Question), (Channel::System, Kind::Finished)]);
         c.notifications.toggle(Channel::System, Kind::Question);

@@ -312,6 +312,7 @@ mod tests {
             parent_id: None,
             parent_service: None,
             snoozed: false,
+            snoozed_until: None,
             pinned: false,
             seen_at: None,
             pinned_entries: vec![],

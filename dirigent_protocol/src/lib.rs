@@ -329,11 +329,14 @@ pub enum ClientMessage {
         model: String,
         reasoning: String,
     },
-    /// Snooze: out of the sidebar until the thread's next run (or until woken by hand).
+    /// Snooze: out of the sidebar until the thread's next run, until woken by hand, or until
+    /// `until` (Unix millis), when the host wakes it, unread.
     SnoozeThread {
         id: u64,
         thread_id: String,
         snoozed: bool,
+        #[serde(default)]
+        until: Option<i64>,
     },
     /// Keep the thread on top of its status group in every client's lists.
     PinThread {
@@ -1122,6 +1125,9 @@ pub struct ThreadSummary {
     /// Snoozed and not run since (see `ClientMessage::SnoozeThread`).
     #[serde(default)]
     pub snoozed: bool,
+    /// Unix millis its snooze ends by itself, while snoozed with a timer.
+    #[serde(default)]
+    pub snoozed_until: Option<i64>,
     /// On top of its status group in the lists (`ClientMessage::PinThread`).
     #[serde(default)]
     pub pinned: bool,
@@ -1302,7 +1308,7 @@ mod tests {
             }),
         });
         roundtrip(ClientMessage::ListHosts { id: 20 });
-        roundtrip(ClientMessage::SnoozeThread { id: 17, thread_id: "t".into(), snoozed: true });
+        roundtrip(ClientMessage::SnoozeThread { id: 17, thread_id: "t".into(), snoozed: true, until: Some(9) });
         roundtrip(ClientMessage::RenameThread { id: 24, thread_id: "t".into(), name: "Fix it".into() });
         roundtrip(ClientMessage::RetitleThread { id: 25, thread_id: "t".into(), model: "a/c".into(), reasoning: "low".into() });
         roundtrip(ClientMessage::PinThread { id: 21, thread_id: "t".into(), pinned: true });
@@ -1429,7 +1435,9 @@ mod tests {
         assert_eq!(c, ClientMessage::CancelQueued { id: 1, thread_id: "t".into(), text: "x".into(), queued_id: None });
         let q: Event = serde_json::from_value(json!({"type":"queue","steering":["s"],"follow_up":[]})).unwrap();
         assert_eq!(q, Event::Queue { steering: vec!["s".into()], follow_up: vec![], ids: vec![] });
-        assert!(!t.snoozed);
+        assert_eq!((t.snoozed, t.snoozed_until), (false, None));
+        let z: ClientMessage = serde_json::from_value(json!({"type":"snooze_thread","id":1,"thread_id":"t","snoozed":true})).unwrap();
+        assert_eq!(z, ClientMessage::SnoozeThread { id: 1, thread_id: "t".into(), snoozed: true, until: None });
         assert_eq!((t.parent_id, t.parent_service), (None, None));
         assert_eq!(t.prompted_at, None);
         assert_eq!((t.jobs, t.free_jobs, t.awaits_remote), (0, 0, false));
@@ -1466,6 +1474,7 @@ mod tests {
             parent_id: Some("t0".into()),
             parent_service: Some("5f0c".into()),
             snoozed: true,
+            snoozed_until: Some(9),
             pinned: true,
             seen_at: Some(2),
             pinned_entries: vec!["e1".into()],

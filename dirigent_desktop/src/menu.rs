@@ -85,6 +85,11 @@ impl Nav {
         }
     }
 
+    pub fn begin_list_pass(cx: &mut App) {
+        let nav = cx.default_global::<Nav>();
+        nav.forget_stops_of(nav.rendering);
+    }
+
     pub fn restart(cx: &mut App) {
         let nav = cx.default_global::<Nav>();
         nav.cursor = None;

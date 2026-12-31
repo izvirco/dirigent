@@ -36,6 +36,7 @@ mod screen;
 mod select;
 mod settings;
 mod sidebar;
+mod snooze;
 mod theme;
 mod thread;
 mod titlebar;

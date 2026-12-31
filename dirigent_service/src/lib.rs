@@ -250,6 +250,18 @@ impl Service {
         self.push_threads_soon();
     }
 
+    fn wake_due_threads(&self) {
+        let woke = self.storage.lock().unwrap().wake_due_as_unread(now());
+        match woke {
+            Ok(0) => {}
+            Ok(n) => {
+                info!("snoozed threads whose timer ended: {n}");
+                self.push_threads_soon();
+            }
+            Err(e) => error!("wake snoozed threads: {e:#}"),
+        }
+    }
+
     fn push_projects(&self) {
         match self.storage.lock().unwrap().list_projects() {
             Ok(projects) => self.push(ServerMessage::Projects { reply_to: None, projects }),
@@ -709,8 +721,11 @@ impl Service {
                 self.push_threads();
                 ServerMessage::Ok { reply_to: id }
             }
-            ClientMessage::SnoozeThread { id, thread_id, snoozed } => {
-                self.storage.lock().unwrap().set_snoozed(&thread_id, snoozed)?;
+            ClientMessage::SnoozeThread { id, thread_id, snoozed, until } => {
+                {
+                    let storage = self.storage.lock().unwrap();
+                    if snoozed { storage.snooze(&thread_id, until)? } else { storage.wake(&thread_id)? }
+                }
                 self.push_threads();
                 ServerMessage::Ok { reply_to: id }
             }
@@ -1500,6 +1515,7 @@ pub async fn run(port: u16, run_as: RunAs) -> Result<()> {
                 if let Err(e) = tokio::task::spawn_blocking(move || sweeper.sweep_workspaces()).await {
                     error!("sweep workspaces: {e}");
                 }
+                svc.wake_due_threads();
                 n += 1;
                 if n.is_multiple_of(6) {
                     for id in svc.unload_idle(IDLE_UNLOAD) {
