@@ -5,6 +5,7 @@
 - Table columns in messages are as wide as their text, not all the same width ([#332])
 - An open Workpool shows its header above its threads too, not only below ([#331])
 - On Android, hold a finger on text to select it, then copy, cut or paste ([#323])
+- Attach images with a button next to Send; on Android, hold a finger on the composer ([#324])
 - Fixed: a thread or project lost its highlight when its menu opened ([#335])
 
 [#327]: https://forge.sebba.dev/izvir/dirigent/changes/327
@@ -13,6 +14,7 @@
 [#331]: https://forge.sebba.dev/izvir/dirigent/changes/331
 [#335]: https://forge.sebba.dev/izvir/dirigent/changes/335
 [#323]: https://forge.sebba.dev/izvir/dirigent/changes/323
+[#324]: https://forge.sebba.dev/izvir/dirigent/changes/324
 
 ## 0.0.13
 

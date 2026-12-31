@@ -12,7 +12,10 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
-actions!(input, [Backspace, Delete, BackspaceWord, DeleteWord, SelectAll, Paste, Cut, Copy, Undo, Redo, Newline, Submit, SubmitQueued]);
+actions!(
+    input,
+    [Backspace, Delete, BackspaceWord, DeleteWord, SelectAll, Paste, Cut, Copy, Undo, Redo, Newline, Submit, SubmitQueued, PickImages]
+);
 
 #[derive(Clone, PartialEq, gpui::Action)]
 #[action(namespace = input, no_json)]
@@ -38,6 +41,7 @@ pub const KEY_CONTEXT: &str = "Input";
 const MAX_HEIGHT_FRACTION: f32 = 0.7;
 const COMPOSER_CHROME: f32 = 90.;
 const BAR_GUTTER: f32 = 12.;
+const LONG_PRESS_REACH: f32 = 12.;
 const CURSOR_WIDTH: Pixels = px(2.);
 const MASK: char = '\u{2022}';
 const UNDO_GROUP: Duration = Duration::from_secs(1);
@@ -98,6 +102,7 @@ pub struct TextInput {
     placeholder: SharedString,
     single_line: bool,
     secret: bool,
+    takes_images: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -255,6 +260,7 @@ impl TextInput {
             placeholder: placeholder.into(),
             single_line,
             secret: false,
+            takes_images: false,
             selected_range: 0..0,
             selection_reversed: false,
             marked_range: None,
@@ -269,6 +275,10 @@ impl TextInput {
             redo: vec![],
             last_edit: None,
         }
+    }
+
+    pub fn taking_images(self) -> Self {
+        Self { takes_images: true, ..self }
     }
 
     pub fn text(&self) -> &str {
@@ -480,7 +490,7 @@ impl TextInput {
                 _ => 0..self.content.len(),
             }
         };
-        self.start_drag(anchor, event.position, window, cx);
+        self.start_drag(Drag { anchor, grip: Point::default() }, event.position, window, cx);
         // Android's Back closes the on-screen keyboard and leaves the focus here.
         window.request_virtual_keyboard();
     }
@@ -491,17 +501,20 @@ impl TextInput {
         }
     }
 
-    fn start_drag(&mut self, anchor: Range<usize>, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
-        self.dragging = Some(Drag { anchor, grip: Point::default() });
+    fn start_drag(&mut self, drag: Drag, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
+        self.dragging = Some(drag);
         self.menu_at = None;
         self.drag(position, window, cx);
     }
 
     fn on_long_press(&mut self, position: Point<Pixels>, window: &Window, cx: &mut Context<Self>) {
-        let idx = self.index_for_mouse_position(position);
-        let char_at = self.last_layout.as_ref().zip(self.last_bounds).and_then(|(l, b)| l.char_at(position - self.text_origin(&b)));
+        let Some((layout, bounds)) = self.last_layout.as_ref().zip(self.last_bounds) else { return };
+        let mid_line = point(px(0.), layout.line_height / 2.);
+        let nearest = position.clamp(&(bounds.origin + mid_line), &(bounds.bottom_right() - mid_line));
+        let idx = self.index_for_mouse_position(nearest);
+        let char_at = layout.char_at(nearest - self.text_origin(&bounds));
         let word = char_at.map(|i| word_at(&self.content, self.text_offset(i))).filter(|w| !self.content[w.clone()].trim().is_empty());
-        self.start_drag(word.unwrap_or(idx..idx), position, window, cx);
+        self.start_drag(Drag { anchor: word.unwrap_or(idx..idx), grip: position - nearest }, position, window, cx);
     }
 
     fn pressed_elsewhere(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -547,6 +560,9 @@ impl TextInput {
         if self.selected_range != (0..self.content.len()) {
             items.push(("Select all", Box::new(SelectAll)));
         }
+        if self.takes_images {
+            items.push(("Attach image", Box::new(PickImages)));
+        }
         items
     }
 
@@ -584,6 +600,12 @@ impl TextInput {
         } else if let Some(ClipboardEntry::Image(image)) = item.entries.into_iter().find(|e| matches!(e, ClipboardEntry::Image(_))) {
             cx.emit(ImagePasted(image));
         }
+    }
+
+    fn pick_images(&mut self, _: &PickImages, _: &mut Window, cx: &mut Context<Self>) {
+        self.menu_at = None;
+        cx.notify();
+        cx.emit(PickImages);
     }
 
     pub fn insert(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -746,6 +768,7 @@ fn word_boundary<'a>(graphemes: impl Iterator<Item = (usize, &'a str)>, from: us
 impl EventEmitter<Submitted> for TextInput {}
 impl EventEmitter<Arrow> for TextInput {}
 impl EventEmitter<ImagePasted> for TextInput {}
+impl EventEmitter<PickImages> for TextInput {}
 impl EventEmitter<UserEdited> for TextInput {}
 
 impl EntityInputHandler for TextInput {
@@ -881,6 +904,7 @@ struct TextElement {
 
 struct Prepaint {
     hitbox: Hitbox,
+    reach: Hitbox,
     layout: Layout,
     cursor: Option<Bounds<Pixels>>,
     selection: Vec<select::Row>,
@@ -982,6 +1006,7 @@ impl Element for TextElement {
         let lh = layout.line_height;
         let width = layout.lines.iter().map(|l| l.width()).fold(px(0.), Pixels::max) + CURSOR_WIDTH;
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let reach = window.insert_hitbox(bounds.dilate(u(LONG_PRESS_REACH)), HitboxBehavior::Normal);
         let scroll = self.input.update(cx, |input, _| {
             input.menu_at.take_if(|(text, at)| *text != input.content || *at != input.selected_range);
             let max = point((width - bounds.size.width).max(px(0.)), (layout.height() - bounds.size.height).max(px(0.)));
@@ -1020,7 +1045,7 @@ impl Element for TextElement {
         if theme::TOUCH && input.focus_handle.is_focused(window) {
             self.touch_controls(&layout, &selection, o, bounds, window, cx);
         }
-        Prepaint { hitbox, layout, cursor, selection, scroll }
+        Prepaint { hitbox, reach, layout, cursor, selection, scroll }
     }
 
     fn paint(
@@ -1041,7 +1066,7 @@ impl Element for TextElement {
                 input.update(cx, |input, cx| input.drag(ev.position, window, cx));
             }
         });
-        let (input, hitbox) = (self.input.clone(), prepaint.hitbox.clone());
+        let (input, reach) = (self.input.clone(), prepaint.reach.clone());
         window.on_mouse_event(move |ev: &LongPressEvent, phase, window, cx| {
             if !phase.bubble() {
                 return;
@@ -1049,7 +1074,7 @@ impl Element for TextElement {
             input.update(cx, |input, cx| {
                 if ev.phase != TouchPhase::Started {
                     input.on_touch(ev.phase, ev.position, window, cx);
-                } else if hitbox.is_hovered(window) {
+                } else if reach.is_hovered(window) {
                     input.on_long_press(ev.start_position, window, cx);
                     window.prevent_default();
                 } else {
@@ -1136,6 +1161,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::move_cursor))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::paste))
+            .on_action(cx.listener(Self::pick_images))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::undo))
