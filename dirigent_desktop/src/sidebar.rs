@@ -292,7 +292,8 @@ fn update_button(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyEleme
         menu::popup(Side::Above, items, cx)
     });
     let icon = if armed { "hourglass" } else { "circle-arrow-down" };
-    let button = theme::tinted_icon_button("update", icon, theme::t().accent_ink, cx, |this, cx| this.toggle_menu(Menu::Update, cx));
+    let button = theme::tinted_icon_button("update", icon, theme::t().accent_ink, cx, |this, cx| this.toggle_menu(Menu::Update, cx))
+        .when(menu.is_some(), |d| d.bg(rgba(theme::t().hover)));
     Some(button.children(menu).into_any_element())
 }
 
@@ -328,7 +329,7 @@ fn proxy_update_button(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<An
     Some(button.tooltip(theme::tooltip(tip)).into_any_element())
 }
 
-fn row(id: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
+fn row(id: impl Into<SharedString>, lit: bool) -> Stateful<Div> {
     div()
         .id(gpui::ElementId::Name(id.into()))
         .group("row")
@@ -340,7 +341,7 @@ fn row(id: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
         .pl_2()
         .rounded_md()
         .cursor_pointer()
-        .when(selected, |d| d.bg(rgba(theme::t().hover)))
+        .when(lit, |d| d.bg(rgba(theme::t().hover)))
         .hover(|d| d.bg(rgba(theme::t().hover)))
 }
 
@@ -523,7 +524,7 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
         .py(u(CARD_PAD_Y))
         .rounded_md()
         .cursor_pointer()
-        .when(selected, |d| d.bg(rgba(theme::t().hover)))
+        .when(selected || this.thread_menu_open(host, &t.id, ThreadAt::Sidebar), |d| d.bg(rgba(theme::t().hover)))
         .hover(|d| d.bg(rgba(theme::t().hover)))
         .on_mouse_down(MouseButton::Left, open_when_pressed(host, &t.id, cx))
         .on_mouse_down(
@@ -660,7 +661,7 @@ fn pinned_thread_row(host: &str, t: &ThreadSummary, this: &Dirigent, cx: &mut Co
     div()
         .px(u(LIST_PAD))
         .child(
-            row(SharedString::from(format!("pt/{h}/{id}")), selected)
+            row(SharedString::from(format!("pt/{h}/{id}")), selected || this.thread_menu_open(host, &t.id, ThreadAt::Sidebar))
                 .on_mouse_down(MouseButton::Left, open_when_pressed(host, &t.id, cx))
                 .pr_2()
                 .on_hover(load_when_hovered(host, &t.id, cx))
