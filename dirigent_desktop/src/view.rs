@@ -517,7 +517,7 @@ pub fn split_refs(text: &str) -> (&str, Refs<'_>) {
                 let files = of(Kind::File).map(|(_, n, path)| (*n, *path)).collect();
                 return (&text[..at], Refs { images, files });
             }
-            _ if para.lines().all(|l| l.starts_with("[Image") || l.starts_with("[File omitted")) => end = at,
+            _ if para.lines().all(|l| l.starts_with("[Image")) => end = at,
             _ => break,
         }
     }

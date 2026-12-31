@@ -404,7 +404,7 @@ mod tests {
     use crate::session::Prompt;
     use crate::testing::{Does, Script, Step, call, line, prompt, session, session_with, text};
     use dirigent_protocol::transcript::{Entry, Notice};
-    use dirigent_protocol::{AttachedFile, Attachment, Notify, PromptMode};
+    use dirigent_protocol::{Attachment, Notify, PromptMode};
     use serde_json::json;
 
     fn bash(id: &str, command: &str) -> Block {
@@ -494,9 +494,8 @@ mod tests {
         let (host, session) = session(dir.path(), script);
         session.prompt(prompt("go")).await.unwrap();
         host.until(|outs| outs.iter().any(|o| matches!(o, Out::Event(Event::ToolStart { .. })))).await;
-        let image = Attachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1), file: None };
-        let file = Attachment { n: Some(2), file: Some(AttachedFile::Named("a.txt".into())), ..image.clone() };
-        let edit = Prompt { mode: Some(PromptMode::FollowUp), images: vec![image.clone(), file], ..prompt("see [image-1]") };
+        let image = Attachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1), path: None };
+        let edit = Prompt { mode: Some(PromptMode::FollowUp), images: vec![image.clone()], ..prompt("see [image-1]") };
         session.prompt(edit).await.unwrap();
         for (mode, text) in [
             (PromptMode::FollowUp, "drop"),
@@ -521,10 +520,7 @@ mod tests {
         );
         let [_, twin_steer, image_follow_up, drop, steer, twin_follow_up] = ids.try_into().unwrap();
 
-        let (text_back, images_back) = session.take_queued(&image_follow_up).unwrap();
-        assert_eq!((text_back.as_str(), &images_back[0]), ("see [image-1]", &image));
-        let Some(AttachedFile::Saved(path)) = &images_back[1].file else { panic!("{images_back:?}") };
-        assert_eq!((std::fs::read(path).unwrap(), images_back[1].data.as_str()), (vec![0; 3], ""));
+        assert_eq!(session.take_queued(&image_follow_up), Some(("see [image-1]".into(), vec![image])));
         assert_eq!(session.take_queued(&image_follow_up), None);
         assert!(session.take_queued(&drop).is_some());
         assert!(session.cancel_queued("by text"));

@@ -1,6 +1,6 @@
 use crate::add_project;
 use crate::ambient::{self, Pattern, Reach};
-use crate::attachments::{self, Attached, Attachment};
+use crate::attachments::{Attachment, Content};
 use crate::cache::Cache;
 use crate::drafts::{self, DraftThread, Options};
 use crate::hosts_tab;
@@ -17,6 +17,7 @@ use crate::proxy;
 use crate::select::{Doc, OpenAppLink, Selection};
 use crate::theme::{self, Status, text, u};
 use crate::transcripts::{self, ENTRIES_AT_ONCE, Transcript, known_already, timeline_of};
+use crate::uploads::{HeldSend, Upload};
 use crate::view::{self, Echo, Item, Streaming, Timeline};
 use crate::viewer::Viewer;
 use crate::{account, leaderboard, lists, menu, onboarding, ruler, sidebar, snooze, thread, titlebar, usage};
@@ -584,7 +585,9 @@ pub struct Dirigent {
     pub mcp: mcp::State,
     titling: HashMap<(String, String), Instant>,
     retitles: HashMap<u64, (String, String)>,
-    attachments: Vec<Attachment>,
+    pub(crate) attachments: Vec<Attachment>,
+    pub(crate) uploads: HashMap<uuid::Uuid, Upload>,
+    pub(crate) held_send: Option<HeldSend>,
     fitting: usize,
     room: Pixels,
     pub viewer: Option<Entity<Viewer>>,
@@ -672,7 +675,9 @@ impl Dirigent {
         cx.subscribe(&composer, |this, _, p: &ImagePasted, cx| this.attach(p.0.clone(), cx)).detach();
         cx.subscribe(&composer, |this, _, _: &input::PickImages, cx| this.pick_files(cx)).detach();
         cx.subscribe(&composer, |this, _, _: &input::UserEdited, cx| {
+            this.held_send = None;
             this.save_draft(cx);
+            this.sync_uploads(cx);
             this.prepare_thread(cx);
         })
         .detach();
@@ -787,6 +792,8 @@ impl Dirigent {
             titling: HashMap::new(),
             retitles: HashMap::new(),
             attachments: vec![],
+            uploads: HashMap::new(),
+            held_send: None,
             fitting: 0,
             room: px(0.),
             thread_to_come: None,
@@ -1318,11 +1325,12 @@ impl Dirigent {
             cx.notify();
         }
         match msg {
-            ServerMessage::Hello { service_id, .. } => {
+            ServerMessage::Hello { service_id, wire, .. } => {
                 if let Some(h) = self.host_mut(&host) {
                     h.service_id = Some(service_id).filter(|id| !id.is_empty());
                 }
                 self.upload_usage(&host);
+                self.host_takes_uploads(&host, wire.is_some_and(|wire| wire.uploads), cx);
             }
             ServerMessage::Ok { reply_to } => {
                 self.prompts.remove(&reply_to);
@@ -1332,7 +1340,7 @@ impl Dirigent {
                     || self.on_host_update_reply(&host, reply_to, Ok(()), cx);
             }
             ServerMessage::Unqueued { thread_id, text, images, .. } => {
-                let images = images.into_iter().enumerate().filter_map(|(i, sent)| Attachment::from_wire(sent, i));
+                let images = images.into_iter().enumerate().filter_map(|(i, sent)| Attachment::from_wire(sent, i, &host));
                 self.give_back((&host, &thread_id), (text, images.collect()), cx);
                 if composer_key(&self.pane) == Some((&host, &thread_id)) {
                     self.focus_composer(cx);
@@ -1790,6 +1798,12 @@ impl Dirigent {
         let (from, to) = (composer_key(&self.pane), composer_key(&pane));
         let (leaving, entering) = (from != to && from.is_some(), from != to && to.is_some());
         if leaving {
+            if self.open().is_some_and(|t| t.editing.is_some()) {
+                self.drop_attachments();
+            }
+            if self.held_send.take().is_some() {
+                self.toast("Not sent yet: its files are still uploading", cx);
+            }
             self.save_draft(cx);
             self.list_drafts();
         } else {
@@ -2283,6 +2297,10 @@ impl Dirigent {
         if leaving_saves_it {
             self.leave_pane(cx);
         }
+        let gone = self.cache.lock().unwrap().draft(drafts::NO_HOST, id);
+        for a in gone.into_iter().flat_map(|(_, attachments)| attachments) {
+            self.uploads.remove(&a.id);
+        }
         let _ = self.cache.lock().unwrap().remove_draft(drafts::NO_HOST, id);
         self.drafts.retain(|d| d.id != id);
         self.menu = None;
@@ -2363,6 +2381,7 @@ impl Dirigent {
         }
         self.hold_effort();
         self.save_draft(cx);
+        self.sync_uploads(cx);
         self.menu = None;
         self.refresh_draft_vcs();
         self.focus_composer(cx);
@@ -3287,6 +3306,7 @@ impl Dirigent {
             self.net.remove(&name);
             self.hosts.retain(|h| h.name != name);
             self.blobs.disconnected(&name);
+            self.host_removed(&name);
             self.vcs_asked.retain(|(h, _)| *h != name);
             if self.open().is_some_and(|t| t.host == name) {
                 self.set_pane(Pane::Inbox, cx);
@@ -3768,13 +3788,13 @@ impl Dirigent {
     }
 
     fn attach(&mut self, image: gpui::Image, cx: &mut Context<Self>) {
-        self.attach_each(vec![image], |image| Ok(Attached::image(image)), self.composer_at(), cx);
+        self.attach_each(vec![image], |image| Ok(Content::image(image)), self.composer_at(), cx);
     }
 
     fn attach_each<T: Send + 'static>(
         &mut self,
         sources: Vec<T>,
-        read: fn(T) -> anyhow::Result<Attached>,
+        read: fn(T) -> anyhow::Result<Content>,
         at: ComposerAt,
         cx: &mut Context<Self>,
     ) {
@@ -3793,28 +3813,19 @@ impl Dirigent {
         .detach();
     }
 
-    fn insert_attachment(&mut self, content: Attached, at: &ComposerAt, cx: &mut Context<Self>) {
+    fn insert_attachment(&mut self, content: Content, at: &ComposerAt, cx: &mut Context<Self>) {
         if self.composer_at() != *at {
             return;
         }
-        if self.too_big_with(content.bytes().len(), cx) {
-            return;
-        }
         let n = self.attachments.iter().map(|a| a.n).max().unwrap_or(0) + 1;
-        let attachment = Attachment { n, content };
+        let attachment = Attachment::new(n, content, None);
         let token = attachment.token();
+        if attachment.is_file() {
+            self.tell_if_files_are_refused(cx);
+        }
         self.attachments.push(attachment);
         self.update_composer(cx, |input, window, cx| input.insert(&format!("{token} "), window, cx));
         cx.notify();
-    }
-
-    fn too_big_with(&mut self, more: usize, cx: &mut Context<Self>) -> bool {
-        let attached: usize = self.attachments(cx).iter().map(|a| a.content.bytes().len()).sum();
-        let too_big = attached + more > attachments::MAX_BYTES;
-        if too_big {
-            self.toast(format!("Too big: a message takes {} MB of files", attachments::MAX_BYTES >> 20), cx);
-        }
-        too_big
     }
 
     fn update_composer(&self, cx: &mut Context<Self>, update: impl FnOnce(&mut TextInput, &mut Window, &mut Context<TextInput>)) {
@@ -3847,7 +3858,7 @@ impl Dirigent {
                         if this.composer_at() == at {
                             this.update_composer(cx, |input, window, cx| input.move_to(input.content().selection.end, window, cx));
                         }
-                        this.attach_each(paths, Attached::read, at, cx);
+                        this.attach_each(paths, Content::read, at, cx);
                     }
                     Ok(None) => {}
                     Err(e) => this.toast(format!("{e}"), cx),
@@ -3879,11 +3890,16 @@ impl Dirigent {
 
     pub fn remove_attachment(&mut self, n: u32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(i) = self.attachments.iter().position(|a| a.n == n) else { return };
-        let token = self.attachments.remove(i).token();
+        let removed = self.attachments.remove(i);
+        self.uploads.remove(&removed.id);
+        let token = removed.token();
+        let before = self.composer.read(cx).text().to_owned();
         self.composer.update(cx, |input, cx| {
             input.remove_all(&format!("{token} "), window, cx);
             input.remove_all(&token, window, cx);
         });
+        self.hold_changed_text(&before, cx);
+        self.sync_uploads(cx);
         self.save_draft(cx);
         self.focus_composer(cx);
         cx.notify();
@@ -3893,7 +3909,7 @@ impl Dirigent {
         composer_key(&self.pane).map(|(host, id)| (host.to_owned(), id.to_owned()))
     }
 
-    fn save_draft(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn save_draft(&mut self, cx: &mut Context<Self>) {
         let Some((host, id)) = composer_key(&self.pane) else { return };
         let (content, images) = match self.open().and_then(|t| t.editing.as_ref()) {
             Some(e) => (e.stash.clone(), &e.images),
@@ -4012,18 +4028,19 @@ impl Dirigent {
     fn load_composer(&mut self, cx: &mut Context<Self>) {
         let Some((host, id)) = composer_key(&self.pane) else { return };
         let (content, images) = self.cache.lock().unwrap().draft(host, id).unwrap_or_default();
-        self.attachments = images;
+        self.set_attachments(images);
         self.set_composer(content, cx);
     }
 
     fn set_composer(&self, content: input::Content, cx: &mut Context<Self>) {
-        let (window, composer) = (self.window, self.composer.clone());
+        let (window, composer, this) = (self.window, self.composer.clone(), cx.entity());
         cx.defer(move |cx| {
             window.update(cx, |_, window, cx| composer.update(cx, |input, cx| input.set_content(content, window, cx))).ok();
+            this.update(cx, |this, cx| this.sync_uploads(cx));
         });
     }
 
-    fn send(&mut self, queued: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn send(&mut self, queued: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu == Some(Menu::Send) {
             self.close_menu(cx);
         }
@@ -4032,7 +4049,7 @@ impl Dirigent {
             self.toast("Still attaching a file", cx);
             return;
         }
-        if text.is_empty() || self.too_big_with(0, cx) {
+        if text.is_empty() {
             return;
         }
         let images = self.attachments(cx);
@@ -4054,6 +4071,9 @@ impl Dirigent {
             if !self.connected(&target.host) {
                 return self.toast_offline_and_reconnect(&target.host, cx);
             }
+            if !self.uploaded_or_held(&target.host, &images, queued, cx) {
+                return;
+            }
             let workspace = self.draft_gets_workspace();
             let base = self.base.clone().filter(|_| workspace);
             let cwd = self.draft_vcs().map(|(_, path, _)| path.to_owned()).unwrap_or_default();
@@ -4061,7 +4081,7 @@ impl Dirigent {
                 text: text.clone(),
                 model: self.model.clone(),
                 effort: self.effort.clone(),
-                images: images.iter().map(Attachment::to_wire).collect(),
+                images: images.iter().map(|a| a.to_wire(&target.host)).collect(),
                 title: Some(self.config.title.clone()),
                 tools: Some(self.config.switches()),
             };
@@ -4129,6 +4149,9 @@ impl Dirigent {
                 return self.toast_offline_and_reconnect(&t.host.clone(), cx);
             }
             let (host, thread_id) = (t.host.clone(), t.id.clone());
+            if !self.uploaded_or_held(&host, &images, queued, cx) {
+                return;
+            }
             let mode = match (self.is_running(), queued) {
                 (false, _) => PromptMode::Prompt,
                 (true, false) => PromptMode::Steer,
@@ -4153,7 +4176,7 @@ impl Dirigent {
     }
 
     fn clear_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.attachments.clear();
+        self.drop_attachments();
         self.composer.update(cx, |input, cx| {
             input.take(window, cx);
         });
@@ -4178,7 +4201,7 @@ impl Dirigent {
                 mode,
                 model: self.model.clone(),
                 effort: self.effort.clone(),
-                images: images.iter().map(Attachment::to_wire).collect(),
+                images: images.iter().map(|a| a.to_wire(host)).collect(),
                 title,
                 tools: Some(self.config.switches()),
             },
@@ -4576,8 +4599,8 @@ impl Dirigent {
         let ns = if refs.images.is_empty() { input::image_numbers(body) } else { refs.images };
         let host = self.open()?.host.as_str();
         let available = ns.into_iter().zip(images).filter(|(_, id)| !self.blobs.unavailable(host, id));
-        let images = available.map(|(n, id)| Some(Attachment { n, content: Attached::Image(self.blobs.get(id)?.clone()) }));
-        let files = refs.files.into_iter().map(|(n, path)| Attachment { n, content: Attached::SavedFile { path: path.to_owned() } });
+        let images = available.map(|(n, id)| Some(Attachment::new(n, Content::Image(self.blobs.get(id)?.clone()), None)));
+        let files = refs.files.into_iter().map(|(n, path)| Attachment::saved_file(n, host, path));
         let attachments = images.chain(files.map(Some)).collect::<Option<_>>()?;
         Some((body.to_owned(), attachments))
     }
@@ -4594,7 +4617,7 @@ impl Dirigent {
             Some(e) => (e.stash.clone(), e.images.clone()),
             None => (self.composer.read(cx).content(), self.attachments.clone()),
         };
-        self.attachments = images;
+        self.set_attachments(images);
         let Pane::Thread(t) = &mut self.pane else { return };
         t.editing = Some(Editing { entry_id, stash, images: stash_images });
         self.menu = None;
@@ -4613,7 +4636,8 @@ impl Dirigent {
     fn end_edit(&mut self, cx: &mut Context<Self>) -> bool {
         let Pane::Thread(t) = &mut self.pane else { return false };
         let Some(e) = t.editing.take() else { return false };
-        self.attachments = e.images;
+        self.drop_attachments();
+        self.set_attachments(e.images);
         self.set_composer(e.stash, cx);
         true
     }
@@ -4634,8 +4658,12 @@ impl Dirigent {
         if let Some(why) = self.not_ready(&t.host, &t.id) {
             return self.toast(why, cx);
         }
-        if !self.connected(&t.host) {
-            return self.toast_offline_and_reconnect(&t.host.clone(), cx);
+        let host = t.host.clone();
+        if !self.connected(&host) {
+            return self.toast_offline_and_reconnect(&host, cx);
+        }
+        if !self.uploaded_or_held(&host, &images, false, cx) {
+            return;
         }
         let id = self.next_id();
         let Pane::Thread(t) = &mut self.pane else { return };
@@ -4658,12 +4686,13 @@ impl Dirigent {
                 text: text.clone(),
                 model: self.model.clone(),
                 effort: self.effort.clone(),
-                images: images.iter().map(Attachment::to_wire).collect(),
+                images: images.iter().map(|a| a.to_wire(&host)).collect(),
                 tools: Some(self.config.switches()),
             },
         );
-        self.attachments = e.images;
+        self.set_attachments(e.images);
         self.composer.update(cx, |input, cx| input.set_content(e.stash, window, cx));
+        self.sync_uploads(cx);
         self.echo(&host, &thread_id, text, PromptMode::Prompt);
         cx.notify();
     }
@@ -4679,7 +4708,7 @@ impl Dirigent {
         t.streaming.echo.retain(|e| !(e.mode == PromptMode::Prompt && e.text == r.text));
         t.reset_keeping_scroll();
         t.editing = Some(Editing { entry_id: r.entry_id, stash, images: stash_images });
-        self.attachments = r.images;
+        self.set_attachments(r.images);
         self.set_composer(input::Content { selection: r.text.len()..r.text.len(), text: r.text, reversed: false }, cx);
         cx.notify();
     }
@@ -4954,6 +4983,7 @@ fn host_state(cache: &Cache, name: &str, host: &hosts::Host) -> HostState {
         threads: cache.threads(name).unwrap_or_default().into(),
         models: cache.models(name),
         service_id: None,
+        uploads: false,
         outbox: Outbox::new(cache.outbox(name)),
         proxy_update: None,
         update: Default::default(),
@@ -5289,7 +5319,7 @@ impl Render for Dirigent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dirigent_protocol::AttachedFile;
+    use crate::pictures::Blob;
     use dirigent_protocol::transcript::{Api, Assistant, Stop};
 
     fn entry(seq: u64) -> Entry {
@@ -5302,8 +5332,8 @@ mod tests {
 
     #[test]
     fn a_message_given_back_joins_what_was_typed_since() {
-        let image = |n: u32, byte: u8| Attachment::new(n, "image/png", vec![byte], None).unwrap();
-        let images = |d: &Draft| d.1.iter().map(|a| (a.n, a.content.bytes()[0])).collect::<Vec<_>>();
+        let image = |n: u32, byte: u8| Attachment::new(n, Content::Image(Blob::from_bytes("image/png", vec![byte]).unwrap()), None);
+        let images = |d: &Draft| d.1.iter().map(|a| (a.n, a.to_row().1[0])).collect::<Vec<_>>();
         let back = || ("a [image-1] b [image-3]".to_owned(), vec![image(1, 11), image(3, 13)]);
         let d = rejoin(back(), (" \n".into(), vec![]));
         assert_eq!((d.0.as_str(), images(&d)), ("a [image-1] b [image-3]", vec![(1, 11), (3, 13)]));
@@ -5312,9 +5342,9 @@ mod tests {
         let d = rejoin(back(), ("new [image-2] [image-1]".into(), vec![image(1, 1), image(2, 2)]));
         assert_eq!(d.0, "a [image-3] b [image-5]\n\nnew [image-2] [image-1]");
         assert_eq!(images(&d), [(1, 1), (2, 2), (3, 11), (5, 13)]);
-        let file = Attachment::new(1, "", vec![7], Some(AttachedFile::Named("a.pdf".into()))).unwrap();
+        let file = Attachment::saved_file(1, "h", "/d/a.pdf");
         let d = rejoin(("read [file-1]".into(), vec![file]), ("see [image-1]".into(), vec![image(1, 1)]));
-        assert_eq!((d.0.as_str(), images(&d)), ("read [file-2]\n\nsee [image-1]", vec![(1, 1), (2, 7)]));
+        assert_eq!((d.0.as_str(), d.1[1].token()), ("read [file-2]\n\nsee [image-1]", "[file-2]".into()));
     }
 
     fn at(seq: u64, id: &str, parent: Option<&str>, body: Body) -> Entry {

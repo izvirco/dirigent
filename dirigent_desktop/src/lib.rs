@@ -46,6 +46,7 @@ mod toasts;
 mod touch;
 mod transcripts;
 mod update;
+mod uploads;
 mod usage;
 mod view;
 mod viewer;

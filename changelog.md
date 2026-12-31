@@ -6,7 +6,8 @@
 - Table columns in messages are as wide as their text, not all the same width ([#332])
 - An open Workpool shows its header above its threads too, not only below ([#331])
 - On Android, hold a finger on text to select it, then copy, cut or paste ([#323])
-- Attach any file with the paperclip next to Send (remote hosts need 0.0.14); on Android, hold a finger on the composer for images ([#324], [#337])
+- Attach any file with the paperclip next to Send: it uploads while you type (remote hosts need 0.0.14) ([#337], [#339])
+- On Android, hold a finger on the composer to attach images ([#324])
 - Archive the open thread in the sidebar and the next one in the inbox opens ([#325])
 - Zoom into an opened picture, and save it at full size to Downloads or Android's gallery ([#336])
 - Snooze a thread for 1 hour, 6 hours, 1 day or any time you type (remote hosts need 0.0.14) ([#330])
@@ -33,6 +34,7 @@
 [#325]: https://forge.sebba.dev/izvir/dirigent/changes/325
 [#336]: https://forge.sebba.dev/izvir/dirigent/changes/336
 [#337]: https://forge.sebba.dev/izvir/dirigent/changes/337
+[#339]: https://forge.sebba.dev/izvir/dirigent/changes/339
 [#330]: https://forge.sebba.dev/izvir/dirigent/changes/330
 [#333]: https://forge.sebba.dev/izvir/dirigent/changes/333
 [#334]: https://forge.sebba.dev/izvir/dirigent/changes/334

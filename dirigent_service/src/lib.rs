@@ -20,6 +20,7 @@ mod storage;
 mod title;
 pub mod tunnel;
 pub mod update;
+mod upload;
 pub mod vcs;
 
 use anyhow::{Result, anyhow};
@@ -1491,6 +1492,7 @@ pub async fn run(port: u16, run_as: RunAs) -> Result<()> {
     agent::prepare(&dirs);
     let storage = open_storage(&dirs.data)?;
     let cut_off = storage.cut_off_unless_copied(&dirs.data)?;
+    upload::remove_parts_of_a_crash(&dirs.data.join("attachments"));
     info!(host = %platform::host_name(), data = %data_dir().display(), version = dirigent_protocol::release::VERSION, "service started");
     if cfg!(target_os = "linux")
         && let Err(e) = tokio::task::spawn_blocking(move || isolate_commands(run_as)).await?

@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use dirigent_protocol::transcript::{Assistant, Block, Body, Entry, Event, Notice, Stop, ToolResult, Usage, branch, open_run};
-use dirigent_protocol::{Ask, AttachedFile, Attachment, Notify, PromptMode};
+use dirigent_protocol::{Ask, Attachment, Notify, PromptMode};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -676,21 +676,16 @@ impl Session {
         let (mut refs, mut notes, mut blocks) = (vec![], vec![], vec![]);
         for (i, attachment) in attachments.iter_mut().enumerate() {
             let n = attachment.n.or(tokens.get(i).copied()).unwrap_or(i as u32 + 1);
-            if let Some(file) = &attachment.file {
-                match save_file(&dir, file, &attachment.data).await {
-                    Ok(path) => {
-                        refs.push(link("file", n, &path));
-                        attachment.file = Some(AttachedFile::Saved(path));
-                        attachment.data.clear();
-                    }
-                    Err(e) => {
-                        self.warn(format!("saving an attached file failed: {e:#}"));
-                        notes.push(format!("[File omitted: file-{n} could not be saved.]"));
-                    }
-                }
+            let uploaded = attachment.path.as_deref();
+            if let Some(path) = uploaded.filter(|_| !attachment.mime_type.starts_with("image/")) {
+                refs.push(link("file", n, path));
                 continue;
             }
-            let Ok(bytes) = BASE64.decode(&attachment.data) else {
+            let bytes = match uploaded {
+                Some(path) => tokio::fs::read(path).await.ok(),
+                None => BASE64.decode(&attachment.data).ok(),
+            };
+            let Some(bytes) = bytes else {
                 notes.push("[Image omitted: it did not arrive whole.]".to_owned());
                 continue;
             };
@@ -713,9 +708,14 @@ impl Session {
                 other => other.rsplit('/').next().unwrap_or("bin"),
             };
             let path = dir.join(format!("{blob}.{ext}"));
-            match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &original)) {
-                Ok(()) => refs.push(link("image", n, &path.to_string_lossy())),
-                Err(e) => self.warn(format!("saving an attached image failed: {e}")),
+            if let Some(path) = uploaded {
+                refs.push(link("image", n, path));
+                attachment.data = BASE64.encode(&original);
+            } else {
+                match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &original)) {
+                    Ok(()) => refs.push(link("image", n, &path.to_string_lossy())),
+                    Err(e) => self.warn(format!("saving an attached image failed: {e}")),
+                }
             }
             notes.extend(image.notes);
             blocks.push(Block::image(image.mime, blob));
@@ -820,19 +820,6 @@ fn blobs(entries: &[Entry]) -> impl Iterator<Item = &str> {
 fn link(kind: &str, n: u32, path: &str) -> String {
     let path = if path.contains([' ', '(', ')']) { format!("<{path}>") } else { path.to_owned() };
     format!("[{kind}-{n}]: {path}")
-}
-
-async fn save_file(attachments: &Path, file: &AttachedFile, data: &str) -> Result<String> {
-    let name = match file {
-        AttachedFile::Saved(path) => return Ok(path.clone()),
-        AttachedFile::Named(name) => name,
-    };
-    let name = name.replace(char::is_whitespace, " ").replace(|c: char| c.is_control() || r#"/\:*?"<>|"#.contains(c), "_");
-    let dir = attachments.join(crate::short_id(16));
-    tokio::fs::create_dir_all(&dir).await?;
-    let path = dir.join(name);
-    tokio::fs::write(&path, BASE64.decode(data)?).await?;
-    Ok(path.to_string_lossy().into_owned())
 }
 
 fn linked_image(cwd: &Path, target: &str) -> Option<(&'static str, Vec<u8>)> {
@@ -1235,7 +1222,7 @@ mod tests {
         let (host, session) = session(dir.path(), script.clone());
         let mut png = std::io::Cursor::new(vec![]);
         image::DynamicImage::new_rgb8(2, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let image = Attachment { mime_type: "image/png".into(), data: BASE64.encode(png.into_inner()), n: None, file: None };
+        let image = Attachment { mime_type: "image/png".into(), data: BASE64.encode(png.into_inner()), n: None, path: None };
         session.prompt(Prompt { images: vec![image], ..prompt("look") }).await.unwrap();
         host.settled(1).await;
         let requests = script.requests.lock().unwrap();
@@ -1244,25 +1231,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_attached_file_is_saved_under_its_name_and_the_model_gets_its_path() {
+    async fn the_model_gets_the_path_of_an_uploaded_file_and_sees_an_uploaded_image() {
         let dir = tempfile::tempdir().unwrap();
         let (host, session) = session(dir.path(), Script::new(vec![Step::Say(vec![text("read")])]));
-        let file = |n, data: &[u8], file| Attachment { mime_type: "x/y".into(), data: BASE64.encode(data), n: Some(n), file: Some(file) };
-        let images = vec![
-            file(1, b"hi", AttachedFile::Named("my:\u{3000}../notes.txt".into())),
-            file(2, b"", AttachedFile::Saved("/d/b.pdf".into())),
-            file(3, b"", AttachedFile::Named("..".into())),
-        ];
-        session.prompt(Prompt { images, ..prompt("[file-1] [file-2] [file-3]") }).await.unwrap();
+        let shot = dir.path().join("a shot.png");
+        image::RgbImage::new(2, 2).save(&shot).unwrap();
+        let shot = shot.to_str().unwrap().to_owned();
+        let uploaded =
+            |n, mime: &str, path: &str| Attachment { mime_type: mime.into(), data: "".into(), n: Some(n), path: Some(path.into()) };
+        let images = vec![uploaded(1, "x/y", "/d/b.pdf"), uploaded(2, "image/png", &shot), uploaded(3, "image/png", "/d/gone.png")];
+        session.prompt(Prompt { images, ..prompt("[file-1] [image-2] [image-3]") }).await.unwrap();
         host.settled(1).await;
-        let transcript = host.transcript();
-        let (sent, refs) = transcript[0].split_once("\n\n").unwrap();
-        assert_eq!(sent, "user: [file-1] [file-2] [file-3]");
-        let saved = refs.strip_prefix("[file-1]: <").and_then(|rest| rest.split_once(">\n")).unwrap();
-        assert_eq!(saved.1, "[file-2]: /d/b.pdf\n\n[File omitted: file-3 could not be saved.]");
-        let path = Path::new(saved.0);
-        assert_eq!(path.file_name().unwrap(), "my_ .._notes.txt");
-        assert!(path.starts_with(session.env.dirs.data.join("attachments")));
-        assert_eq!(std::fs::read(path).unwrap(), b"hi");
+        let refs = format!("[file-1]: /d/b.pdf\n[image-2]: <{shot}>\n\n[Image omitted: it did not arrive whole.]");
+        assert_eq!(host.transcript()[0], format!("user: [file-1] [image-2] [image-3]\n\n{refs} (image)"));
     }
 }

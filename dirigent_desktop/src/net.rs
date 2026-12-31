@@ -1,5 +1,6 @@
 use crate::cache::{Cache, EntryRow, Gap};
 use crate::hosts::{Host, LOCAL};
+use crate::uploads;
 use anyhow::{Context, Result};
 use dirigent_protocol::wire::{self, Decoder, Encoder, Pushes, Wire};
 use dirigent_protocol::{ClientMessage, EntryRef, MAX_MESSAGE, ServerMessage};
@@ -11,7 +12,7 @@ use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::Instant;
 use tokio::time::error::Elapsed;
 use tokio_tungstenite::tungstenite::Message;
@@ -41,6 +42,8 @@ const CONNECT_WAIT: Duration = Duration::from_secs(3);
 const FIRST_RETRY: Duration = Duration::from_millis(300);
 
 const LAST_RETRY: Duration = Duration::from_secs(10);
+
+const UPLOADS_AT_ONCE: usize = 4;
 
 const EMBEDDED_SERVICE_START: Duration = Duration::from_millis(1);
 
@@ -72,9 +75,11 @@ pub enum Incoming {
 pub type UiSender = futures::channel::mpsc::UnboundedSender<Incoming>;
 
 pub struct Net {
-    hosts: HashMap<String, mpsc::UnboundedSender<ClientMessage>>,
+    hosts: HashMap<String, (mpsc::UnboundedSender<ClientMessage>, Host)>,
     control: mpsc::UnboundedSender<Control>,
     wake: watch::Sender<()>,
+    runtime: tokio::runtime::Handle,
+    upload_slots: Arc<Semaphore>,
 }
 
 type Service = fn() -> BoxFuture<'static, Result<()>>;
@@ -154,10 +159,11 @@ impl Net {
     fn start(hosts: Vec<(String, Host)>, cache: Arc<Mutex<Cache>>, ui: UiSender) -> Self {
         let (control, mut control_rx) = mpsc::unbounded_channel::<Control>();
         let (wake, woken) = watch::channel(());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = rt.handle().clone();
         std::thread::Builder::new()
             .name("net".into())
             .spawn(move || {
-                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
                 rt.block_on(async move {
                     let mut tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
                     while let Some(cmd) = control_rx.recv().await {
@@ -178,7 +184,7 @@ impl Net {
                 });
             })
             .expect("spawn net thread");
-        let mut net = Self { hosts: HashMap::new(), control, wake };
+        let mut net = Self { hosts: HashMap::new(), control, wake, runtime, upload_slots: Arc::new(Semaphore::new(UPLOADS_AT_ONCE)) };
         for (name, host) in hosts {
             net.add(name, host);
         }
@@ -188,7 +194,7 @@ impl Net {
     pub fn add(&mut self, name: String, host: Host) {
         info!(host = %name, url = %host.url, "host added");
         let (tx, rx) = mpsc::unbounded_channel();
-        self.hosts.insert(name.clone(), tx);
+        self.hosts.insert(name.clone(), (tx, host.clone()));
         let _ = self.control.send(Control::Add { name, host, rx });
     }
 
@@ -199,9 +205,16 @@ impl Net {
     }
 
     pub fn send(&self, host: &str, msg: ClientMessage) {
-        if let Some(tx) = self.hosts.get(host) {
+        if let Some((tx, _)) = self.hosts.get(host) {
             let _ = tx.send(msg);
         }
+    }
+
+    pub fn upload(&self, host: &str, name: String, source: uploads::Source) -> Option<mpsc::UnboundedReceiver<uploads::Progress>> {
+        let (_, host) = self.hosts.get(host)?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.runtime.spawn(uploads::run(host.clone(), name, source, self.upload_slots.clone(), tx));
+        Some(rx)
     }
 
     pub fn fetch_ahead(&self, host: &str, thread_id: &str) {
@@ -221,8 +234,8 @@ fn over_a_network(host: &Host) -> bool {
     host.url.starts_with("ssh://") || !loopback
 }
 
-struct Link {
-    ws: WebSocket,
+pub struct Link {
+    pub ws: WebSocket,
     heard: Arc<Mutex<Heard>>,
 }
 
@@ -233,16 +246,23 @@ struct Heard {
     mid_message: bool,
 }
 
-type WebSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<InspectReader<TcpStream, OnRead>>>;
+pub type WebSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<InspectReader<TcpStream, OnRead>>>;
 
-type OnRead = Box<dyn FnMut(&[u8]) + Send>;
+pub type OnRead = Box<dyn FnMut(&[u8]) + Send>;
 
 async fn connect(host: &Host) -> Result<Link> {
+    open(host, None).await
+}
+
+pub async fn open(host: &Host, query: Option<&str>) -> Result<Link> {
     let endpoint = host.endpoint().await?;
-    let mut request = endpoint.url.as_str().into_client_request()?;
-    request
-        .headers_mut()
-        .insert(wire::HEADER, Wire { pushes: Pushes::Changes, zstd: over_a_network(host), pieces: true, prepares: true }.header().parse()?);
+    let separator = if endpoint.url.contains('?') { '&' } else { '?' };
+    let url = query.map_or(endpoint.url.clone(), |query| format!("{}{separator}{query}", endpoint.url));
+    let mut request = url.as_str().into_client_request()?;
+    request.headers_mut().insert(
+        wire::HEADER,
+        Wire { pushes: Pushes::Changes, zstd: over_a_network(host), pieces: true, prepares: true, uploads: true }.header().parse()?,
+    );
     if let Some(bearer) = &endpoint.bearer {
         request.headers_mut().insert(AUTHORIZATION, format!("Bearer {bearer}").parse()?);
     }

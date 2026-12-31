@@ -31,6 +31,9 @@ pub struct Wire {
     /// The client says when the user writes to a thread, and the host that says so back takes
     /// that (`ClientMessage::PrepareThread`).
     pub prepares: bool,
+    /// The client uploads what is attached to a message (`upload`), and the host that says so back
+    /// takes that.
+    pub uploads: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
