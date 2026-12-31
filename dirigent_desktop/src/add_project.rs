@@ -64,7 +64,7 @@ pub fn offer(groups: &[Group], host: &str, project_id: &str) -> Option<Offer> {
         .iter()
         .filter(|g| g.key != own.key && g.dir_name == own.dir_name && unrenamed(g) && g.members.iter().all(|m| m.host != host))
         .map(|g| {
-            let members: Vec<String> = g.members.iter().map(|m| format!("{} {}", m.host, m.project.path)).collect();
+            let members: Vec<String> = g.members.iter().map(|m| format!("{} {}", m.host_name, m.project.path)).collect();
             (g.key.clone(), members.join(", "))
         })
         .collect();
@@ -104,7 +104,7 @@ fn browse_page(this: &Dirigent, state: &State, cx: &mut Context<Dirigent>) -> Di
                 let status = format!("{:?}", h.status).to_lowercase();
                 menu::item(
                     format!("nph/{name}"),
-                    name.clone(),
+                    h.shown_name().to_owned(),
                     status,
                     name == host,
                     move |this, cx| this.pick_new_project_host(name.clone(), cx),
@@ -114,7 +114,7 @@ fn browse_page(this: &Dirigent, state: &State, cx: &mut Context<Dirigent>) -> Di
             .collect();
         menu::popup(Side::Below { trigger_h: 24. }, items, cx)
     });
-    let host_chip = theme::chip("new-project-host", host.clone(), false, host_open)
+    let host_chip = theme::chip("new-project-host", this.host_name(&host), false, host_open)
         .flex_shrink_0()
         .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::NewProjectHost, cx)))
         .children(host_menu);
@@ -137,7 +137,7 @@ fn browse_page(this: &Dirigent, state: &State, cx: &mut Context<Dirigent>) -> Di
     let (error, quiet) = (theme::t().error, theme::t().fg_2);
     let note = match &state.listing.dirs {
         _ if state.error.is_some() => state.error.clone().map(|e| (e, error)),
-        _ if !connected => Some((format!("{host} is not connected"), error)),
+        _ if !connected => Some((format!("{} is not connected", this.host_name(&host)), error)),
         _ if dir.is_empty() => Some(("Start with ~/ or an absolute path".to_owned(), quiet)),
         Some(Err(e)) if dir == state.listing.dir => Some((e.clone(), error)),
         Some(Ok(_)) if dir == state.listing.dir && visible.is_empty() => Some(("No matching directories".to_owned(), quiet)),
@@ -266,6 +266,7 @@ mod tests {
             .iter()
             .map(|(h, id)| Member {
                 host: (*h).into(),
+                host_name: (*h).into(),
                 project: Project { id: (*id).into(), path: format!("/p/{name}"), origin: None, created_at: 0 },
                 linked: false,
             })

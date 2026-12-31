@@ -38,7 +38,7 @@ use listing::Listing;
 use live::Live;
 use server::Conn;
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
@@ -598,16 +598,26 @@ impl Service {
                 ServerMessage::Ok { reply_to: id }
             }
             ClientMessage::ListHosts { id } => {
-                let hosts = hosts::load()?;
-                tunnel::retain(hosts.values().map(|h| h.url.as_str()));
-                let hosts = futures_util::future::join_all(hosts.into_iter().map(|(name, host)| async move {
-                    match host.endpoint().await {
+                let listed = hosts::load()?;
+                tunnel::retain(listed.values().map(|h| h.url.as_str()));
+                let reached = futures_util::future::join_all(listed.into_iter().map(|(name, host)| async move {
+                    if tokio::time::timeout(remote::CONNECT, host.is_local()).await.unwrap_or(false) {
+                        return Err(name);
+                    }
+                    Ok(match host.endpoint().await {
                         Ok(e) => HostInfo { name, url: e.url, bearer: e.bearer, error: None },
                         Err(e) => HostInfo { name, url: host.url, bearer: None, error: Some(format!("{e:#}")) },
-                    }
+                    })
                 }))
                 .await;
-                ServerMessage::Hosts { reply_to: id, hosts }
+                let (mut hosts, mut own) = (vec![], vec![]);
+                for host in reached {
+                    match host {
+                        Ok(host) => hosts.push(host),
+                        Err(name) => own.push(name),
+                    }
+                }
+                ServerMessage::Hosts { reply_to: id, hosts, own }
             }
             ClientMessage::GenerateTitle { id, title, text } => title::generate(&*self.models, &title, &text, None).await?.reply(id),
             ClientMessage::RetitleThread { id, thread_id, model, reasoning } => {
@@ -1447,7 +1457,7 @@ pub fn data_dir() -> PathBuf {
 fn bind_addrs(port: u16) -> Vec<SocketAddr> {
     let ips: Vec<IpAddr> = match std::env::var("DIRIGENT_BIND") {
         Ok(list) => list.split(',').filter_map(|s| s.trim().parse().ok()).collect(),
-        Err(_) => std::iter::once(IpAddr::V4(Ipv4Addr::LOCALHOST)).chain(tailscale_ips()).collect(),
+        Err(_) => std::iter::once(hosts::SERVICE_LOOPBACK).chain(tailscale_ips()).collect(),
     };
     ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
 }

@@ -15,7 +15,7 @@ use tracing::{error, info, warn};
 
 /// A host that doesn't answer a connect this fast is reported unreachable (an offline
 /// tailscale peer never refuses).
-const CONNECT: Duration = Duration::from_secs(3);
+pub(crate) const CONNECT: Duration = Duration::from_secs(3);
 const REQUEST: Duration = Duration::from_secs(30);
 const PING: Duration = Duration::from_secs(20);
 const SILENCE: Duration = Duration::from_secs(60);

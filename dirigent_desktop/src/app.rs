@@ -916,15 +916,20 @@ impl Dirigent {
 
     pub fn toast_offline_and_reconnect(&mut self, host: &str, cx: &mut Context<Self>) {
         self.net.wake();
-        self.toast(format!("{host} is offline"), cx);
+        self.toast(format!("{} is offline", self.host_name(host)), cx);
     }
 
     pub fn composer_offline(&self) -> bool {
         self.composer_host().is_some_and(|h| !self.connected(h))
     }
 
+    pub fn host_name(&self, host: &str) -> String {
+        self.host(host).map_or(host, |h| h.shown_name()).to_owned()
+    }
+
     pub fn host_label(&self, host: &str) -> String {
-        if self.connected(host) { host.to_owned() } else { format!("{host} (offline)") }
+        let name = self.host_name(host);
+        if self.connected(host) { name } else { format!("{name} (offline)") }
     }
 
     pub fn open(&self) -> Option<&OpenThread> {
@@ -1215,6 +1220,16 @@ impl Dirigent {
     fn on_incoming(&mut self, msg: Incoming, cx: &mut Context<Self>) {
         let _span = perf::span("host message");
         match msg {
+            Incoming::IsLocal { host, config } => {
+                if self.host(&host).is_some_and(|h| h.config == config) {
+                    self.drop_host(&host, cx);
+                    let _ = self.cache.lock().unwrap().forget_lists(&host);
+                    if let Some(local) = self.host_mut(hosts::LOCAL) {
+                        local.listed_as.insert(host, config);
+                    }
+                    cx.notify();
+                }
+            }
             Incoming::Status { host, status, error } => {
                 if let Some(h) = self.host_mut(&host) {
                     h.status = status;
@@ -1265,14 +1280,14 @@ impl Dirigent {
                 if status == HostStatus::Disconnected {
                     let lost: Vec<_> = self.pending.extract_if(.., |p| p.target.host == host).collect();
                     if !lost.is_empty() {
-                        self.toast(format!("{host}: connection lost, the new thread is a draft again"), cx);
+                        self.toast(format!("{}: connection lost, the new thread is a draft again", self.host_name(&host)), cx);
                     }
                     for p in lost {
                         self.unsend_draft(p, cx);
                     }
                     let mut lost: Vec<_> = self.prompts.extract_if(|_, p| p.host == host).collect();
                     if !lost.is_empty() {
-                        self.toast(format!("{host}: connection lost, the message is back in the draft"), cx);
+                        self.toast(format!("{}: connection lost, the message is back in the draft", self.host_name(&host)), cx);
                     }
                     lost.sort_by_key(|(sent, _)| std::cmp::Reverse(*sent));
                     for (_, p) in lost {
@@ -1610,7 +1625,7 @@ impl Dirigent {
                 } else {
                     message
                 };
-                self.toast(format!("{host}: {message}"), cx)
+                self.toast(format!("{}: {message}", self.host_name(&host)), cx)
             }
             ServerMessage::Entry { thread_id, entry, sizes } => {
                 if self.is_open(&host, &thread_id) {
@@ -2577,10 +2592,10 @@ impl Dirigent {
         let path = self.path_input.read(cx).text().trim().to_owned();
         let Some(host) = self.new_project_host().filter(|_| !path.is_empty()) else { return };
         let connected = self.host(&host).is_some_and(|h| h.status == HostStatus::Connected);
-        let id = self.next_id();
+        let (id, name) = (self.next_id(), self.host_name(&host));
         let Some(s) = self.add_project.as_mut().filter(|s| s.link.is_none() && s.add_request.is_none()) else { return };
         if !connected {
-            s.error = Some(format!("{host} is not connected"));
+            s.error = Some(format!("{name} is not connected"));
             return cx.notify();
         }
         s.add_request = Some(id);
@@ -3303,29 +3318,36 @@ impl Dirigent {
             .map(|h| h.name.clone())
             .collect();
         for name in stale {
-            self.net.remove(&name);
-            self.hosts.retain(|h| h.name != name);
-            self.blobs.disconnected(&name);
-            self.host_removed(&name);
-            self.vcs_asked.retain(|(h, _)| *h != name);
-            if self.open().is_some_and(|t| t.host == name) {
-                self.set_pane(Pane::Inbox, cx);
-                self.at_sidebar = true;
-            }
+            self.drop_host(&name, cx);
             if !wanted.contains_key(&name) {
                 self.links.retain(|(h, _), _| *h != name);
                 let _ = self.cache.lock().unwrap().remove_host(&name);
                 self.transcripts.forget(&name);
             }
         }
-        self.close_spent_update_menu();
+        for h in &mut self.hosts {
+            h.listed_as.retain(|name, config| wanted.get(name) == Some(config));
+        }
         for (name, host) in wanted {
-            if self.host(&name).is_none() {
+            if !self.hosts.iter().any(|h| h.name == name || h.listed_as.contains_key(&name)) {
                 self.hosts.push(host_state(&self.cache.lock().unwrap(), &name, &host));
                 self.net.add(name, host);
             }
         }
         cx.notify();
+    }
+
+    fn drop_host(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.net.remove(name);
+        self.hosts.retain(|h| h.name != name);
+        self.blobs.disconnected(name);
+        self.host_removed(name);
+        self.vcs_asked.retain(|(h, _)| h != name);
+        if self.open().is_some_and(|t| t.host == name) {
+            self.set_pane(Pane::Inbox, cx);
+            self.at_sidebar = true;
+        }
+        self.close_spent_update_menu();
     }
 
     pub(crate) fn rename_host(&mut self, old: &str, new: &str, cx: &mut Context<Self>) {
@@ -4992,6 +5014,7 @@ fn host_state(cache: &Cache, name: &str, host: &hosts::Host) -> HostState {
         threads: cache.threads(name).unwrap_or_default().into(),
         models: cache.models(name),
         service_id: None,
+        listed_as: Default::default(),
         uploads: false,
         outbox: Outbox::new(cache.outbox(name)),
         proxy_update: None,

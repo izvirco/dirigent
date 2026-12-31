@@ -68,6 +68,7 @@ pub enum HostStatus {
 }
 
 pub enum Incoming {
+    IsLocal { host: String, config: Host },
     Status { host: String, status: HostStatus, error: Option<String> },
     Message { host: String, msg: Box<ServerMessage> },
 }
@@ -651,8 +652,14 @@ async fn host_loop(
     let mut embedded = service.map(|run| EmbeddedService { run, task: None, stopped: None, started: None, standalone_lost: None });
     let mut failing = false;
     let mut second_link: Option<Box<Link>> = None;
+    let may_be_local = RUNS_A_SERVICE && embedded.is_none();
     loop {
         status(HostStatus::Connecting, None);
+        if may_be_local && second_link.is_none() && host.is_local().await {
+            info!(host = %name, "this machine's own service: not connecting to it twice");
+            let _ = ui.unbounded_send(Incoming::IsLocal { host: name.clone(), config: host });
+            return;
+        }
         let link = match second_link.take() {
             Some(link) => Ok(*link),
             None => connect(&host).await,
@@ -889,6 +896,23 @@ mod tests {
             let expected = if prepares { vec![prepare.clone(), next.clone()] } else { vec![next.clone()] };
             assert_eq!(asked.await.unwrap()[sent_on_connect..], expected);
         }
+    }
+
+    #[tokio::test]
+    async fn an_entry_for_this_machines_own_service_is_not_connected_to() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/ws", listener.local_addr().unwrap());
+        let dir = std::env::temp_dir().join(format!("dirigent-own-entry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let public = format!("[public]\nlisten = \"127.0.0.1:0\"\nurl = \"{url}\"\n");
+        std::fs::write(dir.join("service.toml"), public).unwrap();
+        dirigent_service::set_dirs(dir.join("data"), dir.clone());
+        let mut app = start_loop("me", url, None);
+        assert_eq!(status(&mut app.ui).await, (HostStatus::Connecting, None));
+        assert!(matches!(app.ui.next().await, Some(Incoming::IsLocal { host, .. }) if host == "me"));
+        assert!(app.ui.next().await.is_none(), "it goes on");
+        assert!(tokio::time::timeout(2 * FIRST_RETRY, listener.accept()).await.is_err(), "it connected");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

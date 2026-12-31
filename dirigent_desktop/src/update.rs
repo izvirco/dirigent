@@ -217,6 +217,7 @@ impl Dirigent {
     }
 
     pub(crate) fn on_host_update_reply(&mut self, host: &str, request: u64, result: Result<(), String>, cx: &mut Context<Self>) -> bool {
+        let name = self.host_name(host);
         let Some(h) = self.host_mut(host) else { return false };
         if h.update.unanswered_check == Some(request) {
             h.update.unanswered_check = None;
@@ -227,10 +228,10 @@ impl Dirigent {
         }
         let Some(offer) = h.update.offer.as_mut().filter(|o| o.stage == Stage::Installing { request }) else { return false };
         let message = match result {
-            Ok(()) => format!("{host} restarts as Dirigent {}", offer.version),
+            Ok(()) => format!("{name} restarts as Dirigent {}", offer.version),
             Err(why) => {
                 offer.stage = Stage::Offered;
-                format!("{host}: the update failed: {why}")
+                format!("{name}: the update failed: {why}")
             }
         };
         self.toast(message, cx);

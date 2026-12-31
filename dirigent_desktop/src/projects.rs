@@ -2,12 +2,13 @@ use crate::net::HostStatus;
 use crate::outbox::Outbox;
 use dirigent_protocol::{ModelInfo, Project, ProxyUpdate, ThreadSummary};
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
 
 pub struct HostState {
     pub name: String,
     pub config: dirigent_service::hosts::Host,
+    pub listed_as: BTreeMap<String, dirigent_service::hosts::Host>,
     pub status: HostStatus,
     pub error: Option<String>,
     pub projects: Vec<Project>,
@@ -19,6 +20,12 @@ pub struct HostState {
     pub outbox: Outbox,
     pub proxy_update: Option<ProxyUpdate>,
     pub update: crate::update::HostUpdate,
+}
+
+impl HostState {
+    pub fn shown_name(&self) -> &str {
+        self.listed_as.keys().next().unwrap_or(&self.name)
+    }
 }
 
 #[derive(Default)]
@@ -123,6 +130,7 @@ pub type Names = HashMap<String, String>;
 
 pub struct Member {
     pub host: String,
+    pub host_name: String,
     pub project: Project,
     pub linked: bool,
 }
@@ -182,7 +190,12 @@ pub fn groups(hosts: &[HostState], links: &Links, names: &Names, order: &[String
                 seen.push(key.clone());
                 Group { key: key.clone(), name: String::new(), dir_name: String::new(), members: vec![], threads_newest_first: vec![] }
             });
-            group.members.push(Member { host: host.name.clone(), project: project.clone(), linked });
+            group.members.push(Member {
+                host: host.name.clone(),
+                host_name: host.shown_name().to_owned(),
+                project: project.clone(),
+                linked,
+            });
         }
     }
 
@@ -206,7 +219,7 @@ pub fn groups(hosts: &[HostState], links: &Links, names: &Names, order: &[String
         let namesake = g.members.iter().find(|m| !m.linked).unwrap_or(&g.members[0]);
         g.dir_name = basename(&namesake.project.path).to_owned();
         g.name = names.get(&g.key).cloned().unwrap_or_else(|| g.dir_name.clone());
-        g.members.sort_by(|a, b| a.host.cmp(&b.host));
+        g.members.sort_by(|a, b| a.host_name.cmp(&b.host_name));
         g.threads_newest_first.sort_by_key(|(_, t)| std::cmp::Reverse(t.updated_at));
     }
     let place = |g: &Group| order.iter().position(|k| *k == g.key).unwrap_or(usize::MAX);
@@ -223,7 +236,7 @@ pub fn search(groups: Vec<Group>, query: &str) -> Vec<Group> {
         .into_iter()
         .filter_map(|g| {
             let name = g.name.to_lowercase();
-            let rest = g.members.iter().map(|m| format!("{} {} ", m.host, m.project.path)).collect::<String>().to_lowercase();
+            let rest = g.members.iter().map(|m| format!("{} {} ", m.host_name, m.project.path)).collect::<String>().to_lowercase();
             let mut rank = 0;
             for w in &words {
                 rank += if name.starts_with(w) {
@@ -333,6 +346,7 @@ mod tests {
         HostState {
             name: name.into(),
             config: dirigent_service::hosts::Host::new(String::new()),
+            listed_as: Default::default(),
             error: None,
             status: HostStatus::Connected,
             projects,
@@ -387,6 +401,22 @@ mod tests {
         let (groups, _) = super::groups(&hosts, &links, &Names::new(), &[]);
         let joined = groups.iter().find(|g| g.key == "box/m").unwrap();
         assert_eq!((joined.name.as_str(), joined.dir_name.as_str(), joined.members.len()), ("notes", "notes", 2));
+    }
+
+    #[test]
+    fn a_host_that_is_listed_goes_by_that_name() {
+        let entry = ("basalt".to_owned(), dirigent_service::hosts::Host::new("ws://basalt:7777/ws".into()));
+        let local = HostState { listed_as: [entry].into(), ..host("local", vec![project("a", "/a", None)], vec![]) };
+        let hosts = [local, host("aurora", vec![project("b", "/b", None)], vec![])];
+        let links: Links = [(("aurora".to_owned(), "b".to_owned()), "local/a".to_owned())].into();
+        let found = |query: &str| search(groups(&hosts, &links, &Names::new(), &[]).0, query);
+        let group = found("basalt").remove(0);
+        assert_eq!(group.key, "local/a", "what is kept of it goes by another name");
+        assert_eq!(
+            group.members.iter().map(|m| (m.host_name.as_str(), m.host.as_str())).collect::<Vec<_>>(),
+            [("aurora", "aurora"), ("basalt", "local")]
+        );
+        assert!(found("local").is_empty());
     }
 
     #[test]

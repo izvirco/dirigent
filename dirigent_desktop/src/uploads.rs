@@ -279,7 +279,7 @@ impl Dirigent {
     pub fn tell_if_files_are_refused(&mut self, cx: &mut Context<Self>) {
         let refuses = |host: &&str| self.connected(host) && !self.takes_uploads(host);
         if let Some(host) = self.composer_host().filter(refuses).map(str::to_owned) {
-            self.toast(format!("{host} runs an older Dirigent, which takes no files: update it"), cx);
+            self.toast(format!("{} runs an older Dirigent, which takes no files: update it", self.host_name(&host)), cx);
         }
     }
 

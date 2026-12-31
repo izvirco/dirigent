@@ -59,7 +59,7 @@ impl Dirigent {
     }
 
     pub(crate) fn shown_host_offline(&self) -> String {
-        if self.hosts.is_empty() { "Add a host first".into() } else { format!("{} is offline", self.shown_host.host) }
+        if self.hosts.is_empty() { "Add a host first".into() } else { format!("{} is offline", self.host_name(&self.shown_host.host)) }
     }
 
     pub(crate) fn show_host(&mut self, host: String) {
@@ -176,12 +176,19 @@ pub(crate) fn host_chip(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful
                 let name = h.name.clone();
                 let detail = if h.status == HostStatus::Connected { "" } else { "offline" };
                 let selected = name == this.shown_host.host;
-                menu::item(format!("sh/{name}"), name.clone(), detail, selected, move |this, cx| this.set_shown_host(name.clone(), cx), cx)
+                menu::item(
+                    format!("sh/{name}"),
+                    h.shown_name().to_owned(),
+                    detail,
+                    selected,
+                    move |this, cx| this.set_shown_host(name.clone(), cx),
+                    cx,
+                )
             })
             .collect();
         menu::popup(Side::BelowRight { trigger_h: 26. }, items, cx)
     });
-    theme::labeled_chip("settings-host", "Host", this.shown_host.host.clone(), false, open)
+    theme::labeled_chip("settings-host", "Host", this.host_name(&this.shown_host.host), false, open)
         .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::SettingsHost, cx)))
         .children(menu)
 }

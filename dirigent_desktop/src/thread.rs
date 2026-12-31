@@ -560,7 +560,7 @@ fn draft_page(pane: Div, target: Option<Target>, this: &Dirigent, window: &Windo
                 let selected = group.is_some_and(|s| s.key == g.key);
                 let t: Target = g.member_for(target.as_ref().map(|t| t.host.as_str())).into();
                 let hosts = multi_host.then(|| {
-                    let names = g.members.iter().map(|m| m.host.as_str()).collect::<Vec<_>>().join(", ");
+                    let names = g.members.iter().map(|m| m.host_name.as_str()).collect::<Vec<_>>().join(", ");
                     let fits = g.name.chars().count() + names.chars().count() <= TARGET_ROW_CHARS;
                     if fits { names } else { format!("{} hosts", g.members.len()) }
                 });
