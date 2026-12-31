@@ -138,7 +138,7 @@ scripts/ui.sh log 400 | grep 'bench scroll'
   UPDATE threads SET locked = 1 WHERE id = '…';
   ```
 
-- **A host on another protocol** (`update that host` in Settings › Hosts, on the status word's tooltip): a
+- **A host on another protocol** (`update that host` in Settings › Hosts, under the host): a
   websocket server that answers `{"type":"hello","host_name":"old","version":"0.0.9"}` and nothing else, as a
   `ws://127.0.0.1:<port>/ws` entry of `<session>/config/hosts.toml`.
 - **A visual** (a reply's `visual` block drawn as a picture): prompt "No tools. Show me … as a visual". A debug build

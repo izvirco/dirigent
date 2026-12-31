@@ -318,7 +318,7 @@ works; the service port defaults to 7777). Dirigent runs the system `ssh -N -L 1
 … host` (`BatchMode`, keepalives every 15 s, `ExitOnForwardFailure`) and connects through it to the service's
 loopback listener, so nothing on the remote listens beyond loopback. `ssh host` has to work without prompts first: a
 key (or agent), and the host in `known_hosts`. A desktop and its agents share one ssh per host; when ssh exits its
-last stderr line shows in Settings › Hosts (hover the host's `error`) and the next connect starts it again. It
+last stderr line shows in Settings › Hosts (under the host) and the next connect starts it again. It
 stops when the host is removed and when Dirigent quits (`dirigent_service/src/tunnel.rs`).
 
 **Public, with a reverse proxy: an API key per client.** On the remote, `<config dir>/service.toml` adds a listener

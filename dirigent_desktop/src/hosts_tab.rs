@@ -270,19 +270,12 @@ fn row(this: &Dirigent, h: &HostState, editable: bool, cx: &mut Context<Dirigent
     let state = state(this, h, cx);
     let auth = HostAuth::of(&h.config).tag();
     let edit = name.clone();
-    div()
-        .id(SharedString::from(format!("host/{name}")))
-        .group("host-row")
+    let line = div()
         .flex()
         .flex_row()
         .items_center()
         .gap_3()
         .h(u(ROW_H))
-        .px_2()
-        .rounded_md()
-        .when(editable, |d| {
-            d.cursor_pointer().hover(|d| d.bg(rgba(t.hover))).on_click(cx.listener(move |this, _, _, cx| this.edit_host_form(&edit, cx)))
-        })
         .child(theme::dot(state.dot))
         .child(name_cell(name.clone(), 110.))
         .when(!theme::compact(), |d| {
@@ -298,23 +291,29 @@ fn row(this: &Dirigent, h: &HostState, editable: bool, cx: &mut Context<Dirigent
             )
             .child(div().w(u(64.)).flex_shrink_0().text_size(text::sm()).text_color(rgba(t.fg_2)).children(auth))
         })
-        .child(
-            div()
-                .id(SharedString::from(format!("host-status/{name}")))
-                .when(!theme::compact(), |d| d.min_w(u(104.)))
-                .flex_shrink_0()
-                .flex()
-                .flex_row()
-                .child(state.word)
-                .when_some(state.tooltip, |d, tooltip| d.tooltip(theme::tooltip(tooltip))),
-        )
-        .child(actions(&name, editable, cx))
+        .child(div().when(!theme::compact(), |d| d.min_w(u(104.))).flex_shrink_0().flex().flex_row().child(state.word))
+        .child(actions(&name, editable, cx));
+    let error = state.error.map(|e| {
+        let under_the_name = theme::dot(state.dot).invisible();
+        let text = div().flex_1().min_w_0().text_size(text::sm()).text_color(rgba(t.error)).child(e);
+        div().flex().flex_row().gap_3().mt(u(-6.)).pb_2().child(under_the_name).child(text)
+    });
+    theme::stack()
+        .id(SharedString::from(format!("host/{name}")))
+        .group("host-row")
+        .px_2()
+        .rounded_md()
+        .when(editable, |d| {
+            d.cursor_pointer().hover(|d| d.bg(rgba(t.hover))).on_click(cx.listener(move |this, _, _, cx| this.edit_host_form(&edit, cx)))
+        })
+        .child(line)
+        .children(error)
 }
 
 struct RowState {
     dot: u32,
     word: AnyElement,
-    tooltip: Option<String>,
+    error: Option<String>,
 }
 
 fn state(this: &Dirigent, h: &HostState, cx: &mut Context<Dirigent>) -> RowState {
@@ -322,13 +321,13 @@ fn state(this: &Dirigent, h: &HostState, cx: &mut Context<Dirigent>) -> RowState
     let word = |text: &'static str, color: u32| div().text_size(text::sm()).text_color(rgba(color)).child(text).into_any_element();
     let signed_out = h.config.auth == Auth::Forge && this.forge.status.signed_in().is_none();
     match (&h.error, h.status) {
-        (_, HostStatus::Connected) => RowState { dot: t.done, word: word("connected", t.fg_2), tooltip: None },
+        (_, HostStatus::Connected) => RowState { dot: t.done, word: word("connected", t.fg_2), error: None },
         _ if signed_out => {
-            RowState { dot: t.warn, word: forge_link("not signed in", h.name.clone(), t.warn, cx).into_any_element(), tooltip: None }
+            RowState { dot: t.warn, word: forge_link("not signed in", h.name.clone(), t.warn, cx).into_any_element(), error: None }
         }
-        (Some(e), _) => RowState { dot: t.error, word: word("error", t.error), tooltip: Some(e.clone()) },
-        (None, HostStatus::Connecting) => RowState { dot: t.warn, word: word("connecting", t.fg_2), tooltip: None },
-        (None, HostStatus::Disconnected) => RowState { dot: t.error, word: word("disconnected", t.fg_2), tooltip: None },
+        (Some(e), _) => RowState { dot: t.error, word: word("error", t.error), error: Some(e.clone()) },
+        (None, HostStatus::Connecting) => RowState { dot: t.warn, word: word("connecting", t.fg_2), error: None },
+        (None, HostStatus::Disconnected) => RowState { dot: t.error, word: word("disconnected", t.fg_2), error: None },
     }
 }
 

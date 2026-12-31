@@ -1,5 +1,9 @@
 ## 0.0.14 (draft)
 
+- A host that can't be reached says why, right under it in Settings › Hosts ([#328])
+
+[#328]: https://forge.sebba.dev/izvir/dirigent/changes/328
+
 ## 0.0.13
 
 Agents that carry on after a crash, much less traffic with remote hosts, and math in replies.

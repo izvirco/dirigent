@@ -6,6 +6,7 @@ use dirigent_protocol::{ClientMessage, EntryRef, MAX_MESSAGE, ServerMessage};
 use futures::future::BoxFuture;
 use futures::{SinkExt, StreamExt};
 use std::collections::{HashMap, VecDeque};
+use std::io::ErrorKind;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,7 +16,7 @@ use tokio::time::Instant;
 use tokio::time::error::Elapsed;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use tokio_tungstenite::tungstenite::http::{StatusCode, Uri};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::io::InspectReader;
@@ -245,7 +246,8 @@ async fn connect(host: &Host) -> Result<Link> {
     if let Some(bearer) = &endpoint.bearer {
         request.headers_mut().insert(AUTHORIZATION, format!("Bearer {bearer}").parse()?);
     }
-    let tcp = reach(request.uri()).await?;
+    let through_ssh = host.url.starts_with("ssh://");
+    let tcp = reach(request.uri()).await.map_err(|e| if through_ssh { anyhow::anyhow!("The ssh tunnel closed") } else { e })?;
     tcp.set_nodelay(true)?;
     let heard = Arc::new(Mutex::new(Heard { at: Instant::now(), mid_message: false }));
     let on_read: OnRead = Box::new({
@@ -258,15 +260,19 @@ async fn connect(host: &Host) -> Result<Link> {
     match upgraded {
         Ok((ws, _)) => Ok(Link { ws, heard }),
         Err(tokio_tungstenite::tungstenite::Error::Http(res)) => {
-            let body = res.body().as_deref().map(String::from_utf8_lossy).unwrap_or_default();
+            let web_page = res.headers().get(CONTENT_TYPE).is_some_and(|t| t.as_bytes().starts_with(b"text/html"));
+            let body = res.body().as_deref().filter(|_| !web_page).map(String::from_utf8_lossy).unwrap_or_default();
             let why: String = body.trim().chars().take(300).collect();
             match res.status() {
-                StatusCode::UNAUTHORIZED if !why.is_empty() => anyhow::bail!("refused: {why}"),
-                status if why.is_empty() => anyhow::bail!("{status}"),
-                status => anyhow::bail!("{status}: {why}"),
+                StatusCode::UNAUTHORIZED if !why.is_empty() => anyhow::bail!("Refused: {why}"),
+                status if why.is_empty() => anyhow::bail!("No Dirigent answered there: {status}"),
+                status => anyhow::bail!("It answered {status}: {why}"),
             }
         }
-        Err(e) => Err(e.into()),
+        Err(tokio_tungstenite::tungstenite::Error::Io(e)) if e.kind() == ErrorKind::InvalidData => {
+            anyhow::bail!("Can't open a secure connection: {e}")
+        }
+        Err(e) => anyhow::bail!("No Dirigent answered there: {e}"),
     }
 }
 
@@ -275,11 +281,14 @@ async fn reach(uri: &Uri) -> Result<TcpStream> {
     let name = uri.host().unwrap_or_default().trim_matches(['[', ']']);
     let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
     let mut failed = anyhow::anyhow!("{name} has no address");
-    for address in tokio::net::lookup_host((name, port)).await? {
+    for address in tokio::net::lookup_host((name, port)).await.with_context(|| format!("Can't find {name}"))? {
         match tokio::time::timeout(CONNECT_WAIT, TcpStream::connect(address)).await {
             Ok(Ok(tcp)) => return Ok(tcp),
-            Ok(Err(e)) => failed = e.into(),
-            Err(_) => failed = anyhow::anyhow!("no answer in {} s", CONNECT_WAIT.as_secs()),
+            Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => {
+                failed = anyhow::anyhow!("Nothing listens at that address: is Dirigent running there?")
+            }
+            Ok(Err(e)) => failed = anyhow::anyhow!("Can't reach it: {e}"),
+            Err(_) => failed = anyhow::anyhow!("No answer in {} s: is that machine on, and reachable from here?", CONNECT_WAIT.as_secs()),
         }
     }
     Err(failed)
@@ -661,12 +670,15 @@ async fn host_loop(
                 }
             }
             Err(e) => {
-                if e.is::<Elapsed>() {
+                let why = if e.is::<Elapsed>() {
                     dirigent_service::tunnel::close(url);
-                }
+                    e.to_string()
+                } else {
+                    format!("{e:#}")
+                };
                 let starting = embedded.as_ref().is_some_and(|s| s.task.is_none() && s.stopped.is_none());
                 if !starting && !std::mem::replace(&mut failing, true) {
-                    warn!(host = %name, "connect {url}: {e:#} (retrying)");
+                    warn!(host = %name, "connect {url}: {why} (retrying)");
                 }
                 if let Some(embedded) = &mut embedded
                     && let Some(soon) = embedded.start_if_due().await
@@ -676,7 +688,7 @@ async fn host_loop(
                 drop_unsent_requests(&mut rx);
                 let error = match embedded.as_ref().and_then(|s| s.stopped.as_ref()) {
                     Some(why) => format!("Its service stopped: {why}"),
-                    None => format!("{e:#}"),
+                    None => why,
                 };
                 status(HostStatus::Disconnected, (!starting).then_some(error));
                 let wanted = rest(retry, &mut woken).await;
@@ -857,6 +869,30 @@ mod tests {
             let expected = if prepares { vec![prepare.clone(), next.clone()] } else { vec![next.clone()] };
             assert_eq!(asked.await.unwrap()[sent_on_connect..], expected);
         }
+    }
+
+    #[tokio::test]
+    async fn a_host_that_fails_says_why() {
+        use tokio::io::AsyncWriteExt;
+        let answers = async |scheme: &str, response: &str| {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (mut ui, _tx) = start("remote", format!("{scheme}://{}/ws", listener.local_addr().unwrap()), None);
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            tcp.write_all(response.as_bytes()).await.unwrap();
+            assert_eq!(status(&mut ui).await, (HostStatus::Connecting, None));
+            status(&mut ui).await.1.unwrap()
+        };
+        let refusal = "HTTP/1.1 401 Unauthorized\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 13\r\n\r\nunknown token";
+        assert_eq!(answers("ws", refusal).await, "Refused: unknown token");
+        let web_page = "HTTP/1.1 502 Bad Gateway\r\ncontent-type: text/html\r\ncontent-length: 13\r\n\r\n<html></html>";
+        assert_eq!(answers("ws", web_page).await, "No Dirigent answered there: 502 Bad Gateway");
+        assert!(answers("wss", web_page).await.starts_with("Can't open a secure connection: "));
+
+        let down = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let (mut ui, _tx) = start("remote", format!("ws://{down}/ws"), None);
+        assert_eq!(status(&mut ui).await, (HostStatus::Connecting, None));
+        let why = "Nothing listens at that address: is Dirigent running there?";
+        assert_eq!(status(&mut ui).await, (HostStatus::Disconnected, Some(why.to_owned())));
     }
 
     #[tokio::test]
