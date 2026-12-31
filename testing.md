@@ -16,7 +16,7 @@ scripts/ui.sh stop                   # kill the app
 scripts/ui.sh reset                  # stop + wipe the session's data
 ```
 
-- The window is the screen (1280x800, scale 1) while it is the only one there: click where the picture shows it.
+- The window is the screen (1440x900, scale 1) while it is the only one there: click where the picture shows it.
 - Take the picture after an action in the same script, or in a later message; never in a second tool call of the
   same message: those run at the same time, and the picture shows the app as it was before.
 - A look at one region: `get_desktop_state({screenshot_out_file: "<session>/s.png"})`, then
@@ -268,7 +268,7 @@ scripts/ui.sh log 400 | grep 'bench scroll'
   differently (decorations, IME) and translucent themes are Seb's to check.
 - Key repeat (Wayland-only, `rekey_repeats` in `lib.rs`):
   `scripts/ui.sh run wtype -k End -s 300 -P Left -s 1000 -M ctrl -s 400 -p Left -m ctrl` (the first key of a run is lost).
-- Fractional scaling: `scripts/ui.sh run swaymsg output HEADLESS-1 scale 1.25`. The picture stays 1280x800 and
+- Fractional scaling: `scripts/ui.sh run swaymsg output HEADLESS-1 scale 1.25`. The picture stays 1440x900 and
   the app draws larger in it.
 
 ## Non-UI crates

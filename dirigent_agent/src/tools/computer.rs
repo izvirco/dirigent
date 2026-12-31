@@ -30,8 +30,8 @@ const SETTLE: Duration = Duration::from_millis(250);
 const RECORDING_START: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(150);
 const LABEL_CHARS: usize = 48;
-const WIDTH: u32 = 1280;
-const HEIGHT: u32 = 800;
+const WIDTH: u32 = 1440;
+const HEIGHT: u32 = 900;
 const SIZES: std::ops::RangeInclusive<f64> = 16.0..=8192.0;
 const START: Duration = Duration::from_secs(5);
 
