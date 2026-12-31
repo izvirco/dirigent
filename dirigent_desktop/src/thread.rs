@@ -1280,7 +1280,7 @@ fn inline_image<'a>(blobs: &'a Blobs, seed: u64, cx: &'a Context<Dirigent>) -> i
         // parent counts it and overlaps what follows: gpui makes both its sizes definite. And
         // the box needs its plain block parent: in a flex column, taffy takes an
         // aspect-ratio item's height from its unclamped width.)
-        let box_ = div().id(eid).w_full().max_w(px(w).min(u(w * INLINE_IMAGE_H / h))).aspect_ratio(w / h);
+        let box_ = div().id(eid).w(px(w).min(u(w * INLINE_IMAGE_H / h))).max_w_full().aspect_ratio(w / h);
         let Some(Blob { image, .. }) = blobs.get(id) else {
             return div().child(box_.rounded_md().bg(rgba(theme::t().accent))).into_any();
         };
