@@ -23,6 +23,7 @@
 - Fixed: a message typed while a new thread was starting was lost if the start failed ([#333])
 - Fixed: on Android, signing in to the forge works, and takes you back to the app ([#334])
 - Fixed: on NixOS and Debian, a second service on this machine can be listed by the machine's name ([#341])
+- Fixed: Dirigent's service starts with Tailscale off, and needs no restart when it comes up or changes address ([#342])
 
 [#323]: https://forge.sebba.dev/izvir/dirigent/changes/323
 [#324]: https://forge.sebba.dev/izvir/dirigent/changes/324
@@ -43,6 +44,7 @@
 [#333]: https://forge.sebba.dev/izvir/dirigent/changes/333
 [#334]: https://forge.sebba.dev/izvir/dirigent/changes/334
 [#338]: https://forge.sebba.dev/izvir/dirigent/changes/338
+[#342]: https://forge.sebba.dev/izvir/dirigent/changes/342
 
 ## 0.0.13
 

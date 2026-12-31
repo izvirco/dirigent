@@ -73,9 +73,9 @@ kills a command of an agent's for lack of memory, that command fails and the res
 default (`stop`) stops the unit, the service and every agent's commands with it. `Delegate=yes` lets the service give
 each command a cgroup of its own, which the kernel then kills whole. A unit of your own for the
 service needs both lines. A service that finds its port in use waits for it. A desktop on the machine takes the port
-when the service was gone for 15 seconds, and keeps it until it quits. A service that starts with the machine can be up before tailscale has addresses,
-and then listens on loopback alone until it is restarted (`systemctl --user restart dirigent`): `ssh://`, the
-way in the script names, needs loopback only (Remote hosts, below). Uninstalling: `systemctl --user disable --now dirigent`, then the unit, the link and the directory.
+when the service was gone for 15 seconds, and keeps it until it quits. The unit doesn't wait for tailscale: the service
+listens on its addresses when they come (Remote hosts, below). `ssh://`, the way in the script names, needs loopback
+only. Uninstalling: `systemctl --user disable --now dirigent`, then the unit, the link and the directory.
 Needs glibc 2.35 or newer, and nothing of a desktop's; private screens for computer use need `sway`, `wtype` and the
 driver's X libraries (below).
 
@@ -338,8 +338,11 @@ machine's name.
 The ways to reach a host:
 
 **Tailscale, no auth.** The service listens on loopback and its tailscale addresses, port 7777 (`DIRIGENT_PORT`;
-`DIRIGENT_BIND` replaces the addresses), never on a wildcard: anyone on the tailnet can use it. It asks tailscale
-for its addresses once, as it starts. In `hosts.toml`:
+`DIRIGENT_BIND` replaces the addresses: keep 127.0.0.1 among them, where a desktop looks for the machine's service),
+never on a wildcard: anyone on the tailnet can use it. It asks tailscale
+for its addresses (`tailscale ip`) as it starts and every 30 seconds from then on, or every minute where tailscale isn't
+installed, so tailscale can start, log in or change them later. An address it can't listen on is logged once and tried
+again each time (`dirigent_service/src/tailscale.rs`). With `DIRIGENT_BIND` it asks nothing. In `hosts.toml`:
 `hetzner = "hetzner"` (or `"ws://hetzner.tail1234.ts.net:7777/ws"`).
 
 **Over ssh, no auth: ssh is the auth.** `box = "ssh://[user@]host[:ssh port][/service port]"` (an ssh_config alias

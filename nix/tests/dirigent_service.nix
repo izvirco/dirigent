@@ -21,7 +21,10 @@ module: {
       systemd.tmpfiles.rules = [
         ''f /run/secrets/dirigent-proxy 0400 alice users - {"url":"http://127.0.0.1:8317","api_key":"k"}''
       ];
-      environment.systemPackages = [ pkgs.websocat ];
+      environment.systemPackages = [
+        pkgs.websocat
+        (pkgs.writeShellScriptBin "tailscale" "cat /run/tailscale-ips")
+      ];
     };
 
   testScript = ''
@@ -72,5 +75,27 @@ module: {
     assert said["own"] == ["this"] and [h["url"] for h in said["hosts"]] == ["ws://127.0.0.1:7778/ws"], said
 
     machine.succeed("su - alice -c 'dirigent_service key list' | grep -q laptop")
+
+    def listens_on(port, *ips):
+        want = " ".join(sorted(f"{ip}:{port}" for ip in ips))
+        return f"test \"$(ss -ltnH 'sport = :{port}' | awk '{{print $4}}' | sort | xargs)\" = '{want}'"
+
+    def wait_for_addresses(*ips):
+        machine.wait_until_succeeds(listens_on(7777, *ips), timeout=60)
+
+    wait_for_addresses("127.0.0.1")
+    machine.succeed("ip addr add 100.64.0.1/32 dev lo", "printf '100.64.0.1\n100.64.0.2\n' > /run/tailscale-ips")
+    wait_for_addresses("100.64.0.1", "127.0.0.1")
+    machine.succeed("ip addr add 100.64.0.2/32 dev lo", "echo 100.64.0.2 > /run/tailscale-ips")
+    wait_for_addresses("100.64.0.2", "127.0.0.1")
+    assert machine.succeed("pgrep -u alice -f /bin/dirigent_service").strip() == pid, "it restarted"
+
+    own_dirs = "--data-dir /tmp/bound/data --config-dir /tmp/bound/config"
+    machine.succeed(f"systemd-run --uid=alice -E PATH=$PATH -E DIRIGENT_PORT=7779 -E DIRIGENT_BIND=127.0.0.1 dirigent_service {own_dirs}")
+    machine.wait_for_open_port(7779)
+    machine.sleep(5)
+    machine.succeed("rm /run/tailscale-ips")
+    machine.sleep(35)
+    machine.succeed(listens_on(7779, "127.0.0.1"), listens_on(7777, "100.64.0.2", "127.0.0.1"))
   '';
 }

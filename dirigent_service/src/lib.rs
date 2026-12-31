@@ -17,6 +17,7 @@ mod resume;
 mod screen;
 mod server;
 mod storage;
+mod tailscale;
 mod title;
 pub mod tunnel;
 pub mod update;
@@ -1454,22 +1455,9 @@ pub fn data_dir() -> PathBuf {
     DIRS.get().and_then(|d| d.data.clone()).unwrap_or_else(platform::data_dir)
 }
 
-fn bind_addrs(port: u16) -> Vec<SocketAddr> {
-    let ips: Vec<IpAddr> = match std::env::var("DIRIGENT_BIND") {
-        Ok(list) => list.split(',').filter_map(|s| s.trim().parse().ok()).collect(),
-        Err(_) => std::iter::once(hosts::SERVICE_LOOPBACK).chain(tailscale_ips()).collect(),
-    };
-    ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect()
-}
-
-fn tailscale_ips() -> Vec<IpAddr> {
-    platform::command("tailscale")
-        .arg("ip")
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect())
-        .unwrap_or_default()
+fn bind_only() -> Option<Vec<IpAddr>> {
+    let list = std::env::var("DIRIGENT_BIND").ok()?;
+    Some(list.split(',').filter_map(|s| s.trim().parse().ok()).collect())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1489,7 +1477,10 @@ fn isolate_commands(run_as: RunAs) -> Result<()> {
 /// service already owns this host.
 pub async fn run(port: u16, run_as: RunAs) -> Result<()> {
     let dirs = AgentDirs { config: config_dir(), data: data_dir() };
-    let mut addrs: Vec<(SocketAddr, Option<Arc<auth::Gate>>)> = bind_addrs(port).into_iter().map(|a| (a, None)).collect();
+    let bind_only = bind_only();
+    let follow_tailscale = bind_only.is_none();
+    let ips = bind_only.unwrap_or_else(|| vec![hosts::SERVICE_LOOPBACK]);
+    let mut addrs: Vec<(SocketAddr, Option<Arc<auth::Gate>>)> = ips.into_iter().map(|ip| ((ip, port).into(), None)).collect();
     if let Some(public) = auth::load()?.public {
         info!(url = public.url.as_deref().unwrap_or("?"), "public listener on {}", public.listen);
         let gate = auth::Gate::new(&public);
@@ -1547,6 +1538,10 @@ pub async fn run(port: u16, run_as: RunAs) -> Result<()> {
             }
         }
     });
+
+    if follow_tailscale {
+        tokio::spawn(tailscale::serve(svc.clone(), port));
+    }
 
     server::serve(svc, listeners).await
 }
