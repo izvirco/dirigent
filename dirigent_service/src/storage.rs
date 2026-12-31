@@ -131,7 +131,11 @@ const WRITES_THAT_CHANGE_SUMMARIES: &[(&str, &str)] = &[
     ("UPDATE ON projects", "SELECT id FROM threads WHERE project_id = new.id"),
 ];
 
-const COLUMNS: &[(&str, &str, &str)] = &[("threads", "parent_service", "TEXT"), ("threads", "resumes", "INTEGER")];
+const COLUMNS: &[(&str, &str, &str)] = &[
+    ("threads", "parent_service", "TEXT"),
+    ("threads", "resumes", "INTEGER"),
+    ("threads", "archive_when_done", "INTEGER NOT NULL DEFAULT 0"),
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RemoteChild {
@@ -463,6 +467,15 @@ impl Storage {
     pub fn unarchive(&self, id: &str) -> Result<bool> {
         let n = self.conn.execute("UPDATE threads SET archived_at = NULL WHERE id = ?1 AND archived_at IS NOT NULL", [id])?;
         Ok(n == 1)
+    }
+
+    pub fn set_archive_when_done(&self, id: &str, archive: bool) -> Result<()> {
+        self.conn.execute("UPDATE threads SET archive_when_done = ?2 WHERE id = ?1", params![id, archive])?;
+        Ok(())
+    }
+
+    pub fn archive_when_done(&self, id: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT archive_when_done FROM threads WHERE id = ?1", [id], |r| r.get(0)).optional()?.unwrap_or(false))
     }
 
     pub fn set_snoozed(&self, id: &str, snoozed: bool) -> Result<()> {
@@ -814,6 +827,9 @@ impl Storage {
         }
         if !matches!(entry.body, Body::Store { .. }) {
             tx.execute("UPDATE threads SET updated_at = ?2 WHERE id = ?1", params![thread_id, now])?;
+        }
+        if matches!(entry.body, Body::User { .. }) {
+            self.set_archive_when_done(thread_id, false)?;
         }
         tx.commit()?;
         Ok(entry)

@@ -2,16 +2,18 @@ use crate::Service;
 use crate::remote::{self, NoReply, Remote};
 use crate::server::Conn;
 use crate::storage::{Awaited, RemoteChild};
+use crate::vcs;
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use dirigent_agent::tool::{Call, Tool, ToolOutput, ToolSpec};
 use dirigent_protocol::transcript::{Body, Entry, Stop, branch, text_of};
 use dirigent_protocol::{
-    ClientMessage, FirstPrompt, HostInfo, Notify, Project, PromptMode, Report, SearchHit, ServerMessage, ThreadSummary,
+    ClientMessage, FirstPrompt, HostInfo, Notify, Project, PromptMode, Report, SearchHit, ServerMessage, ThreadSummary, Vcs,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
 const LOCAL: &str = "local";
@@ -92,7 +94,9 @@ impl Tool for Dirigent {
                                 search: threads on every host whose name or messages contain `query`. \
                                 projects: every host's projects. \
                                 add_project: make the directory a project in dirigent. \
-                                archive / snooze / pin / abort / open (in the user's desktop): act on `thread_id`.",
+                                archive / snooze / pin / abort / open (in the user's desktop): act on `thread_id`. \
+                                archive without `thread_id`: your own thread, once you are done, and its workspace is deleted. Only \
+                                when the user asked for that and everything worked, as your last call.",
                         },
                         "thread_id": string("A thread id, or its dirigent://thread/<id> link."),
                         "task": string("spawn / new: the thread's full prompt. A `new` thread knows nothing of you or this conversation: make it self-contained."),
@@ -230,6 +234,9 @@ impl Tool for Dirigent {
                     project.path, host.name, project.id
                 )
             }
+            "archive" if p.thread_id.as_deref().is_none_or(|id| bare(id) == self.thread_id) => {
+                d.archive_myself(p.archived.unwrap_or(true)).await?.to_owned()
+            }
             action @ ("archive" | "snooze" | "pin" | "abort" | "open") => {
                 let f = d.locate(&need(&p.thread_id, "thread_id")?).await?;
                 let thread_id = f.thread.id.clone();
@@ -314,6 +321,10 @@ impl Found {
             ago(now - t.updated_at)
         )
     }
+}
+
+fn bare(id: &str) -> &str {
+    id.trim().strip_prefix(LINK).unwrap_or(id.trim())
 }
 
 fn link(id: &str, name: Option<&str>) -> String {
@@ -462,7 +473,7 @@ impl Hosts {
     }
 
     async fn locate(&mut self, id: &str) -> Result<Found> {
-        let id = id.trim().strip_prefix(LINK).unwrap_or(id.trim()).to_owned();
+        let id = bare(id).to_owned();
         let mut hosts = self.hosts().await;
         if let Some(known) = owner(&id) {
             hosts.sort_by_key(|h| h.name != known);
@@ -716,6 +727,32 @@ impl Hosts {
         }
     }
 
+    async fn archive_myself(&self, archive: bool) -> Result<&'static str> {
+        let workspace = self.svc.storage.lock().unwrap().thread_workspace(&self.me)?;
+        if let Some(workspace) = workspace.filter(|_| archive) {
+            let would_be_lost = move || {
+                let workspace = Path::new(&workspace);
+                let Some(vcs) = vcs::detect(workspace) else { return Ok(false) };
+                let dirty = vcs::status_of(vcs, workspace)?.dirty;
+                // jj has just put them in a commit, which outlives the workspace.
+                anyhow::Ok(dirty && vcs == Vcs::Git)
+            };
+            let would_be_lost = tokio::task::spawn_blocking(would_be_lost).await??;
+            anyhow::ensure!(
+                !would_be_lost,
+                "your workspace has uncommitted changes, and is deleted with the thread: commit or discard them"
+            );
+        }
+        self.svc.storage.lock().unwrap().set_archive_when_done(&self.me, archive)?;
+        Ok(match archive {
+            true => {
+                "This thread is archived once you are done, and its workspace, if it has one, is deleted. Finish with your reply. A \
+                 message from the user before that cancels it, and so does `archived: false`."
+            }
+            false => "This thread is not archived when you are done.",
+        })
+    }
+
     async fn send(&mut self, id: &str, text: &str) -> Result<Found> {
         let f = self.locate(id).await?;
         let (thread_id, text) = (f.thread.id.clone(), text.to_owned());
@@ -848,6 +885,138 @@ fn may_have(e: anyhow::Error, maybe: &str) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dirigent_agent::Out;
+    use dirigent_protocol::transcript::Event;
+
+    struct InWorkspace {
+        _dir: tempfile::TempDir,
+        svc: Arc<Service>,
+        workspace: std::path::PathBuf,
+    }
+
+    const T: &str = "t";
+
+    impl InWorkspace {
+        fn at_work() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let (repo, workspace) = (dir.path().join("repo"), dir.path().join("workspace"));
+            std::fs::create_dir(&repo).unwrap();
+            for args in [&["init", "-q"][..], &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init"]]
+            {
+                assert!(crate::platform::command("git").current_dir(&repo).args(args).status().unwrap().success());
+            }
+            vcs::add_workspace(Vcs::Git, &repo, &workspace, T, None).unwrap();
+            let dirs = dirigent_agent::config::Dirs { config: dir.path().join("config"), data: dir.path().join("data") };
+            let storage = crate::open_storage(&dirs.data).unwrap();
+            let [project, cwd] = [&repo, &workspace].map(|path| path.to_string_lossy().into_owned());
+            storage.get_or_add_project("p", &project, None, 1).unwrap();
+            storage.create_thread(T, "p", &project, None, None, 1).unwrap();
+            storage.set_cwd(T, &cwd, Some(&cwd)).unwrap();
+            let svc = Service::new(dirs, storage).unwrap();
+            svc.live.begin_run(T);
+            Self { _dir: dir, svc, workspace }
+        }
+
+        async fn asks_to_be_archived(&self) -> Result<ToolOutput> {
+            let call = Call { id: "c".into(), cancel: Default::default(), script: false };
+            Dirigent::new(Arc::downgrade(&self.svc), T).call(json!({"action": "archive"}), &call).await
+        }
+
+        fn run_ends(&self, stop: &str) {
+            self.says(json!({"type": "assistant", "content": [], "model": "m", "api": "anthropic", "stop": stop}));
+            self.svc.on_out(T, Out::Event(Event::RunEnd));
+        }
+
+        fn says(&self, body: Value) {
+            let id = uuid::Uuid::new_v4().to_string();
+            let entry = Entry { seq: 0, id, parent_id: None, at: 1, body: serde_json::from_value(body).unwrap() };
+            self.svc.on_out(T, Out::Entry(entry));
+        }
+
+        fn thread(&self) -> ThreadSummary {
+            self.svc.storage.lock().unwrap().thread(T).unwrap().unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_asked_to_be_archived_is_once_nothing_of_it_works_or_asks() {
+        let t = InWorkspace::at_work();
+        t.asks_to_be_archived().await.unwrap();
+        assert!(!t.thread().archived, "it still works");
+
+        t.svc.on_out(T, Out::Jobs { running: 1, free: 0 });
+        t.run_ends("end");
+        assert!(!t.thread().archived, "it waits for a job");
+        t.svc.on_out(T, Out::Jobs { running: 0, free: 0 });
+
+        t.svc.storage.lock().unwrap().create_thread("child", "p", "/", Some(T), None, 1).unwrap();
+        t.svc.on_out("child", Out::Ask(dirigent_protocol::Ask { id: "a".into(), questions: vec![] }));
+        t.run_ends("end");
+        assert!(!t.thread().archived, "its sub-agent asks the user");
+        t.svc.storage.lock().unwrap().take_ask("child", "a").unwrap();
+
+        t.run_ends("end");
+        assert!(t.thread().archived);
+        assert_eq!(t.thread().workspace, None);
+        let deleted = async {
+            while t.workspace.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), deleted).await.expect("its workspace is still there");
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_failed_or_heard_from_the_user_is_not_archived() {
+        let t = InWorkspace::at_work();
+        for stop in ["error", "aborted"] {
+            t.asks_to_be_archived().await.unwrap();
+            t.svc.on_out(T, Out::Jobs { running: 1, free: 0 });
+            t.run_ends(stop);
+            t.svc.on_out(T, Out::Jobs { running: 0, free: 0 });
+            t.run_ends("end");
+            assert!(!t.thread().archived, "{stop}, then its job ended");
+        }
+
+        t.asks_to_be_archived().await.unwrap();
+        let conn = Conn { id: 1, out: tokio::sync::mpsc::unbounded_channel().0, reading: Default::default(), open: Default::default() };
+        t.svc.handle(ClientMessage::Abort { id: 1, thread_id: T.into() }, &conn).await;
+        t.run_ends("end");
+        assert!(!t.thread().archived, "the user stopped it between two runs");
+
+        t.asks_to_be_archived().await.unwrap();
+        let message = FirstPrompt { text: "wait".into(), model: None, effort: None, images: vec![], title: None, tools: None };
+        let _no_model_to_send_it_to = t.svc.prompt(T, PromptMode::Steer, &message, None).await;
+        t.run_ends("end");
+        assert!(!t.thread().archived, "the user sent a message");
+
+        t.asks_to_be_archived().await.unwrap();
+        t.says(json!({"type": "user", "content": []}));
+        t.run_ends("end");
+        assert!(!t.thread().archived, "it got to a message the user had queued before");
+        assert!(t.workspace.exists());
+    }
+
+    #[tokio::test]
+    async fn a_workspace_that_a_fork_works_in_is_kept() {
+        let t = InWorkspace::at_work();
+        t.says(json!({"type": "user", "content": []}));
+        let said = t.svc.storage.lock().unwrap().last_entry_id(T).unwrap().unwrap();
+        t.svc.storage.lock().unwrap().fork_thread(T, &said, "fork", 1).unwrap();
+        t.asks_to_be_archived().await.unwrap();
+        t.run_ends("end");
+        assert!(t.thread().archived);
+        assert!(t.thread().workspace.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_thread_does_not_archive_itself_over_uncommitted_changes() {
+        let t = InWorkspace::at_work();
+        std::fs::write(t.workspace.join("new"), "work").unwrap();
+        assert!(t.asks_to_be_archived().await.is_err());
+        t.run_ends("end");
+        assert!(!t.thread().archived);
+    }
 
     #[test]
     fn turns_are_the_current_branch_without_its_work() {

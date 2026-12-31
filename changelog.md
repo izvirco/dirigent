@@ -1,9 +1,11 @@
 ## 0.0.14 (draft)
 
+- Ask an agent to archive itself when done: its thread is archived and its workspace deleted ([#327])
 - A host that can't be reached says why, right under it in Settings › Hosts ([#328])
 - Table columns in messages are as wide as their text, not all the same width ([#332])
 - An open Workpool shows its header above its threads too, not only below ([#331])
 
+[#327]: https://forge.sebba.dev/izvir/dirigent/changes/327
 [#328]: https://forge.sebba.dev/izvir/dirigent/changes/328
 [#332]: https://forge.sebba.dev/izvir/dirigent/changes/332
 [#331]: https://forge.sebba.dev/izvir/dirigent/changes/331
