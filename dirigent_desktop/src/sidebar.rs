@@ -5,7 +5,7 @@ use crate::hosts;
 use crate::icons::icon;
 use crate::island::Part;
 use crate::menu::{self, Side};
-use crate::projects::{self, Group};
+use crate::projects::{self, Group, HostState};
 use crate::proxy;
 use crate::ruler;
 use crate::snooze;
@@ -296,7 +296,7 @@ fn update_button(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyEleme
             }
         }
         let hosts: Vec<AnyElement> =
-            offers().map(|(host, offer)| host_update(&host.name, offer, host.threads_a_restart_would_cut_off(), cx)).collect();
+            offers().map(|(host, offer)| host_update(host, offer, host.threads_a_restart_would_cut_off(), cx)).collect();
         if !items.is_empty() && !hosts.is_empty() {
             items.push(menu::separator());
         }
@@ -313,9 +313,9 @@ fn working(busy: usize) -> String {
     if busy == 1 { "1 agent working".to_owned() } else { format!("{busy} agents working") }
 }
 
-fn host_update(host: &str, offer: &Offer, busy: usize, cx: &mut Context<Dirigent>) -> AnyElement {
-    let id = format!("update-host-{host}");
-    let name = host.to_owned();
+fn host_update(h: &HostState, offer: &Offer, busy: usize, cx: &mut Context<Dirigent>) -> AnyElement {
+    let id = format!("update-host-{}", h.name);
+    let (name, host) = (h.name.clone(), h.shown_name());
     match offer.stage {
         Stage::Installing { .. } => menu::disabled(id, format!("Updating {host} to {}…", offer.version)),
         Stage::WhenIdle { .. } => {
@@ -333,8 +333,8 @@ fn host_update(host: &str, offer: &Offer, busy: usize, cx: &mut Context<Dirigent
 }
 
 fn proxy_update_button(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
-    let (host, update) = this.hosts.iter().find_map(|h| Some((h.name.clone(), h.proxy_update.as_ref()?)))?;
-    let tip = proxy::outdated(update, (this.hosts.len() > 1).then_some(host.as_str()));
+    let (h, update) = this.hosts.iter().find_map(|h| Some((h, h.proxy_update.as_ref()?)))?;
+    let (host, tip) = (h.name.clone(), proxy::outdated(update, (this.hosts.len() > 1).then_some(h.shown_name())));
     let button = theme::tinted_icon_button("proxy-update", "triangle-alert", theme::t().warn, cx, move |this, cx| {
         this.open_proxy_settings(Some(host.clone()), cx)
     });
@@ -648,7 +648,7 @@ fn draft_card(d: &DraftThread, vcs: String, this: &Dirigent, cx: &mut Context<Di
     let (host, place, whole_place) = match target {
         Some(t) => {
             let project = this.name_of_project(&t.host, &t.project_id);
-            (t.host.as_str(), project.clone(), format!("{project}, {}", t.host))
+            (t.host.as_str(), project.clone(), format!("{project}, {}", this.host_name(&t.host)))
         }
         None => (hosts::LOCAL, "No project".to_owned(), "No project".to_owned()),
     };
@@ -735,7 +735,7 @@ fn thread_specs(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, thi
         1 => "1 job left running".into(),
         n => format!("{n} jobs left running"),
     };
-    let place = format!("{}, {host}", this.project_name(host, t));
+    let place = format!("{}, {}", this.project_name(host, t), this.host_name(host));
     let title = t.name.clone().unwrap_or_else(|| "Untitled".into());
     specs(title, [place, model_label(t.model.as_deref(), t.effort.as_deref()), vcs, run, free])
 }

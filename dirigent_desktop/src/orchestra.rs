@@ -227,7 +227,7 @@ fn thread_row(
                 .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
                 .child(t.name.clone().unwrap_or_else(|| "Untitled".into())),
         )
-        .children(elsewhere.map(|h| small(h.to_owned()).max_w(u(96.)).truncate()))
+        .children(elsewhere.map(|h| small(this.host_name(h)).max_w(u(96.)).truncate()))
         .child(small(model).max_w(u(120.)).truncate())
         .child(time)
         .into_any_element()

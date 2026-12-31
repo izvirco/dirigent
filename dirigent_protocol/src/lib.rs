@@ -716,9 +716,13 @@ pub enum ServerMessage {
         reply_to: u64,
         hits: Vec<SearchHit>,
     },
+    /// Reply to `ListHosts`. `own`: the names `hosts.toml` has for this host itself, which are
+    /// not in `hosts`.
     Hosts {
         reply_to: u64,
         hosts: Vec<HostInfo>,
+        #[serde(default)]
+        own: Vec<String>,
     },
     /// Reply to `CheckUpdate`: the version `InstallUpdate` would install. `None`: the service
     /// runs its channel's latest release, or isn't one that updates itself.
@@ -1505,6 +1509,7 @@ mod tests {
         roundtrip(ServerMessage::Hosts {
             reply_to: 1,
             hosts: vec![HostInfo { name: "h".into(), url: "ws://h:7777/ws".into(), bearer: Some("dk_x".into()), error: None }],
+            own: vec!["me".into()],
         });
         roundtrip(ServerMessage::Search { reply_to: 1, hits: vec![SearchHit { thread_id: "t".into(), snippet: "…sqlite…".into() }] });
         let p = Project { id: "p".into(), path: "/x".into(), origin: Some("github.com/a/b".into()), created_at: 1 };

@@ -337,10 +337,11 @@ fn titles(this: &Dirigent, declared: bool, cx: &mut Context<Dirigent>) -> Div {
             .collect();
         if items.is_empty() {
             let host = this.default_host().map_or(hosts::LOCAL, |h| h.name.as_str());
+            let name = this.host_name(host);
             items.push(menu::header(if this.connected(host) {
-                format!("No models: set up the proxy of {host} first (Proxy)")
+                format!("No models: set up the proxy of {name} first (Proxy)")
             } else {
-                format!("No models yet: {host} is still connecting")
+                format!("No models yet: {name} is still connecting")
             }));
         }
         menu::popup(Side::BelowRight { trigger_h: 26. }, items, cx)

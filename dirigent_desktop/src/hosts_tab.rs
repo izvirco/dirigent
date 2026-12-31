@@ -111,7 +111,8 @@ impl Dirigent {
     }
 
     pub fn edit_host_form(&mut self, name: &str, cx: &mut Context<Self>) {
-        let Some(host) = self.host(name).map(|h| h.config.clone()) else { return };
+        let entry = |h: &HostState| h.listed_as.get(name).or((h.name == name).then_some(&h.config)).cloned();
+        let Some(host) = self.hosts.iter().find_map(entry) else { return };
         let key = match &host.auth {
             Auth::Key(key) => key.clone(),
             _ => String::new(),
@@ -250,11 +251,14 @@ pub fn list(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
         .hosts
         .iter()
         .map(|h| match form {
-            Some(f) if editing == Some(h.name.as_str()) => form_card(this, f, cx).into_any_element(),
-            _ => row(this, h, h.name != hosts::LOCAL && !declared, cx).into_any_element(),
+            Some(f) if editing == Some(h.shown_name()) => form_card(this, f, cx).into_any_element(),
+            _ => {
+                let entry = Some(h.shown_name()).filter(|name| *name != hosts::LOCAL && !declared);
+                row(this, h, entry.map(str::to_owned), cx).into_any_element()
+            }
         })
         .collect();
-    let in_rows = editing.is_some_and(|e| this.hosts.iter().any(|h| h.name == e));
+    let in_rows = editing.is_some_and(|e| this.hosts.iter().any(|h| h.shown_name() == e));
     let below = match form {
         Some(f) if !in_rows => Some(form_card(this, f, cx).mt_2()),
         Some(_) => None,
@@ -264,12 +268,20 @@ pub fn list(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
     theme::stack().children(rows).children(below)
 }
 
-fn row(this: &Dirigent, h: &HostState, editable: bool, cx: &mut Context<Dirigent>) -> Stateful<Div> {
+fn address(h: &HostState) -> String {
+    let mut listed_as = h.listed_as.keys().map(String::as_str);
+    match (listed_as.next(), listed_as.collect::<Vec<_>>()) {
+        (None, _) => h.config.url.clone(),
+        (Some(_), others) if others.is_empty() => "this machine".into(),
+        (Some(_), others) => format!("this machine, also listed as {}", others.join(", ")),
+    }
+}
+
+fn row(this: &Dirigent, h: &HostState, entry: Option<String>, cx: &mut Context<Dirigent>) -> Stateful<Div> {
     let t = theme::t();
     let name = h.name.clone();
     let state = state(this, h, cx);
     let auth = HostAuth::of(&h.config).tag();
-    let edit = name.clone();
     let line = div()
         .flex()
         .flex_row()
@@ -277,7 +289,7 @@ fn row(this: &Dirigent, h: &HostState, editable: bool, cx: &mut Context<Dirigent
         .gap_3()
         .h(u(ROW_H))
         .child(theme::dot(state.dot))
-        .child(name_cell(name.clone(), 110.))
+        .child(name_cell(h.shown_name().to_owned(), 110.))
         .when(!theme::compact(), |d| {
             d.child(
                 div()
@@ -287,12 +299,12 @@ fn row(this: &Dirigent, h: &HostState, editable: bool, cx: &mut Context<Dirigent
                     .font_family(this.fonts.mono.clone())
                     .text_size(text::sm())
                     .text_color(rgba(t.fg_1))
-                    .child(h.config.url.clone()),
+                    .child(address(h)),
             )
             .child(div().w(u(64.)).flex_shrink_0().text_size(text::sm()).text_color(rgba(t.fg_2)).children(auth))
         })
         .child(div().when(!theme::compact(), |d| d.min_w(u(104.))).flex_shrink_0().flex().flex_row().child(state.word))
-        .child(actions(&name, editable, cx));
+        .child(actions(entry.as_deref(), cx));
     let error = state.error.map(|e| {
         let under_the_name = theme::dot(state.dot).invisible();
         let text = div().flex_1().min_w_0().text_size(text::sm()).text_color(rgba(t.error)).child(e);
@@ -303,8 +315,8 @@ fn row(this: &Dirigent, h: &HostState, editable: bool, cx: &mut Context<Dirigent
         .group("host-row")
         .px_2()
         .rounded_md()
-        .when(editable, |d| {
-            d.cursor_pointer().hover(|d| d.bg(rgba(t.hover))).on_click(cx.listener(move |this, _, _, cx| this.edit_host_form(&edit, cx)))
+        .when_some(entry, |d, entry| {
+            d.cursor_pointer().hover(|d| d.bg(rgba(t.hover))).on_click(cx.listener(move |this, _, _, cx| this.edit_host_form(&entry, cx)))
         })
         .child(line)
         .children(error)
@@ -331,7 +343,7 @@ fn state(this: &Dirigent, h: &HostState, cx: &mut Context<Dirigent>) -> RowState
     }
 }
 
-fn actions(name: &str, editable: bool, cx: &mut Context<Dirigent>) -> Div {
+fn actions(entry: Option<&str>, cx: &mut Context<Dirigent>) -> Div {
     let t = theme::t();
     let button = |id: String, icon_name: &'static str| {
         div()
@@ -345,15 +357,15 @@ fn actions(name: &str, editable: bool, cx: &mut Context<Dirigent>) -> Div {
             .hover(|d| d.bg(rgba(t.line)))
             .child(icon(icon_name, t.fg_1))
     };
-    let (edit, remove) = (name.to_owned(), name.to_owned());
-    theme::revealed(div(), "host-row", false).w(u(48.)).flex_shrink_0().flex().flex_row().when(editable, |d| {
-        d.child(button(format!("edit-host/{name}"), "pencil").tooltip(theme::tooltip("Edit")).on_click(cx.listener(
+    theme::revealed(div(), "host-row", false).w(u(48.)).flex_shrink_0().flex().flex_row().when_some(entry, |d, name| {
+        let (edit, remove) = (name.to_owned(), name.to_owned());
+        d.child(button(format!("edit-host/{name}"), "pencil").tooltip(theme::tooltip(format!("Edit {name}"))).on_click(cx.listener(
             move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.edit_host_form(&edit, cx)
             },
         )))
-        .child(button(format!("rm-host/{name}"), "x").tooltip(theme::tooltip("Remove")).on_click(cx.listener(
+        .child(button(format!("rm-host/{name}"), "x").tooltip(theme::tooltip(format!("Remove {name}"))).on_click(cx.listener(
             move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.remove_host(&remove, cx)

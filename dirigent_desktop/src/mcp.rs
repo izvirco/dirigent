@@ -373,7 +373,8 @@ impl Dirigent {
             config_from(base, &text(&m.run), &text(&m.env_or_headers), &text(&m.client), &text(&m.description))
         };
         let host = self.shown_host.host.clone();
-        let made = made.and_then(|config| if self.connected(&host) { Ok(config) } else { Err(format!("{host} is offline")) });
+        let made =
+            made.and_then(|config| if self.connected(&host) { Ok(config) } else { Err(format!("{} is offline", self.host_name(&host))) });
         match made {
             Ok(config) => {
                 let id = self.request(&host, |id| ClientMessage::SaveMcpServer { id, name: name.clone(), config });

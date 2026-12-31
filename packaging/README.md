@@ -307,8 +307,35 @@ the management key not.
 A remote host runs `dirigent_service` (`install.sh --headless` or the Windows installer's task, above; the nix
 package or the NixOS module below; a desktop's embedded service works the same) and a
 desktop lists it in its `hosts.toml` (Settings › Hosts, or `<config dir>/hosts.toml` by hand; the file's header
-has the forms). The service's agents reach the hosts in its own `hosts.toml` (the `dirigent` tool). The ways to
-reach one:
+has the forms). The service's agents reach the hosts in its own `hosts.toml` (the `dirigent` tool).
+
+**One file for every machine.** `hosts.toml` can list the machine it is on, so the same file can go on all of them.
+The entry for the machine's own service is another name for `local`. The desktop shows that host once, by the
+entry's name, and has one connection to it. What it keeps of the host stays under `local`, whether the entry comes or
+goes. The `dirigent` tool takes either name, and says which entry it is: `local (granite)`.
+
+An entry is the machine's own (`Host::is_local` in `dirigent_service/src/hosts.rs`) if its address is one of these:
+
+- `ws://` to this machine, by name or by IP address, at the port of its service (`DIRIGENT_PORT`, else 7777, or 7776
+  for a nightly)
+- the `[public] url` in the service's `service.toml`
+
+Two services on one machine have different ports and public urls, so each finds its own entry. Dirigent doesn't
+connect to find out: a public service may lack the login for its own address. Nor does it go by the `service_id` a
+host tells on connect: that is in `service.db`, so a data dir copied to another machine has the same one. A name
+that doesn't resolve yet, as before tailscale is up, is an offline host: Dirigent looks again before each connect,
+until it finds that the entry is the machine's own.
+
+When in doubt, an entry is another host, which shows the machine's threads a second time. That is so for an `ssh://`
+address (a forwarded port of this machine can lead to another), for a service behind a TLS proxy without a
+`[public] url`, and for a machine's second IPv4 address in one network. Every machine needs a version from 0.0.14 on.
+Don't share `service.toml` as well: a machine with another's `[public] url` takes that one's entry for its own.
+
+NixOS and Debian resolve a machine's own name to a loopback address where no service listens (127.0.0.2,
+127.0.1.1). Dirigent connects to 127.0.0.1 instead, which is how one service on a machine reaches another by the
+machine's name.
+
+The ways to reach a host:
 
 **Tailscale, no auth.** The service listens on loopback and its tailscale addresses, port 7777 (`DIRIGENT_PORT`;
 `DIRIGENT_BIND` replaces the addresses), never on a wildcard: anyone on the tailnet can use it. It asks tailscale

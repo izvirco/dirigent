@@ -482,7 +482,7 @@ fn mine(s: &State) -> Model {
     Model::new(s.since, bucket, slots, series, &s.mine, false)
 }
 
-fn proxy(s: &State, now: i64) -> Model {
+fn proxy(s: &State, now: i64, host_name: &dyn Fn(&str) -> String) -> Model {
     let bucket = s.bucket();
     let at_now = s.since <= now && now < s.until;
     // Up to the slot now is in: what comes after is the resets'.
@@ -494,7 +494,7 @@ fn proxy(s: &State, now: i64) -> Model {
     let mut live: HashMap<String, (f64, Option<i64>)> = HashMap::new();
     for (host, p) in &s.proxies {
         for a in &p.accounts {
-            let detail = if many { format!("{} · {host}", a.provider) } else { a.provider.clone() };
+            let detail = if many { format!("{} · {}", a.provider, host_name(host)) } else { a.provider.clone() };
             let mut line = Series::new(account_key(host, &a.id), a.name.clone(), detail, slots);
             let mut sampled: Vec<Option<f64>> = vec![None; slots];
             for x in p.samples.iter().filter(|x| x.account == a.id && x.limit == limit) {
@@ -673,7 +673,7 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
     let model = Rc::new(match s.tab {
         Tab::Mine => mine(s),
         Tab::Board => board(lb.board.as_ref(), &s.board, lb.active(&this.forge.status).map(|a| a.id.as_str()), &lb.avatars),
-        Tab::Proxy => proxy(s, now_ms()),
+        Tab::Proxy => proxy(s, now_ms(), &|host| this.host_name(host)),
     });
     let hover_slot = s.hover.and_then(|p| Layout::new(*s.plot.borrow(), &model).slot_at(p.x));
     let (when, hero, list) = match s.tab {
@@ -975,19 +975,20 @@ fn proxy_notice(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<Div> {
     let s = &this.usage;
     let t = theme::t();
     let line = |color: u32| div().min_w_0().text_size(text::sm()).text_color(rgba(color));
-    let mut errors: Vec<String> = s.proxies.iter().filter_map(|(host, p)| Some(format!("{host}: {}", p.error.as_ref()?))).collect();
+    let mut errors: Vec<String> =
+        s.proxies.iter().filter_map(|(host, p)| Some(format!("{}: {}", this.host_name(host), p.error.as_ref()?))).collect();
     errors.sort();
     if !errors.is_empty() {
         return Some(div().flex().flex_col().gap_1().pb_3().children(errors.into_iter().map(|e| line(t.error).child(e))));
     }
-    let (why, host) = unlisted(&s.proxies)?;
+    let (why, host) = unlisted(&s.proxies, &|host| this.host_name(host))?;
     let setup = theme::button("proxy-setup", "settings", "Set up in Settings")
         .text_size(text::sm())
         .on_click(cx.listener(move |this, _, _, cx| this.open_proxy_settings(host.clone(), cx)));
     Some(div().flex().flex_row().items_center().gap_3().pb_3().child(line(t.fg_1).child(why)).child(setup))
 }
 
-fn unlisted(proxies: &HashMap<String, Proxy>) -> Option<(String, Option<String>)> {
+fn unlisted(proxies: &HashMap<String, Proxy>, host_name: &dyn Fn(&str) -> String) -> Option<(String, Option<String>)> {
     if proxies.is_empty() || proxies.values().any(|p| !p.accounts.is_empty()) {
         return None;
     }
@@ -996,7 +997,8 @@ fn unlisted(proxies: &HashMap<String, Proxy>) -> Option<(String, Option<String>)
     keyless.sort();
     match keyless.first() {
         Some(host) => {
-            let why = format!("{}: no management key for the proxy, so its accounts can't be read", keyless.join(", "));
+            let names: Vec<String> = keyless.iter().map(|host| host_name(host)).collect();
+            let why = format!("{}: no management key for the proxy, so its accounts can't be read", names.join(", "));
             Some((why, Some((*host).to_owned())))
         }
         None if proxies.values().all(|p| p.url.is_empty()) => Some(("No host has a CLIProxyAPI set up".into(), None)),
@@ -1713,7 +1715,7 @@ mod tests {
             },
         );
         assert_eq!((s.limits(), s.limit()), (vec!["7d", "7d_oi"], "7d"));
-        let m = proxy(&s, now_ms());
+        let m = proxy(&s, now_ms(), &str::to_owned);
         let used = |x: &Series| x.slots.iter().take(5).map(|t| t.used).collect::<Vec<_>>();
         let (a, b) = (&m.accounts[0], &m.accounts[1]);
         assert_eq!((a.label.as_str(), a.from, a.member_of.as_deref()), ("a", m.slots, None));
@@ -1727,7 +1729,7 @@ mod tests {
         assert_eq!((s.proxies["local"].accounts.len(), s.proxies["local"].samples.len()), (2, 0));
         let theirs = Proxy { url: "http://q".into(), accounts: vec![account("b", vec![limit("7d", 0.1, 0)])], ..Proxy::default() };
         s.proxies.insert("remote".into(), theirs);
-        let m = proxy(&s, now_ms());
+        let m = proxy(&s, now_ms(), &str::to_owned);
         let rows = |m: &Model| m.accounts.iter().map(|x| (x.key.clone(), x.detail.clone())).collect::<Vec<_>>();
         let want = [("local/a", "claude · local"), ("local/b", "claude · local"), ("remote/b", "claude · remote")];
         assert_eq!(rows(&m), want.map(|(key, detail)| (key.to_owned(), detail.to_owned())));
@@ -1769,7 +1771,7 @@ mod tests {
                 ..Proxy::default()
             },
         );
-        let m = proxy(&s, now);
+        let m = proxy(&s, now, &str::to_owned);
         let (claude, codex) = (&m.series[0], &m.series[1]);
         assert_eq!(
             (claude.label.as_str(), claude.color, codex.label.as_str(), codex.color),
@@ -1786,9 +1788,12 @@ mod tests {
         let mut later = State { limit: "7d".into(), proxies: s.proxies.clone(), ..State::default() };
         let tomorrow = local(now + DAY).date_naive();
         later.set_custom(tomorrow, tomorrow);
-        assert!(proxy(&later, now).series.iter().all(|l| l.pool.as_ref().unwrap().now.is_none()), "a window after now has no now");
+        assert!(
+            proxy(&later, now, &str::to_owned).series.iter().all(|l| l.pool.as_ref().unwrap().now.is_none()),
+            "a window after now has no now"
+        );
         s.proxy.hidden.insert("local/x".into());
-        let pool = proxy(&s, now).series.remove(0).pool.unwrap();
+        let pool = proxy(&s, now, &str::to_owned).series.remove(0).pool.unwrap();
         assert_eq!((pool.capacity, pool.used_now), (1., 0.25));
         assert_eq!(provider_color("gemini"), provider_color("gemini"));
         assert_ne!(provider_color("gemini"), provider_color("claude"));
@@ -1819,7 +1824,8 @@ mod tests {
     #[test]
     fn proxy_without_accounts_says_why() {
         let proxy = |url: &str, management_key: bool| Proxy { url: url.into(), key: !url.is_empty(), management_key, ..Proxy::default() };
-        let why = |hosts: &[(&str, &Proxy)]| unlisted(&hosts.iter().map(|(host, p)| (host.to_string(), (*p).clone())).collect());
+        let why =
+            |hosts: &[(&str, &Proxy)]| unlisted(&hosts.iter().map(|(host, p)| (host.to_string(), (*p).clone())).collect(), &str::to_owned);
         let (none, keyless, read) = (proxy("", false), proxy("http://p", false), proxy("http://p", true));
         assert_eq!(why(&[]), None);
         assert_eq!(why(&[("local", &none)]), Some(("No host has a CLIProxyAPI set up".into(), None)));

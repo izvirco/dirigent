@@ -101,7 +101,7 @@ impl Tool for Dirigent {
                         },
                         "thread_id": string("A thread id, or its dirigent://thread/<id> link."),
                         "task": string("spawn / new: the thread's full prompt. A `new` thread knows nothing of you or this conversation: make it self-contained."),
-                        "host": string("spawn / new / add_project: a host name from `projects` (default \"local\", the host you run on). A sub-agent on another host sees that host's checkout of the project, not your files: push the commits it needs and pass a commit id as `base` (a commit id resolves in git and jj alike, a branch name doesn't after a fetch); it returns its work as pushed commits or in its reply."),
+                        "host": string("spawn / new / add_project: a host name from `projects` (default \"local\", the host you run on; `projects` says what else it is called). A sub-agent on another host sees that host's checkout of the project, not your files: push the commits it needs and pass a commit id as `base` (a commit id resolves in git and jj alike, a branch name doesn't after a fetch); it returns its work as pushed commits or in its reply."),
                         "project": string("new, or spawn on another host: a project id or path on that host (default: your project; on another host, the one with the same git origin). add_project: the directory's path there, absolute or under `~/`."),
                         "report": {
                             "type": "string",
@@ -143,13 +143,16 @@ impl Tool for Dirigent {
             "spawn" => {
                 let name = need(&p.name, "name")?;
                 let task = need(&p.task, "task")?;
-                let (id, on) = match p.host.as_deref().filter(|h| *h != LOCAL) {
-                    None => (d.spawn(&p, &name, &task).await?, String::new()),
-                    Some(host) => {
-                        let spawned = d.spawn_remote(&p, host, &name, &task).await?;
-                        let place = if spawned.workspace { ", in a workspace of its own" } else { "" };
-                        (spawned.thread_id, format!(" It runs on {host}{place}."))
-                    }
+                let host = match p.host.as_deref().filter(|h| *h != LOCAL) {
+                    None => d.this.clone(),
+                    Some(host) => d.host(host).await?,
+                };
+                let (id, on) = if host.name == LOCAL {
+                    (d.spawn(&p, &name, &task).await?, String::new())
+                } else {
+                    let spawned = d.spawn_remote(&p, &host, &name, &task).await?;
+                    let place = if spawned.workspace { ", in a workspace of its own" } else { "" };
+                    (spawned.thread_id, format!(" It runs on {}{place}.", host.name))
                 };
                 let what = if p.report == Some(Report::Done) { "that it finished" } else { "its reply" };
                 let when = if p.notify == Some(Notify::WhenIdle) { " (once your turn has ended)" } else { "" };
@@ -167,7 +170,7 @@ impl Tool for Dirigent {
                     "Started {} on {} in {path}. It is the user's now: you won't hear from it. Put that link in your reply so the \
                      user can open it.",
                     f.link(),
-                    f.host.name
+                    f.on
                 )
             }
             "send" => {
@@ -225,9 +228,9 @@ impl Tool for Dirigent {
                         _ => d.projects(&host).await.map(|projects| projects.into_iter().map(project).collect()),
                     };
                     lines.push(match listed {
-                        Err(e) => format!("{}: not reached ({e:#})", host.name),
-                        Ok(listed) if listed.is_empty() => format!("{}:\n  (no {what})", host.name),
-                        Ok(listed) => format!("{}:\n{}", host.name, listed.join("\n")),
+                        Err(e) => format!("{}: not reached ({e:#})", d.names(&host)),
+                        Ok(listed) if listed.is_empty() => format!("{}:\n  (no {what})", d.names(&host)),
+                        Ok(listed) => format!("{}:\n{}", d.names(&host), listed.join("\n")),
                     });
                 }
                 lines.extend(d.unlisted().map(|why| format!("hosts.toml: not read ({why})")));
@@ -238,7 +241,9 @@ impl Tool for Dirigent {
                 let project = d.add_project(&host, &need(&p.project, "project")?).await?;
                 format!(
                     "{} is a project on {} (id={}): on the user's Projects page, not pinned to their sidebar. `new` starts threads in it.",
-                    project.path, host.name, project.id
+                    project.path,
+                    d.names(&host),
+                    project.id
                 )
             }
             "archive" if p.thread_id.as_deref().is_none_or(|id| bare(id) == self.thread_id) => {
@@ -273,7 +278,7 @@ impl Tool for Dirigent {
                 match done {
                     "open" => format!(
                         "Asked the desktops connected to {0} to open {1} (a desktop that doesn't connect to {0} won't).",
-                        f.host.name,
+                        f.on,
                         f.link()
                     ),
                     done => format!("{done} {}.", f.link()),
@@ -307,6 +312,7 @@ fn pick_model(p: &Input, me: &ThreadSummary, host: &str, served: &[ModelInfo]) -
 
 struct Found {
     host: HostInfo,
+    on: String,
     thread: ThreadSummary,
     project: Option<Project>,
     snippet: Option<String>,
@@ -336,7 +342,7 @@ impl Found {
         format!(
             "- {} [{status}{jobs}] host={}{project}{cwd} model={}{effort}{parent} updated {} ago{snippet}",
             self.link(),
-            self.host.name,
+            self.on,
             t.model.as_deref().unwrap_or("?"),
             ago(now - t.updated_at)
         )
@@ -365,11 +371,18 @@ struct RemoteSpawn {
     workspace: bool,
 }
 
+#[derive(Default)]
+struct Listed {
+    hosts: Vec<HostInfo>,
+    own_names: Vec<String>,
+    error: Option<String>,
+}
+
 struct Hosts {
     svc: Arc<Service>,
     me: String,
     this: HostInfo,
-    hosts: Option<(Vec<HostInfo>, Option<String>)>,
+    hosts: Option<Listed>,
     remotes: HashMap<String, Arc<Remote>>,
     projects: HashMap<String, Vec<Project>>,
     next: u64,
@@ -430,24 +443,39 @@ impl Hosts {
 
     async fn hosts(&mut self) -> Vec<HostInfo> {
         if self.hosts.is_none() {
-            let listed = match self.local(ClientMessage::ListHosts { id: 0 }).await {
-                ServerMessage::Hosts { hosts, .. } => (hosts, None),
-                ServerMessage::Error { message, .. } => (vec![], Some(message)),
-                _ => (vec![], Some("the service didn't list its hosts".into())),
+            let mut listed = match self.local(ClientMessage::ListHosts { id: 0 }).await {
+                ServerMessage::Hosts { hosts, own, .. } => Listed { hosts, own_names: own, error: None },
+                ServerMessage::Error { message, .. } => Listed { error: Some(message), ..Default::default() },
+                _ => Listed { error: Some("the service didn't list its hosts".into()), ..Default::default() },
             };
-            self.hosts = Some((std::iter::once(self.this.clone()).chain(listed.0).collect(), listed.1));
+            listed.hosts.insert(0, self.this.clone());
+            self.hosts = Some(listed);
         }
-        self.hosts.as_ref().map(|(hosts, _)| hosts.clone()).unwrap_or_default()
+        self.hosts.as_ref().map(|listed| listed.hosts.clone()).unwrap_or_default()
     }
 
     async fn host(&mut self, name: &str) -> Result<HostInfo> {
         let hosts = self.hosts().await;
-        let names = hosts.iter().map(|h| h.name.as_str()).collect::<Vec<_>>().join(", ");
+        if self.own_names().iter().any(|own| own == name) {
+            return Ok(self.this.clone());
+        }
+        let names = hosts.iter().map(|h| self.names(h)).collect::<Vec<_>>().join(", ");
         hosts.into_iter().find(|h| h.name == name).ok_or_else(|| anyhow!("no host \"{name}\"; hosts: {names}"))
     }
 
+    fn own_names(&self) -> &[String] {
+        self.hosts.as_ref().map(|listed| listed.own_names.as_slice()).unwrap_or_default()
+    }
+
+    fn names(&self, host: &HostInfo) -> String {
+        match self.own_names() {
+            own if host.name == LOCAL && !own.is_empty() => format!("{LOCAL} ({})", own.join(", ")),
+            _ => host.name.clone(),
+        }
+    }
+
     fn unlisted(&self) -> Option<String> {
-        self.hosts.as_ref()?.1.clone()
+        self.hosts.as_ref()?.error.clone()
     }
 
     async fn threads(&mut self, host: &HostInfo) -> Result<Vec<ThreadSummary>> {
@@ -489,7 +517,7 @@ impl Hosts {
             self.projects.insert(host.name.clone(), projects);
         }
         let project = self.projects[&host.name].iter().find(|p| Some(&p.id) == thread.project_id.as_ref()).cloned();
-        Found { host: host.clone(), thread, project, snippet }
+        Found { host: host.clone(), on: self.names(host), thread, project, snippet }
     }
 
     async fn locate(&mut self, id: &str) -> Result<Found> {
@@ -530,6 +558,10 @@ impl Hosts {
         let me = self.me().await?;
         let project_id = me.project_id.clone().ok_or_else(|| anyhow!("no project to spawn in"))?;
         let local = self.this.clone();
+        if let Some(want) = p.project.as_deref().filter(|_| p.host.as_deref().is_some_and(|h| h != LOCAL)) {
+            let there = self.pick_project(&local, Some(want), &me).await?;
+            anyhow::ensure!(there.id == project_id, "you run on this host, where a sub-agent works in your project: use `new` for {want}");
+        }
         let (model, effort) = pick_model(p, &me, LOCAL, &self.models(&local).await?)?;
         let tail = match p.report {
             Some(Report::Done) => "When you finish, it is told that you did and may read your final reply",
@@ -564,19 +596,18 @@ impl Hosts {
         }
     }
 
-    async fn spawn_remote(&mut self, p: &Input, host: &str, name: &str, task: &str) -> Result<RemoteSpawn> {
+    async fn spawn_remote(&mut self, p: &Input, host: &HostInfo, name: &str, task: &str) -> Result<RemoteSpawn> {
         let local = self.this.clone();
         let threads = self.threads(&local).await?;
         let by_id = |id: &str| threads.iter().find(|t| t.id == id);
         let me = by_id(&self.me).cloned().ok_or_else(|| anyhow!("no thread {} here", self.me))?;
         let mut lineage = std::iter::successors(Some(&me), |t| t.parent_id.as_deref().and_then(by_id)).take(64);
         anyhow::ensure!(!lineage.any(|t| t.parent_service.is_some()), "a sub-agent of another host's thread spawns on its own host only");
-        let host = self.host(host).await?;
-        let project = self.pick_project(&host, p.project.as_deref(), &me).await?;
-        let (model, effort) = pick_model(p, &me, &host.name, &self.models(&host).await?)?;
+        let project = self.pick_project(host, p.project.as_deref(), &me).await?;
+        let (model, effort) = pick_model(p, &me, &host.name, &self.models(host).await?)?;
         let thread_id = uuid::Uuid::now_v7().to_string();
         let probe = |id| ClientMessage::WaitThread { id, thread_id: thread_id.clone(), seen: None };
-        match self.any_reply(&host, probe).await? {
+        match self.any_reply(host, probe).await? {
             ServerMessage::ThreadSettled { settled: None, .. } => {}
             ServerMessage::Error { message, .. } => {
                 bail!("{0} can't report a sub-agent's end ({message}): update {0} to spawn there", host.name)
@@ -586,7 +617,7 @@ impl Hosts {
         let workspace = match p.workspace {
             Some(workspace) => workspace,
             None => {
-                let status = self.request(&host, |id| ClientMessage::VcsStatus { id, path: project.path.clone() }).await?;
+                let status = self.request(host, |id| ClientMessage::VcsStatus { id, path: project.path.clone() }).await?;
                 matches!(status, ServerMessage::VcsStatus { vcs: Some(_), .. })
             }
         };
@@ -614,7 +645,7 @@ impl Hosts {
             seen: None,
             state: Awaited::Working,
         };
-        let remote = self.remote(&host).await?;
+        let remote = self.remote(host).await?;
         self.next += 1;
         let create = ClientMessage::CreateThread {
             id: self.next,
@@ -691,7 +722,7 @@ impl Hosts {
             bail!("the thread wasn't created")
         };
         learn(&thread.id, Some(&host.name));
-        Ok(Found { host, thread: *thread, project: Some(project), snippet: None })
+        Ok(Found { on: self.names(&host), host, thread: *thread, project: Some(project), snippet: None })
     }
 
     async fn pick_project(&mut self, host: &HostInfo, want: Option<&str>, me: &ThreadSummary) -> Result<Project> {
@@ -910,9 +941,13 @@ mod tests {
             Self { _dir: dir, svc, workspace }
         }
 
-        async fn asks_to_be_archived(&self) -> Result<ToolOutput> {
+        async fn calls(&self, input: Value) -> Result<ToolOutput> {
             let call = Call { id: "c".into(), cancel: Default::default(), script: false };
-            Dirigent::new(Arc::downgrade(&self.svc), T).call(json!({"action": "archive"}), &call).await
+            Dirigent::new(Arc::downgrade(&self.svc), T).call(input, &call).await
+        }
+
+        async fn asks_to_be_archived(&self) -> Result<ToolOutput> {
+            self.calls(json!({"action": "archive"})).await
         }
 
         fn run_ends(&self, stop: &str) {
@@ -1009,6 +1044,59 @@ mod tests {
         assert!(t.asks_to_be_archived().await.is_err());
         t.run_ends("end");
         assert!(!t.thread().archived);
+    }
+
+    #[tokio::test]
+    async fn the_host_an_agent_runs_on_is_one_host_by_either_name() {
+        let (here, there) = (InWorkspace::at_work(), InWorkspace::at_work());
+        for (host, name) in [(&here, "Mine"), (&there, "Theirs")] {
+            let storage = host.svc.storage.lock().unwrap();
+            storage.set_name(T, name).unwrap();
+            storage.set_model(T, Some("m"), None).unwrap();
+        }
+        let elsewhere = here._dir.path().to_string_lossy().into_owned();
+        here.svc.storage.lock().unwrap().get_or_add_project("elsewhere", &elsewhere, None, 1).unwrap();
+        let url = "http://127.0.0.1:9";
+        let model = json!({"id": "m", "name": "m", "owner": "anthropic", "api": "anthropic", "context_window": 200_000,
+            "max_output": 1000, "efforts": [], "images": false, "price": dirigent_agent::proxy::Price::default()});
+        let data = &here.svc.agent.dirs.data;
+        std::fs::write(data.join("models.json"), json!({"url": url, "fetched_at": crate::now(), "models": [model]}).to_string()).unwrap();
+        std::fs::write(data.join("proxy.json"), json!({"url": url, "api_key": "key"}).to_string()).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let hosts = format!(
+            "[hosts]\nhere = {{ url = \"wss://here.invalid/ws\", auth = \"forge\" }}\nthere = \"{}\"\n",
+            listener.local_addr().unwrap()
+        );
+        std::fs::write(config.path().join("hosts.toml"), hosts).unwrap();
+        let public = "[public]\nlisten = \"127.0.0.1:0\"\nurl = \"wss://here.invalid\"\n";
+        std::fs::write(config.path().join("service.toml"), public).unwrap();
+        crate::set_dirs(config.path().join("data"), config.path().to_owned());
+        tokio::spawn(crate::server::serve(there.svc.clone(), vec![(listener, None)]));
+
+        let says = async |input: Value| here.calls(input).await.unwrap().as_text();
+        let projects = says(json!({"action": "projects"})).await;
+        let hosts: Vec<&str> = projects.lines().filter(|line| !line.starts_with(' ')).collect();
+        assert_eq!(hosts, ["local (here):", "there:"]);
+        for lists in [json!({"action": "list"}), json!({"action": "search", "query": "mine"})] {
+            let threads = says(lists).await;
+            assert_eq!(threads.matches("[Mine]").count(), 1, "{threads}");
+            assert!(threads.contains("host=local (here)") && !threads.contains("Not reached"), "{threads}");
+        }
+        assert!(says(json!({"action": "list"})).await.contains("[Theirs]"));
+
+        let spawn = |project: &str| json!({"action": "spawn", "host": "here", "name": "Kid", "task": "go", "project": project});
+        assert!(here.calls(spawn("elsewhere")).await.is_err(), "it would have worked in another project than asked");
+        says(spawn("p")).await;
+        let threads = here.svc.refresh_listing().unwrap().whole(None);
+        let ServerMessage::Threads { threads, .. } = threads else { panic!("not the threads") };
+        let kid = threads.iter().find(|t| t.name.as_deref() == Some("Kid")).expect("not spawned here");
+        assert_eq!((kid.parent_id.as_deref(), &kid.parent_service), (Some(T), &None));
+        assert!(here.svc.storage.lock().unwrap().remote_children(T).unwrap().is_empty());
+
+        let unknown = here.calls(json!({"action": "add_project", "host": "nowhere", "project": "/"})).await.unwrap_err();
+        assert!(unknown.to_string().contains("local (here), there"), "{unknown}");
     }
 
     #[test]

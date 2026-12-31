@@ -150,7 +150,7 @@ fn project_entry(g: &Group, dragged: bool, this: &Dirigent, window: &Window, cx:
         actions.push(menu::item("rename", "Rename", "", false, move |this, cx| this.start_rename(&k, cx), cx));
         let k = key.clone();
         actions.push(menu::item("link", "Link another project", "", false, move |this, cx| this.open_link_picker(&k, cx), cx));
-        let linked: Vec<&str> = g.members.iter().filter(|m| m.linked).map(|m| m.host.as_str()).collect();
+        let linked: Vec<&str> = g.members.iter().filter(|m| m.linked).map(|m| m.host_name.as_str()).collect();
         if !linked.is_empty() {
             let k = key.clone();
             let (label, which) = if linked.len() > 1 { ("Unlink all", String::new()) } else { ("Unlink", linked[0].to_owned()) };
@@ -158,7 +158,7 @@ fn project_entry(g: &Group, dragged: bool, this: &Dirigent, window: &Window, cx:
         }
         for m in &g.members {
             let (h, pid) = (m.host.clone(), m.project.id.clone());
-            let label = if g.members.len() > 1 { format!("Remove from {h}") } else { "Remove project".to_owned() };
+            let label = if g.members.len() > 1 { format!("Remove from {}", m.host_name) } else { "Remove project".to_owned() };
             let twice = g.members.iter().filter(|o| o.host == m.host).count() > 1;
             let detail = if twice { m.project.path.clone() } else { "threads are kept".to_owned() };
             let row = menu::stop(menu::row(format!("rm/{h}/{pid}")), false, move |this, _, cx| this.remove_project(&h, &pid, cx), cx)
@@ -210,8 +210,8 @@ fn project_entry(g: &Group, dragged: bool, this: &Dirigent, window: &Window, cx:
         }))
         .child(icon("ellipsis", theme::t().fg_1))
         .children(open.then(|| menu::popup(Side::BelowRight { trigger_h: 24. }, actions, cx)));
-    let hosts: BTreeSet<&str> = g.members.iter().map(|m| m.host.as_str()).collect();
-    let hosts = hosts.into_iter().map(|h| this.host_label(h)).collect::<Vec<_>>().join(", ");
+    let hosts: BTreeSet<String> = g.members.iter().map(|m| this.host_label(&m.host)).collect();
+    let hosts = hosts.into_iter().collect::<Vec<_>>().join(", ");
     let k = key.clone();
     let places = div()
         .id(SharedString::from(format!("exp/{key}")))
@@ -367,7 +367,7 @@ fn link_picker(g: &Group, this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyEle
         let mut items: Vec<AnyElement> = vec![];
         for other in this.link_candidates(&key, cx) {
             let (k, o) = (key.clone(), other.key.clone());
-            let places = other.members.iter().map(|m| format!("{} {}", m.host, m.project.path)).collect::<Vec<_>>().join(", ");
+            let places = other.members.iter().map(|m| format!("{} {}", m.host_name, m.project.path)).collect::<Vec<_>>().join(", ");
             let id = format!("lnk/{}", other.key);
             items.push(menu::item(id, other.name, places, false, move |this, cx| this.link_into(&k, &o, cx), cx));
         }
@@ -631,7 +631,7 @@ fn thread_row(host: &str, t: &ThreadSummary, cols: Columns, now: i64, this: &Dir
         .children(t.snoozed_until.filter(|_| status == Status::Snoozed).map(|at| {
             div().flex_shrink_0().text_size(text::sm()).text_color(rgba(theme::t().fg_2)).child(format!("until {}", snooze::when(at, now)))
         }))
-        .when(cols.host, |d| d.child(column(HOST_W).text_size(text::sm()).text_color(rgba(theme::t().fg_2)).child(host.to_owned())))
+        .when(cols.host, |d| d.child(column(HOST_W).text_size(text::sm()).text_color(rgba(theme::t().fg_2)).child(this.host_name(host))))
         .when(cols.project, |d| d.child(column(PROJECT_W).text_size(text::sm()).text_color(rgba(theme::t().fg_1)).child(project)))
         .when(cols.model, |d| d.child(column(MODEL_W).text_size(text::sm()).text_color(rgba(theme::t().fg_2)).child(model)))
         .child(

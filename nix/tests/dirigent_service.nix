@@ -64,7 +64,13 @@ module: {
     said = ask({"type": "install_update", "id": 4})
     assert said["type"] == "error" and "doesn't update itself" in said["message"], said
 
-    machine.succeed("su - alice -c 'dirigent_service key add laptop'")
+    machine.succeed(
+        "su - alice -c 'dirigent_service key add laptop'",
+        f"printf '[hosts]\\nthis = \"machine\"\\nother = \"machine:7778\"\\n' > {home}/.config/dirigent/hosts.toml",
+    )
+    said = ask({"type": "list_hosts", "id": 7})
+    assert said["own"] == ["this"] and [h["url"] for h in said["hosts"]] == ["ws://127.0.0.1:7778/ws"], said
+
     machine.succeed("su - alice -c 'dirigent_service key list' | grep -q laptop")
   '';
 }

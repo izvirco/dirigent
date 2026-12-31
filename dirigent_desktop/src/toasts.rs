@@ -77,7 +77,11 @@ impl Dirigent {
     }
 
     pub fn thread_toast(&mut self, host: &str, thread_id: &str, message: &str, cx: &mut Context<Self>) {
-        self.push_toast(format!("{host}: {message}"), Some(ThreadRef { host: host.to_owned(), id: thread_id.to_owned() }), cx);
+        self.push_toast(
+            format!("{}: {message}", self.host_name(host)),
+            Some(ThreadRef { host: host.to_owned(), id: thread_id.to_owned() }),
+            cx,
+        );
     }
 
     fn push_toast(&mut self, text: String, thread: Option<ThreadRef>, cx: &mut Context<Self>) {

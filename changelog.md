@@ -15,12 +15,14 @@
 - Cua Driver 0.91.0; headless Linux hosts no longer need `libXtst` for computer use ([#338])
 - An agent's private screen is 1440x900 by default, up from 1280x800 ([#338])
 - A new thread you typed and left stays as a draft above the Inbox, with its options ([#333])
+- `hosts.toml` can be the same on every machine: the one it is on shows by its name, not as `local` ([#341])
 - Fixed: a thread or project lost its highlight when its menu opened ([#335])
 - Fixed: on Android, editing a message with a long reply no longer closes the keyboard ([#329])
 - Fixed: a sub-agent given a reasoning effort its model doesn't have ran at the default without a word ([#326])
 - Fixed: a thread forgot the model or effort you switched to while it was working ([#326])
 - Fixed: a message typed while a new thread was starting was lost if the start failed ([#333])
 - Fixed: on Android, signing in to the forge works, and takes you back to the app ([#334])
+- Fixed: on NixOS and Debian, a second service on this machine can be listed by the machine's name ([#341])
 
 [#323]: https://forge.sebba.dev/izvir/dirigent/changes/323
 [#324]: https://forge.sebba.dev/izvir/dirigent/changes/324
@@ -36,6 +38,7 @@
 [#337]: https://forge.sebba.dev/izvir/dirigent/changes/337
 [#339]: https://forge.sebba.dev/izvir/dirigent/changes/339
 [#340]: https://forge.sebba.dev/izvir/dirigent/changes/340
+[#341]: https://forge.sebba.dev/izvir/dirigent/changes/341
 [#330]: https://forge.sebba.dev/izvir/dirigent/changes/330
 [#333]: https://forge.sebba.dev/izvir/dirigent/changes/333
 [#334]: https://forge.sebba.dev/izvir/dirigent/changes/334

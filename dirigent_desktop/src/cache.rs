@@ -197,6 +197,14 @@ impl Cache {
         Ok(())
     }
 
+    pub fn forget_lists(&mut self, host: &str) -> Result<()> {
+        self.listed.remove(host);
+        for table in ["projects", "threads", "list_points"] {
+            self.conn.execute(&format!("DELETE FROM {table} WHERE host = ?1"), [host])?;
+        }
+        Ok(())
+    }
+
     pub fn rename_host(&mut self, old: &str, new: &str) -> Result<()> {
         self.listed.clear();
         let tx = self.conn.transaction()?;
@@ -1021,6 +1029,27 @@ mod tests {
 
         cache.remove_draft("", "").unwrap();
         assert!(cache.draft("", "").is_none());
+    }
+
+    #[test]
+    fn a_host_taken_for_another_name_of_local_loses_nothing_the_user_made() {
+        let mut cache = Cache::in_memory().unwrap();
+        let project = Project { id: "p".into(), path: "/p".into(), origin: None, created_at: 0 };
+        for host in ["local", "box"] {
+            cache.set_projects(host, std::slice::from_ref(&project)).unwrap();
+            cache.set_threads(host, &[thread("t")], None).unwrap();
+            cache.set_draft(host, "t", &Content { text: "half a message".into(), ..Default::default() }, &[], None).unwrap();
+            cache.set_link(host, "p", Some("group")).unwrap();
+        }
+        let kept = |cache: &Cache, host: &str| {
+            let linked = cache.links().unwrap().iter().any(|(h, ..)| h == host);
+            (cache.threads(host).unwrap().len(), cache.projects(host).unwrap().len(), cache.draft(host, "t").is_some(), linked)
+        };
+        cache.forget_lists("box").unwrap();
+        assert_eq!(kept(&cache, "box"), (0, 0, true, true), "its threads would show a second time at the next start");
+        assert_eq!(kept(&cache, "local"), (1, 1, true, true));
+        cache.set_threads("box", &[thread("t")], None).unwrap();
+        assert_eq!(kept(&cache, "box"), (1, 0, true, true), "it was another host after all");
     }
 
     #[test]

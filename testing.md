@@ -114,6 +114,8 @@ scripts/ui.sh log 400 | grep 'bench scroll'
   `<session>/config/hosts.toml` under `[hosts]` (`remote = "ws://127.0.0.1:<port>/ws"`), then `start`. Fill it over
   `node scripts/ui-rpc.mjs <port> JSON`. Kill it and the host is offline; `data/desktop.db`'s `outbox` has what the
   app changed meanwhile. As `ws://[::ffff:127.0.0.1]:<port>/ws` it counts as a host over a network: the wire is zstd.
+- **The app's own service in `hosts.toml`**: `me = "ws://<this machine's name>:<session's port>/ws"`. The app then
+  says `me` for `local`, and `scripts/ui.sh rpc '{"type":"list_hosts"}'` has it in `own`.
 - **A link that dies without a word** (a laptop that slept or changed networks): a TCP proxy of your own between the
   app and that service, which stops forwarding what is open and takes new connections: the app is on a new one within
   seconds. `kill -STOP` the service instead for a host too busy to answer anyone: offline after some 12 s.
