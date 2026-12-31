@@ -61,7 +61,7 @@ impl Session {
         if asking.model.api != Api::Anthropic || asking.model.id != model {
             return false;
         }
-        let parts = self.parts(&asking.model, &last_request).await;
+        let parts = self.parts(&asking.model, asking.effort.as_deref(), &last_request).await;
         if parts.messages.is_empty() {
             return false;
         }

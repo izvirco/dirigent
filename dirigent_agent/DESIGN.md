@@ -37,7 +37,7 @@ either: `examples/run.rs` is a session with a printer for a host, the tests scri
 | `run`      | the loop of one run: request, stream, tool calls side by side, queues, compaction, retry                     |
 | `context`  | a branch as request messages; compaction                                                                     |
 | `warm`     | keeps the prompt cache warm while a thread waits on a tool call, a job or a sub-agent                        |
-| `prompt`   | the system prompt: tools, rules, `AGENTS.md` files, skills                                                   |
+| `prompt`   | the system prompt: the model and effort, tools, rules, `AGENTS.md` files, skills                             |
 | `tool`     | `Tool`, `ToolSpec`, `ToolOutput`                                                                             |
 | `tools`    | `read`, `bash`, `edit`, `write`, `async_bash` (jobs), `ask_user`, `computer`                                 |
 | `codemode` | the QuickJS sandbox and the `codemode` tool                                                                  |

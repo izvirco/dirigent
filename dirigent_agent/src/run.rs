@@ -204,10 +204,10 @@ impl Session {
         Ok(Asking { model, effort, config, compact_past, server_compacts })
     }
 
-    pub(crate) async fn parts(&self, model: &Model, window: &[Entry]) -> Parts {
+    pub(crate) async fn parts(&self, model: &Model, effort: Option<&str>, window: &[Entry]) -> Parts {
         self.servers_ready().await;
         let tools = self.declared();
-        let system = self.system_prompt().system(&tools, self.scripted_servers(), &self.unconnected_servers());
+        let system = self.system_prompt().system(&model.id, effort, &tools, self.scripted_servers(), &self.unconnected_servers());
         let messages = context::messages(window, &model.id, model.images, &mut |blob| self.image(blob));
         Parts { system, tools, messages }
     }
@@ -239,7 +239,7 @@ impl Session {
         loop {
             let window = self.window();
             let tokens = context::tokens(&window);
-            let parts = self.parts(&model, &window).await;
+            let parts = self.parts(&model, effort.as_deref(), &window).await;
             let request = self.request(&parts, &model, effort.as_deref(), (on_server && !compacted).then_some(limit));
             let started = Instant::now();
             let retry = |attempt: u32, delay: Duration, error: &str| {
