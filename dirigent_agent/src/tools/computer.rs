@@ -77,14 +77,12 @@ impl fmt::Display for Where {
 }
 
 const PRIVATE_GUIDE: &str = "\
-A private screen is a Wayland display under sway, a tiling window manager: a window fills the screen, a second one shares it side by side, and none has a title bar. It takes Wayland apps only: one that needs X11 doesn't start. Input aimed at a window (`pid`, `window_id`) is refused. So operate it by its pixels:
-- See it: `get_desktop_state({})` answers with the screen's picture: pass the image block in its `content` to `image()`.
-- Act on it with `target: {kind: \"desktop\", display_id: \"primary\"}` and the `x`, `y` you read off your latest picture of the screen (`get_desktop_state`): `click` (`button: \"right\"` for a right click, `count: 2` for a double click), `hover`, `scroll` (`direction`, `amount`), `drag` (`from_x`, `from_y`, `to_x`, `to_y`), `type_text` (`text`) and `press_key` (`key`, and `modifiers: [\"ctrl\"]` for a shortcut). Keys go to the focused window: the one that opened last, or the one you clicked into since. `target` goes alone: with `scope`, `pid` or `window_id` next to it the call is refused.
-- See what it did: take the picture after the action in the same script (it is held a moment for the app to draw; after something slower, an animation, look again), or in a later message. Not in another tool call of the same message: those run at the same time, and the picture shows the screen as it was before.
-- An action here always answers `effect: \"unverifiable\"`, which says nothing: the picture is the check. A refused call doesn't throw: its result has `isError: true` and the reason in `content[0].text`.
-- A cheaper look, for reading: `get_desktop_state({region: {x, y, width, height}, display_only: true})` answers with that part of the screen alone. Don't click by its pixels: an action's `x` and `y` stay those of your last whole picture. `max_image_dimension` answers with a smaller picture of it all, and until your next one an action's `x` and `y` are taken as pixels of that one. A `region` always counts the screen's own pixels.
-- A window: `list_windows({})` has each one's `pid` and `window_id`, `get_window_state` its picture and, where the app has one (many here don't), its accessibility tree.
-- What `describeTool` says of a tool is the driver's text, written for a desktop: where it prefers an `element_token` to pixels, or names a tool this screen doesn't have (`run_steps`, `list_apps`), go by this guide.";
+A private screen is a Wayland display under sway, which tiles its windows. X11 apps don't start on it. Work on the whole screen by its pixels, never on a window by its `pid` or `window_id`, whatever a tool's own text suggests:
+- Start an app: `launch_app({name})`.
+- Look: `get_desktop_state({})`. To read one part of the screen: `get_desktop_state({region: {x, y, width, height}, display_only: true})`.
+- Act: `click({target, x, y})` (`count: 2` for a double click, `button: \"right\"`), `hover`, `scroll`, `drag`, `type_text({target, text})`, `press_key({target, key: \"l\", modifiers: [\"ctrl\"]})`, each with `target: {kind: \"desktop\", display_id: \"primary\"}`. `x` and `y` are pixels of your last whole picture. Keys go to the focused window.
+- Check: look again after the action, in the same script or a later message, not in a parallel call. `effect` is always `unverifiable`, and a refused call answers `isError: true` instead of throwing.
+- Clipboard: `clipboard_read({include_text: true})`, `clipboard_write({text})`.";
 
 fn program(name: &str) -> Option<PathBuf> {
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
@@ -279,10 +277,13 @@ fn how(place: Where, scripts: bool) -> String {
             "Operate it with the `mcp__{server}__…` tools you have now: a screenshot comes as an image in a tool's result. {watched}"
         );
     }
-    let guide = if place == Where::Private { "this screen's guide" } else { "the driver's guide" };
+    let guide = match place {
+        Where::Private => "this screen's guide, should you not have it any more",
+        Where::Desktop => "the driver's guide and the tool names",
+    };
     format!(
-        "Operate it from codemode with the `mcp__{server}__…` tools: `describeNamespace(\"mcp__{server}\")` has {guide} and the tool \
-         names. A screenshot is an image block of a tool's result: pass it to `image()` to see it. {watched}"
+        "Operate it from codemode with the `mcp__{server}__…` tools: `describeNamespace(\"mcp__{server}\")` has {guide}. A screenshot \
+         is an image block of a tool's result: pass it to `image()` to see it. {watched}"
     )
 }
 
