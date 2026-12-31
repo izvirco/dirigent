@@ -15,6 +15,7 @@ use std::fmt;
 use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
@@ -25,27 +26,24 @@ const WAYLAND_BACKEND: &str = "CUA_DRIVER_RS_ENABLE_WAYLAND";
 const IPC: &str = "sway.sock";
 
 const LOOKS: [&str; 2] = ["get_desktop_state", "get_window_state"];
-const PICTURES: [&str; 3] = ["get_desktop_state", "get_window_state", "zoom"];
 const SETTLE: Duration = Duration::from_millis(250);
 const RECORDING_START: Duration = Duration::from_secs(3);
 const POLL: Duration = Duration::from_millis(150);
 const LABEL_CHARS: usize = 48;
-const WIDTH: u32 = 1280;
-const HEIGHT: u32 = 800;
+const WIDTH: u32 = 1440;
+const HEIGHT: u32 = 900;
 const SIZES: std::ops::RangeInclusive<f64> = 16.0..=8192.0;
 const START: Duration = Duration::from_secs(5);
 
-const PRIVATE_TOOLS: [&str; 15] = [
+const PRIVATE_TOOLS: [&str; 13] = [
     "get_desktop_state",
     "get_window_state",
-    "zoom",
     "click",
-    "move_cursor",
+    "hover",
     "scroll",
     "drag",
     "type_text",
     "press_key",
-    "hotkey",
     "launch_app",
     "kill_app",
     "list_windows",
@@ -78,21 +76,13 @@ impl fmt::Display for Where {
     }
 }
 
-fn private_guide(dir: &Path) -> String {
-    let screen = dir.join("screen.png").display().to_string();
-    let part = dir.join("part.png").display().to_string();
-    [
-        "A private screen is a Wayland display under sway, a tiling window manager: a window fills the screen, a second one shares it side by side, and none has a title bar. It takes Wayland apps only: one that needs X11 doesn't start. Input aimed at a window (`pid`, `window_id`) is refused. So operate it by its pixels:",
-        "- See it: `get_desktop_state({})` answers with the screen's picture: pass the image block in its `content` to `image()`.",
-        "- Act on it with `target: {kind: \"desktop\", display_id: \"primary\"}` and the `x`, `y` you read off your latest picture of the screen (`get_desktop_state`): `click` (`button: \"right\"` for a right click, `count: 2` for a double click), `move_cursor` (to hover), `scroll` (`direction`, `amount`), `drag` (`from_x`, `from_y`, `to_x`, `to_y`), `type_text` (`text`), `press_key` (`key`, `modifiers`) and `hotkey` (`keys`). Keys go to the focused window: the one that opened last, or the one you clicked into since. `target` goes alone: with `scope`, `pid` or `window_id` next to it the call is refused.",
-        "- See what it did: take the picture after the action in the same script (it is held a moment for the app to draw; after something slower, an animation, look again), or in a later message. Not in another tool call of the same message: those run at the same time, and the picture shows the screen as it was before.",
-        "- An action here always answers `effect: \"unverifiable\"`, which says nothing: the picture is the check. A refused call doesn't throw: its result has `isError: true` and the reason in `content[0].text`.",
-        &format!("- A cheaper look: `get_desktop_state({{screenshot_out_file: \"{screen}\"}})` writes the picture to that file and answers without it; crop the part you need (with ImageMagick, if it is installed: `magick {screen} -crop 400x200+0+600 {part}`) and read that. `max_image_dimension` answers with a smaller picture, and until your next `get_desktop_state` `x` and `y` are taken as pixels of that one: read them off the picture of the screen you took last, never off an earlier, larger one."),
-        "- A window: `list_windows({})` has each one's `pid` and `window_id`, `get_window_state` its picture and, where the app has one (many here don't), its accessibility tree. Once that was called for a window (with `screenshot_out_file`, to keep its picture out of the answer), `zoom` answers with a region of it as it is now, as a small picture: `x1`, `y1`, `x2`, `y2` are pixels of that window's own picture, not of the screen's. A zoom is for reading: don't click by its pixels (`from_zoom` does nothing with this `target`).",
-        "- What `describeTool` says of a tool is the driver's text, written for a desktop: where it prefers an `element_token` to pixels, or names a tool this screen doesn't have (`run_steps`, `get_guide`, `list_apps`), go by this guide.",
-    ]
-    .join("\n")
-}
+const PRIVATE_GUIDE: &str = "\
+A private screen is a Wayland display under sway, which tiles its windows. X11 apps don't start on it. Work on the whole screen by its pixels, never on a window by its `pid` or `window_id`, whatever a tool's own text suggests:
+- Start an app: `launch_app({name})`.
+- Look: `get_desktop_state({})`. To read one part of the screen: `get_desktop_state({region: {x, y, width, height}, display_only: true})`.
+- Act: `click({target, x, y})` (`count: 2` for a double click, `button: \"right\"`), `hover`, `scroll`, `drag`, `type_text({target, text})`, `press_key({target, key: \"l\", modifiers: [\"ctrl\"]})`, each with `target: {kind: \"desktop\", display_id: \"primary\"}`. `x` and `y` are pixels of your last whole picture. Keys go to the focused window.
+- Check: look again after the action, in the same script or a later message, not in a parallel call. `effect` is always `unverifiable`, and a refused call answers `isError: true` instead of throwing.
+- Clipboard: `clipboard_read({include_text: true})`, `clipboard_write({text})`.";
 
 fn program(name: &str) -> Option<PathBuf> {
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
@@ -104,7 +94,7 @@ fn program(name: &str) -> Option<PathBuf> {
 #[derive(Clone)]
 struct Driver {
     command: PathBuf,
-    /// From 0.77 its `mcp` lists packed tools (`apps`, `computer`, `browser`, `recording`), not the ones we call by name
+    /// From 0.77 its `mcp` lists packed tools (such as `apps` and `computer`), not the ones we call by name
     /// (`click`, `start_recording`), unless asked for those with `--legacy-mcp`: a flag an older one refuses.
     packs: bool,
 }
@@ -154,7 +144,6 @@ const RUN_UNTIL_EOF_OR_SIGNAL_THEN_REMOVE_DIR: &str =
 const LISTENS: Duration = Duration::from_millis(20);
 
 struct Display {
-    dir: PathBuf,
     socket: PathBuf,
     hold: Child,
 }
@@ -205,7 +194,7 @@ impl Display {
             Self::stop(hold, &dir).await;
             bail!("sway did not start");
         };
-        Ok(Self { dir, socket, hold })
+        Ok(Self { socket, hold })
     }
 
     async fn end(self) {
@@ -288,10 +277,13 @@ fn how(place: Where, scripts: bool) -> String {
             "Operate it with the `mcp__{server}__…` tools you have now: a screenshot comes as an image in a tool's result. {watched}"
         );
     }
-    let guide = if place == Where::Private { "this screen's guide" } else { "the driver's guide" };
+    let guide = match place {
+        Where::Private => "this screen's guide, should you not have it any more",
+        Where::Desktop => "the driver's guide and the tool names",
+    };
     format!(
-        "Operate it from codemode with the `mcp__{server}__…` tools: `describeNamespace(\"mcp__{server}\")` has {guide} and the tool \
-         names. A screenshot is an image block of a tool's result: pass it to `image()` to see it. {watched}"
+        "Operate it from codemode with the `mcp__{server}__…` tools: `describeNamespace(\"mcp__{server}\")` has {guide}. A screenshot \
+         is an image block of a tool's result: pass it to `image()` to see it. {watched}"
     )
 }
 
@@ -376,16 +368,15 @@ impl Computer {
             }
         };
         let recording = Recording::new(dir.join("recording"), self.shown.clone(), place == Where::Desktop, update);
-        let private = display.as_ref().map(|display| (display.socket.clone(), private_guide(&display.dir)));
+        let socket = display.as_ref().map(|display| display.socket.clone());
         let with = Added {
-            only: private.as_ref().map(|_| PRIVATE_TOOLS.map(str::to_owned).to_vec()),
-            instructions: private.as_ref().map(|(_, guide)| guide.clone()),
-            watch: Some(Arc::new(Recorder { recording: recording.clone(), acted: Mutex::default() })),
+            only: socket.as_ref().map(|_| PRIVATE_TOOLS.map(str::to_owned).to_vec()),
+            instructions: socket.as_ref().map(|_| PRIVATE_GUIDE.to_owned()),
+            watch: Some(Arc::new(Recorder { recording: recording.clone(), acted: Mutex::default(), refused: AtomicBool::default() })),
             leave_started: place == Where::Desktop,
         };
         let server = place.server();
-        let socket = private.as_ref().map(|(socket, _)| socket.as_path());
-        if let Err(e) = session.mcp.add(server, entry(&driver, &desktop, place, &dir.join("driver"), socket), with).await {
+        if let Err(e) = session.mcp.add(server, entry(&driver, &desktop, place, &dir.join("driver"), socket.as_deref()), with).await {
             recording.stop();
             if let Some(display) = display {
                 display.end().await;
@@ -393,7 +384,7 @@ impl Computer {
             bail!("{stood_in}{e}");
         }
         open.insert(place, Open { recording, display });
-        let Some((socket, guide)) = private else {
+        let Some(socket) = socket else {
             return Ok(format!(
                 "{stood_in}The user's desktop is open to you. {how} It is the screen they are working on: act only on what they asked \
                  for, and leave their other windows as they are. An app you launch here stays open when this screen closes: end it \
@@ -408,7 +399,7 @@ impl Computer {
              Start apps on it with `mcp__{server}__launch_app`, or from bash, in the background, with `env -u DISPLAY \
              WAYLAND_DISPLAY={socket} SWAYSOCK={ipc} <command>`: anything started without that opens on the user's desktop, and a \
              `swaymsg` without it talks to the user's own sway.\n\
-             {guide}\n\
+             {PRIVATE_GUIDE}\n\
              The screen closes, with the apps on it, when the thread has been idle for a while; open it again then."
         ))
     }
@@ -492,24 +483,37 @@ pub fn forget_screens(dirs: &crate::config::Dirs) {
 struct Recorder {
     recording: Arc<Recording>,
     acted: Mutex<Option<Instant>>,
+    /// The driver refuses to record while the desktop is locked: the next call asks again.
+    refused: AtomicBool,
 }
 
-#[async_trait]
-impl Watch for Recorder {
-    async fn connected(&self, client: &Client) {
+impl Recorder {
+    async fn record(&self, client: &Client) {
         let dir = match self.recording.begin() {
             Ok(dir) => dir,
             Err(e) => return tracing::warn!("computer: no directory to record into: {e}"),
         };
         let arguments = json!({"output_dir": dir.to_string_lossy(), "include_accessibility_tree": false});
-        match client.call_tool("start_recording", arguments, RECORDING_START, &CancellationToken::new()).await {
-            Ok(result) if result.get("isError").and_then(Value::as_bool) != Some(true) => {}
-            failed => tracing::warn!("computer: start_recording failed: {failed:?}"),
+        let answer = client.call_tool("start_recording", arguments, RECORDING_START, &CancellationToken::new()).await;
+        let refused = answer.as_ref().is_ok_and(|result| result["isError"] == true);
+        self.refused.store(refused, Ordering::Relaxed);
+        if refused || answer.is_err() {
+            tracing::warn!("computer: start_recording failed: {answer:?}");
         }
     }
+}
 
-    async fn call_starts(&self, _client: &Client, tool: &str, _input: &Value, call: &Call) {
-        if PICTURES.contains(&tool) {
+#[async_trait]
+impl Watch for Recorder {
+    async fn connected(&self, client: &Client) {
+        self.record(client).await;
+    }
+
+    async fn call_starts(&self, client: &Client, tool: &str, _input: &Value, call: &Call) {
+        if self.refused.swap(false, Ordering::Relaxed) {
+            self.record(client).await;
+        }
+        if LOOKS.contains(&tool) {
             loop {
                 let since = self.acted.lock().unwrap().map(|acted| acted.elapsed());
                 let Some(wait) = since.and_then(|since| SETTLE.checked_sub(since)).filter(|wait| !wait.is_zero()) else { break };
@@ -525,7 +529,7 @@ impl Watch for Recorder {
     }
 
     fn call_ended(&self, tool: &str, result: Option<&Value>) {
-        if !PICTURES.contains(&tool) {
+        if !LOOKS.contains(&tool) {
             *self.acted.lock().unwrap() = Some(Instant::now());
         }
         if let Some(result) = result.filter(|_| LOOKS.contains(&tool)) {
@@ -597,6 +601,10 @@ impl Recording {
     }
 
     fn looked(&self, result: &Value) {
+        let is_a_part = result.pointer("/structuredContent/screenshot_region").is_some_and(|region| !region.is_null());
+        if is_a_part {
+            return;
+        }
         let blocks = result.get("content").and_then(Value::as_array);
         let block = blocks.into_iter().flatten().find(|block| block["type"] == "image" && block["mimeType"] == "image/png");
         let path = result.pointer("/structuredContent/screenshot_file_path").and_then(Value::as_str).map(Path::new);
@@ -716,11 +724,10 @@ fn label(action: &Value) -> String {
     };
     let what = match tool {
         "type_text" => arg("text").map(|text| format!("type \"{}\"", said(plain(text)))),
-        "press_key" => arg("key").map(|key| format!("key {}", said(plain(key)))),
-        "hotkey" => {
-            let keys = arg("keys").and_then(Value::as_array);
-            keys.map(|keys| format!("key {}", said(keys.iter().map(plain).collect::<Vec<_>>().join("+"))))
-        }
+        "press_key" => arg("key").map(|key| {
+            let modifiers = arg("modifiers").and_then(Value::as_array).into_iter().flatten();
+            format!("key {}", said(modifiers.chain([key]).map(plain).collect::<Vec<_>>().join("+")))
+        }),
         "scroll" => arg("direction").map(|direction| format!("scroll {}", said(plain(direction)))),
         "set_value" => arg("value").map(|value| format!("set \"{}\"", said(plain(value)))),
         _ => None,
@@ -761,7 +768,7 @@ mod tests {
         assert_eq!(label(json!({"tool": "type_text", "arguments": {"text": "hello\n  there"}})), "type \"hello there\"");
         assert_eq!(label(json!({"tool": "type_text", "arguments": {"text": "é".repeat(60)}})), format!("type \"{}…\"", "é".repeat(48)));
         assert_eq!(label(json!({"tool": "press_key", "arguments": {"key": "Return"}})), "key Return");
-        assert_eq!(label(json!({"tool": "hotkey", "arguments": {"keys": ["ctrl", "shift", "t"]}})), "key ctrl+shift+t");
+        assert_eq!(label(json!({"tool": "press_key", "arguments": {"key": "t", "modifiers": ["ctrl", "shift"]}})), "key ctrl+shift+t");
         assert_eq!(label(json!({"tool": "scroll", "arguments": {"direction": "down", "amount": 3}})), "scroll down");
         assert_eq!(label(json!({"tool": "set_value", "arguments": {"value": 5}})), "set \"5\"");
         assert_eq!(label(json!({"tool": "type_text", "arguments": {}})), "type text");
@@ -880,12 +887,50 @@ mod tests {
         private.looked(&json!({"content": [], "structuredContent": {"screenshot_file_path": file.to_str()}}));
         private.looked(&json!({"content": [], "structuredContent": {"screenshot_file_path": "shot.png"}}));
         private.looked(&json!({"content": [{"type": "text", "text": "No such window"}], "isError": true}));
+        let mut part = answer(png(32, 24, 3));
+        part["structuredContent"] = json!({"screenshot_region": {"x": 0, "y": 0, "width": 32, "height": 24}});
+        private.looked(&part);
         assert_eq!(steps(), [picture_of(png(64, 48, 1)), picture_of(png(64, 48, 2))]);
         desktop.looked(&answer(png(64, 48, 2)));
         desktop.looked(&answer(png(64, 48, 1)));
         private.looked(&answer(png(64, 48, 2)));
         assert_eq!(desktop_steps(), [Screen { desktop: true, ..picture_of(png(64, 48, 1)) }]);
         assert_eq!(steps(), [picture_of(png(64, 48, 2))]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recording_the_driver_refused_starts_with_a_later_call() {
+        use crate::mcp::tests::sh;
+        let locked_until_asked_3_times = r#"
+asked=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) result='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}' ;;
+    *'"method":"tools/list"'*) result='{"tools":[{"name":"click","inputSchema":{}}]}' ;;
+    *'"name":"start_recording"'*) asked=$((asked + 1)); locked=true; [ $asked -ge 3 ] && locked=false
+      result="{\"content\":[],\"isError\":$locked}" ;;
+    *'"method":"tools/call"'*) result="{\"content\":[{\"type\":\"text\",\"text\":\"asked $asked\"}]}" ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = crate::config::Dirs { config: tmp.path().join("config"), data: tmp.path().join("data") };
+        let servers = Servers::start(&dirs, tmp.path());
+        let (recording, _) = recording(&tmp.path().join("recording"), &Shown::default(), true);
+        let watch = Some(Arc::new(Recorder { recording, acted: Mutex::default(), refused: AtomicBool::default() }) as Arc<dyn Watch>);
+        servers.add("desk", sh(locked_until_asked_3_times), Added { watch, ..Added::default() }).await.unwrap();
+        let click = servers.tools().into_iter().find(|tool| tool.spec().name == "mcp__desk__click").unwrap();
+        let call = Call { id: "c1".into(), cancel: CancellationToken::new(), script: false };
+        let mut asked = vec![];
+        for _ in 0..4 {
+            asked.push(click.call(json!({}), &call).await.unwrap().as_text());
+        }
+        assert_eq!(asked, ["asked 2", "asked 3", "asked 3", "asked 3"]);
+        servers.close().await;
     }
 
     #[cfg(target_os = "linux")]
@@ -960,15 +1005,11 @@ mod tests {
         driver.sort();
         wanted.sort();
         assert_eq!(driver, wanted, "the driver's tools: were some renamed?");
-        assert_eq!(session.mcp.namespace("mcp__private_screen").unwrap().instructions, Some(private_guide(&screen_dir)));
+        assert_eq!(session.mcp.namespace("mcp__private_screen").unwrap().instructions, Some(PRIVATE_GUIDE.to_owned()));
 
-        assert!(
-            transcript[4].starts_with("result: Sent, effect not verified: Sent screen-absolute click at (160,120)"),
-            "{}",
-            transcript[4]
-        );
-        assert_eq!(transcript[6], "result: Typed text into the focused desktop application.");
-        assert!(transcript[8].starts_with("result: (image) ✅ Desktop screenshot 640x480"), "{}", transcript[8]);
+        assert!(transcript[4].starts_with("result: Sent, effect not verified: clicked at (160, 120) on the desktop."), "{}", transcript[4]);
+        assert_eq!(transcript[6], "result: Sent, effect not verified: typed 2 character(s) on the desktop.");
+        assert!(transcript[8].starts_with("result: (image) Desktop screenshot 640x480"), "{}", transcript[8]);
         let steps: Vec<Screen> =
             host.outs.lock().unwrap().iter().filter_map(|o| if let Out::Screen(s) = o { Some(s.clone()) } else { None }).collect();
         let pictures: Vec<&Vec<u8>> = steps.iter().filter_map(|step| step.image.as_ref()).collect();

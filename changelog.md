@@ -11,6 +11,8 @@
 - Zoom into an opened picture, and save it at full size to Downloads or Android's gallery ([#336])
 - Snooze a thread for 1 hour, 6 hours, 1 day or any time you type (remote hosts need 0.0.14) ([#330])
 - Pick your own snooze timers in Settings › General ([#330])
+- Cua Driver 0.91.0; headless Linux hosts no longer need `libXtst` for computer use ([#338])
+- An agent's private screen is 1440x900 by default, up from 1280x800 ([#338])
 - A new thread you typed and left stays as a draft above the Inbox, with its options ([#333])
 - Fixed: a thread or project lost its highlight when its menu opened ([#335])
 - Fixed: on Android, editing a message with a long reply no longer closes the keyboard ([#329])
@@ -34,6 +36,7 @@
 [#330]: https://forge.sebba.dev/izvir/dirigent/changes/330
 [#333]: https://forge.sebba.dev/izvir/dirigent/changes/333
 [#334]: https://forge.sebba.dev/izvir/dirigent/changes/334
+[#338]: https://forge.sebba.dev/izvir/dirigent/changes/338
 
 ## 0.0.13
 
