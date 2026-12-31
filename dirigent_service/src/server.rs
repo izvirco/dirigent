@@ -674,7 +674,7 @@ mod tests {
         let mut png = Vec::new();
         image::RgbImage::new(7, 5).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         let [sized, broken] = [&png[..], b"no png"].map(|b| host.svc.storage.lock().unwrap().put_blob("image/png", b).unwrap());
-        let image = |blob: &str| Block::Image { mime: "image/png".into(), blob: blob.into() };
+        let image = |blob: &str| Block::image("image/png", blob);
         let body = Body::User { content: vec![image(&sized), image(&broken), image("never kept")] };
         let entry = Entry { seq: 0, id: "e".into(), parent_id: None, at: 1, body };
         let mut client = Client::connect(&host, wire(Pushes::Changes)).await;

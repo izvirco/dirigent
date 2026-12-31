@@ -1272,7 +1272,7 @@ fn attachment_strip(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<Div> 
             .cursor_pointer()
             .on_click(cx.listener({
                 let image = a.blob.image.clone();
-                move |this, _, _, cx| this.set_preview(Some(image.clone()), cx)
+                move |this, _, _, cx| this.view_picture(image.clone(), None, cx)
             }))
             .child(thumb(&a.blob))
             .child(remove)
@@ -1304,8 +1304,8 @@ fn inline_image<'a>(blobs: &'a Blobs, seed: u64, cx: &'a Context<Dirigent>) -> i
         let box_ = box_
             .cursor_pointer()
             .on_click(cx.listener({
-                let image = image.clone();
-                move |this, _, _, cx| this.set_preview(Some(image.clone()), cx)
+                let id = id.to_owned();
+                move |this, _, _, cx| this.view_blob(&id, cx)
             }))
             .child(img(image.clone()).size_full().rounded_md());
         div().child(box_).into_any()
@@ -1347,8 +1347,8 @@ fn result_images(images: &[String], blobs: &Blobs, seed: u64, cx: &mut Context<D
                 .cursor_pointer()
                 .hover(|d| d.border_color(rgba(theme::t().accent_line)))
                 .on_click(cx.listener({
-                    let image = blob.image.clone();
-                    move |this, _, _, cx| this.set_preview(Some(image.clone()), cx)
+                    let id = id.clone();
+                    move |this, _, _, cx| this.view_blob(&id, cx)
                 }))
                 .child(thumb(blob)),
             None => box_.bg(rgba(theme::t().accent)),
@@ -1369,21 +1369,6 @@ fn thumb_box(size: Option<(f32, f32)>) -> Div {
 /// ratio even with both sizes set, overflowing a clamped box.
 fn thumb(blob: &Blob) -> gpui::Img {
     img(blob.image.clone()).size_full().aspect_ratio(thumb_w(blob.size) / THUMB).rounded_md().object_fit(ObjectFit::Cover)
-}
-
-pub fn preview(image: Arc<gpui::Image>, cx: &mut Context<Dirigent>) -> Stateful<Div> {
-    div()
-        .id("preview")
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(rgba(0x000000d0))
-        .occlude()
-        .cursor_pointer()
-        .on_click(cx.listener(|this, _, _, cx| this.set_preview(None, cx)))
-        .child(img(image).max_w(relative(0.9)).max_h(relative(0.9)).rounded_md().object_fit(ObjectFit::Contain))
 }
 
 const CORNER: f32 = 12.;
@@ -1683,8 +1668,8 @@ fn thumbs(images: &[String], blobs: &Blobs, id: impl Fn(usize) -> ElementId, cx:
                 Some(blob) => box_
                     .cursor_pointer()
                     .on_click(cx.listener({
-                        let image = blob.image.clone();
-                        move |this, _, _, cx| this.set_preview(Some(image.clone()), cx)
+                        let id = blob_id.clone();
+                        move |this, _, _, cx| this.view_blob(&id, cx)
                     }))
                     .child(thumb(blob)),
                 None => box_.bg(rgba(theme::t().accent)),

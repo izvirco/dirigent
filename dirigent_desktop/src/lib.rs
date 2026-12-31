@@ -45,6 +45,7 @@ mod transcripts;
 mod update;
 mod usage;
 mod view;
+mod viewer;
 mod visual;
 mod working;
 

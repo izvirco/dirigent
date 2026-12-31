@@ -1137,7 +1137,7 @@ mod tests {
         assert_eq!(s.put_blob("image/png", &[1, 2, 3]).unwrap(), blob);
         assert_eq!(s.blob(&blob).unwrap(), Some(("image/png".to_owned(), vec![1, 2, 3])));
 
-        let image = Block::Image { mime: "image/png".into(), blob };
+        let image = Block::image("image/png", blob);
         let call =
             Block::ToolCall { id: "c".into(), name: "edit".into(), input: json!({"path":"a.rs","edits":[{"oldText":"x","newText":"y"}]}) };
         let calls = Assistant {
@@ -1224,7 +1224,7 @@ mod tests {
     fn clients_get_the_entries_that_are_stored_and_their_images() {
         let s = Storage::in_memory().unwrap();
         s.create_thread("t", "p", "/x", None, None, 1).unwrap();
-        let image = |blob: &str| Block::Image { mime: "image/png".into(), blob: blob.into() };
+        let image = |blob: &str| Block::image("image/png", blob);
         let mut linked = reply("b", "a", 2, Stop::End, "see ![it](it.png)", 0, 0.);
         if let Body::Assistant(a) = &mut linked.body {
             a.content = vec![Block::Text { text: "see ![it](it.png)".into(), blobs: [("it.png".to_owned(), "linked".to_owned())].into() }];

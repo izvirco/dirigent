@@ -29,6 +29,7 @@ icons!(
     "copy",
     "corner-down-right",
     "crown",
+    "download",
     "ellipsis",
     "folder",
     "git-branch",

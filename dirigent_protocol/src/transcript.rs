@@ -204,12 +204,19 @@ pub enum Block {
         mime: String,
         /// The id of its bytes in the host's blobs (their sha256, hex).
         blob: String,
+        /// The id of the blob that `blob` was scaled down from. The user sees that one, the model gets `blob`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        original: Option<String>,
     },
 }
 
 impl Block {
     pub fn text(text: impl Into<String>) -> Self {
         Block::Text { text: text.into(), blobs: BTreeMap::new() }
+    }
+
+    pub fn image(mime: impl Into<String>, blob: impl Into<String>) -> Self {
+        Block::Image { mime: mime.into(), blob: blob.into(), original: None }
     }
 }
 
@@ -520,7 +527,7 @@ mod tests {
 
     #[test]
     fn bodies_keep_their_shape() {
-        let user = Body::User { content: vec![Block::text("hi"), Block::Image { mime: "image/png".into(), blob: "ab".into() }] };
+        let user = Body::User { content: vec![Block::text("hi"), Block::image("image/png", "ab")] };
         assert_eq!(
             serde_json::to_value(&user).unwrap(),
             json!({"type":"user","content":[{"type":"text","text":"hi"},{"type":"image","mime":"image/png","blob":"ab"}]})
