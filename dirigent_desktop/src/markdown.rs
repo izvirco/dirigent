@@ -329,7 +329,7 @@ impl<'m> Renderer<'m, '_> {
                 .children(self.blocks(ev))
                 .into_any(),
             Tag::List(start) => self.list(start, ev),
-            Tag::Table(_) => self.table(ev),
+            Tag::Table(columns) => self.table(columns.len() as u16, ev),
             _ => div().flex().flex_col().gap_2().children(self.blocks(ev)).into_any(),
         }
     }
@@ -362,27 +362,26 @@ impl<'m> Renderer<'m, '_> {
         div().flex().flex_col().gap_1().children(items).into_any()
     }
 
-    fn table(&mut self, ev: &mut Events) -> AnyElement {
-        let mut rows = vec![];
+    fn table(&mut self, columns: u16, ev: &mut Events) -> AnyElement {
+        let mut cells = vec![];
+        let mut head = false;
         while let Some(e) = ev.next() {
-            let head = match e {
-                Event::Start(Tag::TableHead) => true,
-                Event::Start(Tag::TableRow) => false,
-                Event::End(_) => break,
-                _ => continue,
-            };
-            let mut cells = vec![];
-            while let Some(e) = ev.next() {
-                match e {
-                    Event::Start(Tag::TableCell) => cells.push(div().flex_1().min_w_0().px_2().py_1().child(self.paragraph(ev))),
-                    Event::End(_) => break,
-                    _ => {}
+            match e {
+                Event::Start(Tag::TableHead) => head = true,
+                Event::Start(Tag::TableRow) => head = false,
+                Event::Start(Tag::TableCell) => {
+                    let cell = div().min_w_0().px_2().py_1().border_b_1().child(self.paragraph(ev));
+                    cells.push(if head {
+                        cell.font_weight(FontWeight::SEMIBOLD).border_color(rgba(theme::t().line))
+                    } else {
+                        cell.border_color(rgba(theme::t().line_soft))
+                    });
                 }
+                Event::End(TagEnd::Table) => break,
+                _ => {}
             }
-            let row = div().flex().w_full().border_b_1().border_color(rgba(theme::t().line_soft)).children(cells);
-            rows.push(if head { row.font_weight(FontWeight::SEMIBOLD).border_color(rgba(theme::t().line)) } else { row });
         }
-        div().flex().flex_col().w_full().my_1().children(rows).into_any()
+        div().grid().grid_cols_max_content(columns).w_full().my_1().children(cells).into_any()
     }
 
     fn paragraph(&mut self, ev: &mut Events) -> AnyElement {
@@ -794,6 +793,11 @@ mod tests {
         assert_eq!(texts(r"the torque \(\tau_*\), **$x$** and `$y$`"), [r"the torque $\tau_*$, $x$ and $y$"]);
         assert_eq!(texts("- [see $x$](a.md)\n- costs $5"), ["see $x$", "costs $5"]);
         assert_eq!(texts("| a |\n|---|\n| $x_1$ |"), ["a", "$x_1$"]);
+    }
+
+    #[test]
+    fn a_table_row_has_a_cell_for_every_column() {
+        assert_eq!(texts("| a | b |\n|---|---|\n| 1 |\n| 2 | 3 | 4 |"), ["a", "b", "1", "", "2", "3"]);
     }
 
     #[test]

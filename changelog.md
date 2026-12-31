@@ -1,8 +1,10 @@
 ## 0.0.14 (draft)
 
 - A host that can't be reached says why, right under it in Settings › Hosts ([#328])
+- Table columns in messages are as wide as their text, not all the same width ([#332])
 
 [#328]: https://forge.sebba.dev/izvir/dirigent/changes/328
+[#332]: https://forge.sebba.dev/izvir/dirigent/changes/332
 
 ## 0.0.13
 
