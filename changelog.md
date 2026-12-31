@@ -7,6 +7,7 @@
 - On Android, hold a finger on text to select it, then copy, cut or paste ([#323])
 - Attach images with a button next to Send; on Android, hold a finger on the composer ([#324])
 - Fixed: a thread or project lost its highlight when its menu opened ([#335])
+- Fixed: on Android, editing a message with a long reply no longer closes the keyboard ([#329])
 
 [#327]: https://forge.sebba.dev/izvir/dirigent/changes/327
 [#328]: https://forge.sebba.dev/izvir/dirigent/changes/328
@@ -15,6 +16,7 @@
 [#335]: https://forge.sebba.dev/izvir/dirigent/changes/335
 [#323]: https://forge.sebba.dev/izvir/dirigent/changes/323
 [#324]: https://forge.sebba.dev/izvir/dirigent/changes/324
+[#329]: https://forge.sebba.dev/izvir/dirigent/changes/329
 
 ## 0.0.13
 
