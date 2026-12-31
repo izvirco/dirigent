@@ -9,7 +9,7 @@ pub enum Change {
     Delete { thread_id: String },
     Rename { thread_id: String, name: String },
     Pin { thread_id: String, pinned: bool },
-    Snooze { thread_id: String, snoozed: bool, updated_at: i64 },
+    Snooze { thread_id: String, snoozed: bool, until: Option<i64>, updated_at: i64 },
     Seen { thread_id: String, updated_at: i64 },
     PinMessage { thread_id: String, entry_id: String, pinned: bool },
 }
@@ -22,7 +22,7 @@ impl Change {
             Change::Delete { thread_id } => ClientMessage::DeleteThread { id, thread_id },
             Change::Rename { thread_id, name } => ClientMessage::RenameThread { id, thread_id, name },
             Change::Pin { thread_id, pinned } => ClientMessage::PinThread { id, thread_id, pinned },
-            Change::Snooze { thread_id, snoozed, .. } => ClientMessage::SnoozeThread { id, thread_id, snoozed },
+            Change::Snooze { thread_id, snoozed, until, .. } => ClientMessage::SnoozeThread { id, thread_id, snoozed, until },
             Change::Seen { thread_id, updated_at } => ClientMessage::MarkSeen { id, thread_id, updated_at },
             Change::PinMessage { thread_id, entry_id, pinned } => ClientMessage::PinMessage { id, thread_id, entry_id, pinned },
         }
@@ -35,7 +35,9 @@ impl Change {
             Change::Archive { thread_id, archived, .. } => on(threads, thread_id, |t| t.archived = *archived),
             Change::Rename { thread_id, name } => on(threads, thread_id, |t| t.name = Some(name.clone())),
             Change::Pin { thread_id, pinned } => on(threads, thread_id, |t| t.pinned = *pinned),
-            Change::Snooze { thread_id, snoozed, .. } => on(threads, thread_id, |t| t.snoozed = *snoozed),
+            Change::Snooze { thread_id, snoozed, until, .. } => {
+                on(threads, thread_id, |t| (t.snoozed, t.snoozed_until) = (*snoozed, *until))
+            }
             Change::Seen { thread_id, updated_at } => on(threads, thread_id, |t| t.seen_at = t.seen_at.max(Some(*updated_at))),
             Change::PinMessage { thread_id, entry_id, pinned } => on(threads, thread_id, |t| {
                 t.pinned_entries.retain(|e| e != entry_id);
@@ -47,7 +49,8 @@ impl Change {
     }
 
     fn put_away_a_thread_that_went_on_since(&self, threads: &[ThreadSummary]) -> bool {
-        let (Change::Archive { thread_id, archived: true, updated_at } | Change::Snooze { thread_id, snoozed: true, updated_at }) = self
+        let (Change::Archive { thread_id, archived: true, updated_at } | Change::Snooze { thread_id, snoozed: true, updated_at, .. }) =
+            self
         else {
             return false;
         };
@@ -153,7 +156,7 @@ mod tests {
             archive("t", true),
             Change::Rename { thread_id: "t".into(), name: "new".into() },
             Change::Pin { thread_id: "t".into(), pinned: true },
-            Change::Snooze { thread_id: "t".into(), snoozed: true, updated_at: 0 },
+            Change::Snooze { thread_id: "t".into(), snoozed: true, until: Some(60), updated_at: 0 },
             Change::Seen { thread_id: "t".into(), updated_at: 9 },
             Change::Seen { thread_id: "t".into(), updated_at: 3 },
             Change::PinMessage { thread_id: "t".into(), entry_id: "e2".into(), pinned: true },
@@ -169,6 +172,7 @@ mod tests {
             name: Some("new".into()),
             pinned: true,
             snoozed: true,
+            snoozed_until: Some(60),
             seen_at: Some(9),
             pinned_entries: vec!["e2".into()],
             ..thread("t")
@@ -221,12 +225,12 @@ mod tests {
         let seen_at_5 = |thread_id: &str| {
             [
                 Change::Archive { thread_id: thread_id.into(), archived: true, updated_at: 5 },
-                Change::Snooze { thread_id: thread_id.into(), snoozed: true, updated_at: 5 },
+                Change::Snooze { thread_id: thread_id.into(), snoozed: true, until: None, updated_at: 5 },
             ]
         };
         let kept_whatever_the_thread_did = [
             Change::Archive { thread_id: "went on".into(), archived: false, updated_at: 5 },
-            Change::Snooze { thread_id: "went on".into(), snoozed: false, updated_at: 5 },
+            Change::Snooze { thread_id: "went on".into(), snoozed: false, until: None, updated_at: 5 },
             Change::Rename { thread_id: "went on".into(), name: "new".into() },
             Change::Delete { thread_id: "went on".into() },
         ];

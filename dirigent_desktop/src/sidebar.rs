@@ -7,6 +7,7 @@ use crate::menu::{self, Side};
 use crate::projects::{self, Group};
 use crate::proxy;
 use crate::ruler;
+use crate::snooze;
 use crate::theme::{self, Status, text, u};
 use crate::thread::{self, duration, elapsed};
 use crate::titlebar;
@@ -100,6 +101,7 @@ pub fn peek(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
                 | Menu::Update
                 | Menu::ThreadActions { at: ThreadAt::Sidebar, .. }
                 | Menu::ConfirmArchive { at: ThreadAt::Sidebar, .. }
+                | Menu::Snooze { at: ThreadAt::Sidebar, .. }
         )
     );
     let renaming = matches!(this.renaming, Some(Renaming::Thread { at: ThreadAt::Sidebar, .. }));
@@ -466,7 +468,9 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
     };
     let small = |text: String, color: u32| div().min_w_0().truncate().text_size(text::xs()).text_color(rgba(color)).child(text);
     let archive_confirm = thread::archive_confirm(host, &t.id, ThreadAt::Sidebar, Side::Below { trigger_h: 20. }, this, cx);
-    let asking = archive_confirm.is_some();
+    let snooze_popup = snooze::popup(host, &t.id, ThreadAt::Sidebar, Side::Below { trigger_h: 20. }, this, cx);
+    let (asking, snoozing) = (archive_confirm.is_some(), snooze_popup.is_some());
+    let menu_open = asking || snoozing;
     type Action = Box<dyn Fn(&mut Dirigent, &mut Context<Dirigent>)>;
     let button = |id: String, name: &'static str, on_click: Action| {
         div()
@@ -494,9 +498,18 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
             .flex()
             .flex_row()
             .gap_0p5()
-            .opacity(if asking { 1. } else { 0. })
+            .opacity(if menu_open { 1. } else { 0. })
             .group_hover("card", |d| d.opacity(1.))
-            .child(button(format!("snooze/{h}/{id}"), "moon", Box::new(move |this, cx| this.set_snoozed(&h1, &id1, true, cx))))
+            .child(
+                button(
+                    format!("snooze/{h}/{id}"),
+                    "moon",
+                    Box::new(move |this, cx| this.wake_or_pick_snooze(&h1, &id1, ThreadAt::Sidebar, cx)),
+                )
+                .relative()
+                .when(snoozing, |d| d.bg(rgba(theme::t().line)))
+                .children(snooze_popup),
+            )
             .when(at_rest, |d| {
                 d.child(
                     button(
@@ -554,7 +567,7 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
                             .gap_1()
                             .children(waiting.then(|| icon("hourglass", theme::t().working).size(u(8.))))
                             .child(small(elapsed.clone(), theme::t().fg_2))
-                            .when(asking, |d| d.opacity(0.))
+                            .when(menu_open, |d| d.opacity(0.))
                             .when(actions.is_some(), |d| d.group_hover("card", |d| d.opacity(0.))),
                     )
                     .children(actions),

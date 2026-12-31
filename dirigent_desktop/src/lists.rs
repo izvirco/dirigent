@@ -4,7 +4,7 @@ use crate::menu::{self, Side};
 use crate::projects::Group;
 use crate::theme::{self, Status, text, u};
 use crate::transcripts::{load_when_hovered, open_when_pressed, press_opens_nothing};
-use crate::{projects, sidebar, thread, titlebar};
+use crate::{projects, sidebar, snooze, thread, titlebar};
 use dirigent_protocol::ThreadSummary;
 use gpui::{
     AnyElement, Context, Div, DragMoveEvent, ElementId, FontWeight, MouseButton, MouseDownEvent, SharedString, Stateful, UniformList,
@@ -542,6 +542,7 @@ fn thread_list(id: impl Into<ElementId>, items: Vec<Item>, show_project: bool, c
         id,
         count,
         cx.processor(move |this, range: Range<usize>, window, cx| {
+            menu::Nav::begin_list_pass(cx);
             let now = std::time::UNIX_EPOCH.elapsed().map(|d| d.as_millis() as i64).unwrap_or(0);
             let cols = Columns::fit(pane_width(this, window), this.hosts.len() > 1, show_project);
             items[range]
@@ -566,15 +567,21 @@ fn thread_row(host: &str, t: &ThreadSummary, cols: Columns, now: i64, this: &Dir
     let model = t.model.as_deref().map(theme::short_model).unwrap_or("").to_owned();
     let unread = this.unread(host, t);
     let (h2, id2, archived) = (h.clone(), id.clone(), t.archived);
-    let (h3, id3, snoozed) = (h.clone(), id.clone(), status == Status::Snoozed);
+    let (h3, id3) = (h.clone(), id.clone());
     let (h4, id4) = (h.clone(), id.clone());
     let pinned = t.pinned;
     let archive_icon = if archived { "archive-restore" } else { "archive" };
     let archive_confirm = thread::archive_confirm(host, &t.id, ThreadAt::List, Side::BelowRight { trigger_h: 24. }, this, cx);
     let snooze = if this.snoozable(host, t) {
-        let color = if snoozed { theme::t().warn } else { theme::t().fg_1 };
-        row_action(format!("snooze/{h3}/{id3}"), "moon", color, snoozed, cx, move |this, cx| this.set_snoozed(&h3, &id3, !snoozed, cx))
-            .into_any_element()
+        let popup = snooze::popup(host, &t.id, ThreadAt::List, Side::BelowRight { trigger_h: 24. }, this, cx);
+        let color = if t.snoozed { theme::t().warn } else { theme::t().fg_1 };
+        row_action(format!("snooze/{h3}/{id3}"), "moon", color, t.snoozed || popup.is_some(), cx, move |this, cx| {
+            this.wake_or_pick_snooze(&h3, &id3, ThreadAt::List, cx)
+        })
+        .relative()
+        .when(popup.is_some(), |d| d.bg(rgba(theme::t().hover)))
+        .children(popup)
+        .into_any_element()
     } else {
         div().size(u(ACTION)).flex_shrink_0().into_any_element()
     };
@@ -621,6 +628,9 @@ fn thread_row(host: &str, t: &ThreadSummary, cols: Columns, now: i64, this: &Dir
                     .text_color(rgba(if archived && !unread { theme::t().fg_1 } else { this.title_color(host, t) })),
             ),
         )
+        .children(t.snoozed_until.filter(|_| status == Status::Snoozed).map(|at| {
+            div().flex_shrink_0().text_size(text::sm()).text_color(rgba(theme::t().fg_2)).child(format!("until {}", snooze::when(at, now)))
+        }))
         .when(cols.host, |d| d.child(column(HOST_W).text_size(text::sm()).text_color(rgba(theme::t().fg_2)).child(host.to_owned())))
         .when(cols.project, |d| d.child(column(PROJECT_W).text_size(text::sm()).text_color(rgba(theme::t().fg_1)).child(project)))
         .when(cols.model, |d| d.child(column(MODEL_W).text_size(text::sm()).text_color(rgba(theme::t().fg_2)).child(model)))

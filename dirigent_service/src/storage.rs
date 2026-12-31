@@ -135,6 +135,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "parent_service", "TEXT"),
     ("threads", "resumes", "INTEGER"),
     ("threads", "archive_when_done", "INTEGER NOT NULL DEFAULT 0"),
+    ("threads", "snoozed_until", "INTEGER"),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -333,7 +334,8 @@ impl Storage {
             "SELECT t.id, p.id, t.cwd, t.name, t.model, t.effort, t.created_at, t.updated_at,
                     (SELECT COALESCE(MAX(e.seq) + 1, 0) FROM entries e WHERE e.thread_id = t.id), t.archived_at IS NOT NULL, t.last_run_ms, t.workspace,
                     t.parent_id, t.snoozed_at IS NOT NULL AND t.updated_at <= t.snoozed_at, t.prompted_at, t.pinned, t.seen_at,
-                    t.spend_cost, t.spend_input, t.spend_output, t.spend_cached, t.forked_from, t.forked_at, t.locked, t.parent_service
+                    t.spend_cost, t.spend_input, t.spend_output, t.spend_cached, t.forked_from, t.forked_at, t.locked, t.parent_service,
+                    IIF(t.updated_at <= t.snoozed_at, t.snoozed_until, NULL)
              FROM threads t LEFT JOIN projects p ON p.id = t.project_id AND p.deleted_at IS NULL
              WHERE t.id {ids}
              ORDER BY t.updated_at DESC",
@@ -372,6 +374,7 @@ impl Storage {
                     .map(|(thread_id, entry_id)| ForkedFrom { thread_id, entry_id }),
                 locked: r.get(23)?,
                 parent_service: r.get(24)?,
+                snoozed_until: r.get(25)?,
                 ..Default::default()
             })
         })?;
@@ -478,15 +481,24 @@ impl Storage {
         Ok(self.conn.query_row("SELECT archive_when_done FROM threads WHERE id = ?1", [id], |r| r.get(0)).optional()?.unwrap_or(false))
     }
 
-    pub fn set_snoozed(&self, id: &str, snoozed: bool) -> Result<()> {
-        let sql = if snoozed {
-            "UPDATE threads SET snoozed_at = updated_at WHERE id = ?1"
-        } else {
-            "UPDATE threads SET snoozed_at = NULL WHERE id = ?1"
-        };
-        let n = self.conn.execute(sql, [id])?;
+    pub fn snooze(&self, id: &str, until: Option<i64>) -> Result<()> {
+        let n = self.conn.execute("UPDATE threads SET snoozed_at = updated_at, snoozed_until = ?2 WHERE id = ?1", params![id, until])?;
         anyhow::ensure!(n == 1, "no such thread");
         Ok(())
+    }
+
+    pub fn wake(&self, id: &str) -> Result<()> {
+        let n = self.conn.execute("UPDATE threads SET snoozed_at = NULL, snoozed_until = NULL WHERE id = ?1", [id])?;
+        anyhow::ensure!(n == 1, "no such thread");
+        Ok(())
+    }
+
+    pub fn wake_due_as_unread(&self, now: i64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE threads SET seen_at = IIF(updated_at <= snoozed_at AND archived_at IS NULL, NULL, seen_at), snoozed_at = NULL, snoozed_until = NULL
+             WHERE snoozed_until <= ?1",
+            [now],
+        )?)
     }
 
     pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
@@ -1311,12 +1323,12 @@ mod tests {
         assert_eq!(family, ["grandkid", "kid", "root"]);
         assert_eq!(s.family("grandkid").unwrap(), ["grandkid"]);
 
-        s.set_snoozed("root", true).unwrap();
+        s.snooze("root", None).unwrap();
         assert!(by_id(&s, "root").snoozed);
         s.append_entry("root", user("u", None, "find the sqlite bug"), 50).unwrap();
         assert!(!by_id(&s, "root").snoozed);
-        s.set_snoozed("root", true).unwrap();
-        s.set_snoozed("root", false).unwrap();
+        s.snooze("root", None).unwrap();
+        s.wake("root").unwrap();
         assert!(!by_id(&s, "root").snoozed);
 
         s.set_pinned("root", true).unwrap();
@@ -1475,7 +1487,9 @@ mod tests {
             ("pin a message", Box::new(|| s.set_message_pin("t", "e", true))),
             ("unpin a message", Box::new(|| s.set_message_pin("t", "e", false))),
             ("seen", Box::new(|| s.set_seen("t", 3).map(drop))),
-            ("snooze", Box::new(|| s.set_snoozed("t", true))),
+            ("snooze", Box::new(|| s.snooze("t", None))),
+            ("snooze with a timer", Box::new(|| s.snooze("t", Some(9)))),
+            ("the timer's end", Box::new(|| s.wake_due_as_unread(9).map(drop))),
             ("cwd", Box::new(|| s.set_cwd("t", "/ws", ws))),
             ("archive", Box::new(|| s.set_archived("t", true, 6))),
             ("unarchive", Box::new(|| s.unarchive("t").map(drop))),
@@ -1499,6 +1513,41 @@ mod tests {
             assert_eq!(catch_up(), list(), "{name}");
             assert_eq!(s.take_changed_threads().unwrap(), (vec![], vec![]), "{name}");
         }
+    }
+
+    #[test]
+    fn a_snoozed_thread_wakes_unread_when_its_timer_ends() {
+        let s = Storage::in_memory().unwrap();
+        for id in ["timed", "later", "no timer", "went on", "archived"] {
+            s.create_thread(id, "p", "/x", None, None, 1).unwrap();
+            s.set_seen(id, 1).unwrap();
+        }
+        s.snooze("timed", Some(100)).unwrap();
+        s.snooze("later", Some(200)).unwrap();
+        s.snooze("no timer", None).unwrap();
+        s.snooze("archived", Some(100)).unwrap();
+        s.set_archived("archived", true, 2).unwrap();
+        s.snooze("went on", Some(100)).unwrap();
+        s.append_entry("went on", user("u", None, "hi"), 50).unwrap();
+        s.set_seen("went on", 50).unwrap();
+        let state = |id: &str| {
+            let t = by_id(&s, id);
+            (t.snoozed, t.snoozed_until, t.seen_at)
+        };
+        assert_eq!(state("went on"), (false, None, Some(50)));
+
+        assert_eq!(s.wake_due_as_unread(99).unwrap(), 0);
+        assert_eq!(state("timed"), (true, Some(100), Some(1)));
+        s.wake_due_as_unread(100).unwrap();
+        assert_eq!(state("timed"), (false, None, None));
+        assert_eq!(state("later"), (true, Some(200), Some(1)));
+        assert_eq!(state("no timer"), (true, None, Some(1)));
+        assert_eq!(state("archived"), (false, None, Some(1)));
+        assert_eq!(state("went on"), (false, None, Some(50)));
+
+        s.snooze("later", None).unwrap();
+        assert_eq!(s.wake_due_as_unread(300).unwrap(), 0);
+        assert!(by_id(&s, "later").snoozed);
     }
 
     #[test]

@@ -817,14 +817,14 @@ fn form_card(this: &Dirigent, f: &Form, cx: &mut Context<Dirigent>) -> Div {
         Some(s) => format!("Edit {}", s.name),
         None => "New MCP server".to_owned(),
     };
-    let line = |label: &'static str, input: &Entity<TextInput>| {
+    let line = |label: &'static str, control: Div| {
         div()
             .flex()
             .flex_row()
             .items_center()
             .gap_3()
             .child(div().w(u(100.)).flex_shrink_0().text_color(rgba(t.fg_1)).child(label))
-            .child(field(input.clone()).flex_1())
+            .child(control.flex_1())
     };
     let note = match (&f.error, &f.saving) {
         (Some(e), _) => Some(div().text_color(rgba(t.error)).child(e.clone())),
@@ -849,11 +849,11 @@ fn form_card(this: &Dirigent, f: &Form, cx: &mut Context<Dirigent>) -> Div {
         .border_color(rgba(t.line))
         .bg(rgba(t.raised))
         .child(div().font_weight(FontWeight::MEDIUM).child(title))
-        .when(f.editing.is_none(), |d| d.child(line("Name", &m.name)))
-        .child(line(if url { "URL" } else { "Command" }, &m.run))
-        .child(line(if url { "Headers" } else { "Environment" }, &m.env_or_headers))
-        .when(url, |d| d.child(line("Client name", &m.client)))
-        .child(line("Description", &m.description))
+        .when(f.editing.is_none(), |d| d.child(line("Name", field(m.name.clone()))))
+        .child(line(if url { "URL" } else { "Command" }, field(m.run.clone())))
+        .child(line(if url { "Headers" } else { "Environment" }, field(m.env_or_headers.clone()).h_auto().min_h(u(26.)).py(u(2.))))
+        .when(url, |d| d.child(line("Client name", field(m.client.clone()))))
+        .child(line("Description", field(m.description.clone())))
         .child(footer)
 }
 

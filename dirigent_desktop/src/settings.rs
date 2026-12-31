@@ -70,6 +70,7 @@ pub struct State {
     pub font_code: Entity<TextInput>,
     pub prompt: Entity<TextInput>,
     pub sample: Entity<TextInput>,
+    pub snooze_timer: Entity<TextInput>,
     pub testing: bool,
     pub test_request: Option<(u64, Instant)>,
     pub test_result: Option<Result<TitleResult, String>>,
@@ -86,6 +87,7 @@ impl State {
             font_code: field(cx, "Font family", true),
             prompt: field(cx, "System prompt for the title model", false),
             sample: field(cx, "A first message to name", false),
+            snooze_timer: field(cx, crate::snooze::EXAMPLES, true),
             testing: false,
             test_request: None,
             test_result: None,
@@ -134,7 +136,7 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> AnyElement {
     let declared = config::declared();
     let in_config = |sections: Vec<Div>| kept_in(&config::path(), declared, sections);
     let sections = match open {
-        Tab::General => in_config(vec![locked(declared, appearance(this, cx))]),
+        Tab::General => in_config([appearance(this, cx), crate::snooze::settings(this, cx)].map(|s| locked(declared, s)).into()),
         Tab::Notifications => in_config(vec![locked(declared, crate::notifications::render(this, cx))]),
         Tab::Proxy => crate::proxy::render(this, cx),
         Tab::Titles => in_config(vec![titles(this, declared, cx)]),
@@ -236,14 +238,22 @@ pub fn name_cell(name: String, width: f32) -> Div {
     cell.truncate().font_weight(FontWeight::MEDIUM).child(name)
 }
 
-pub fn field(input: Entity<TextInput>) -> Div {
+fn boxed(input: Entity<TextInput>) -> Div {
     let t = theme::t();
-    div().w_full().px_3().py_1p5().rounded_md().bg(rgba(t.raised)).border_1().border_color(rgba(t.line)).text_size(text::sm()).child(input)
+    div().w_full().px_3().rounded_md().bg(rgba(t.raised)).border_1().border_color(rgba(t.line)).text_size(text::sm()).child(input)
+}
+
+pub fn field(input: Entity<TextInput>) -> Div {
+    boxed(input).h(u(26.)).flex().flex_row().items_center()
+}
+
+fn text_area(input: Entity<TextInput>) -> Div {
+    boxed(input).py_1p5()
 }
 
 fn font_field(s: &State, input: &Entity<TextInput>, family: &str) -> Div {
     let missing = s.missing_fonts.iter().any(|m| m == family);
-    field(input.clone()).flex().flex_row().items_center().gap_2().when(missing, |d| d.child(icon("triangle-alert", theme::t().warn)))
+    field(input.clone()).gap_2().when(missing, |d| d.child(icon("triangle-alert", theme::t().warn)))
 }
 
 fn appearance(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
@@ -383,14 +393,14 @@ fn titles(this: &Dirigent, declared: bool, cx: &mut Context<Dirigent>) -> Div {
         theme::stack()
             .gap_2()
             .pt_2()
-            .child(field(s.sample.clone()))
+            .child(text_area(s.sample.clone()))
             .child(div().flex().flex_row().items_center().gap_2().child(run).children(test_result(s)))
     });
 
     let fields = theme::stack()
         .child(row("Model", model_chip))
         .child(row("Reasoning", effort_chip))
-        .child(theme::stack().gap_1().py_2().child(div().text_color(rgba(t.fg_1)).child("Prompt")).child(field(s.prompt.clone())));
+        .child(theme::stack().gap_1().py_2().child(div().text_color(rgba(t.fg_1)).child("Prompt")).child(text_area(s.prompt.clone())));
     section(
         "Thread titles",
         theme::stack().child(locked(declared, fields)).child(div().flex().flex_row().pt_2().child(test_button)).children(test),

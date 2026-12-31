@@ -9,6 +9,7 @@ use crate::pictures::{Blob, Blobs};
 use crate::ruler;
 use crate::select::{Doc, Keys};
 use crate::sidebar;
+use crate::snooze;
 use crate::theme::{self, Fonts, Status, dollars, kilo, text, u};
 use crate::titlebar;
 use crate::transcripts::{load_when_hovered, open_when_pressed};
@@ -21,7 +22,8 @@ use dirigent_protocol::{PromptMode, Setup, ThreadSummary};
 use dirigent_service::vcs::default_base;
 use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, Bounds, Context, Div, ElementId, Focusable, FontWeight, MouseButton, MouseDownEvent,
-    ObjectFit, Pixels, SharedString, Stateful, Window, anchored, canvas, deferred, div, img, list, point, prelude::*, px, relative, rgba,
+    ObjectFit, Pixels, Point, SharedString, Stateful, Window, anchored, canvas, deferred, div, img, list, point, prelude::*, px, relative,
+    rgba,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -150,14 +152,12 @@ fn header_actions(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElem
     let t = this.open()?;
     let (host, id) = (t.host.clone(), t.id.clone());
     let summary = this.summary(&host, &id);
-    let status = summary.map(|s| this.status(&host, s)).unwrap_or(Status::Done);
     let archived = summary.is_some_and(|s| s.archived);
     let (h1, i1) = (host.clone(), id.clone());
     let (h3, i3) = (host.clone(), id.clone());
     let (h4, i4) = (host.clone(), id.clone());
     let (thread_id, copy_btn) = (id.clone(), ElementId::from("hdr-copy-id"));
     let id_copied = t.copied.as_ref() == Some(&copy_btn);
-    let snoozed = status == Status::Snoozed;
     let pinned = this.pinned(&host, &id);
     let panel_open = this.panel_open();
     let workspace = summary.and_then(|s| s.workspace.as_deref());
@@ -204,6 +204,13 @@ fn header_actions(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElem
                 .tooltip(theme::tooltip(format!("Forked from {name}"))),
         )
     });
+    let snooze = summary.filter(|s| this.snoozable(&host, s)).map(|s| {
+        let popup = snooze::popup(&host, &id, ThreadAt::Header, Side::BelowRight { trigger_h: 26. }, this, cx);
+        let color = if s.snoozed { theme::t().warn } else { theme::t().fg_1 };
+        theme::tinted_icon_button("hdr-snooze", "moon", color, cx, move |this, cx| this.wake_or_pick_snooze(&h3, &i3, ThreadAt::Header, cx))
+            .map(|d| if popup.is_some() { d.bg(rgba(theme::t().hover)) } else { d.tooltip(theme::tooltip(snooze::tip(s, this.clock))) })
+            .children(popup)
+    });
     let actions = div()
         .flex()
         .flex_row()
@@ -217,15 +224,7 @@ fn header_actions(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElem
             })
             .tooltip(theme::tooltip("Copy thread id")),
         )
-        .when(summary.is_some_and(|s| this.snoozable(&host, s)), |d| {
-            d.child(theme::tinted_icon_button(
-                "hdr-snooze",
-                "moon",
-                if snoozed { theme::t().warn } else { theme::t().fg_1 },
-                cx,
-                move |this, cx| this.set_snoozed(&h3, &i3, !snoozed, cx),
-            ))
-        })
+        .children(snooze)
         .child(theme::tinted_icon_button("hdr-pin", "pin", if pinned { theme::t().warn } else { theme::t().fg_1 }, cx, move |this, cx| {
             this.set_pinned(&h4, &i4, !pinned, cx)
         }))
@@ -418,7 +417,14 @@ pub fn menu_has_actions(at: ThreadAt) -> bool {
     theme::TOUCH || at == ThreadAt::Header
 }
 
-fn thread_actions(host: &str, id: &str, at: ThreadAt, this: &Dirigent, cx: &mut Context<Dirigent>) -> Vec<AnyElement> {
+fn thread_actions(
+    host: &str,
+    id: &str,
+    at: ThreadAt,
+    pointer: Point<Pixels>,
+    this: &Dirigent,
+    cx: &mut Context<Dirigent>,
+) -> Vec<AnyElement> {
     let Some(t) = this.summary(host, id).filter(|_| menu_has_actions(at)) else { return vec![] };
     type Action = fn(&mut Dirigent, &str, &str, &mut Context<Dirigent>);
     let item = |name: &'static str, label: &'static str, act: Action, cx: &mut Context<Dirigent>| {
@@ -435,9 +441,10 @@ fn thread_actions(host: &str, id: &str, at: ThreadAt, this: &Dirigent, cx: &mut 
         false => item("pin", "Pin", |this, host, id, cx| this.set_pinned(host, id, true, cx), cx),
     });
     if this.snoozable(host, t) {
-        items.push(match this.status(host, t) == Status::Snoozed {
-            true => item("snooze", "Wake", |this, host, id, cx| this.set_snoozed(host, id, false, cx), cx),
-            false => item("snooze", "Snooze", |this, host, id, cx| this.set_snoozed(host, id, true, cx), cx),
+        let (h, i) = (host.to_owned(), id.to_owned());
+        items.push(match t.snoozed {
+            true => item("snooze", "Wake", |this, host, id, cx| this.wake(host, id, cx), cx),
+            false => menu::item("snooze", "Snooze…", "", false, move |this, cx| this.pick_snooze(&h, &i, at, Some(pointer), cx), cx),
         });
     }
     if t.archived {
@@ -457,7 +464,13 @@ fn thread_actions(host: &str, id: &str, at: ThreadAt, this: &Dirigent, cx: &mut 
 }
 
 pub fn context_menu(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
-    let Some(Menu::ThreadActions { host, id, at, pointer }) = &this.menu else { return None };
+    let (host, id, at, pointer) = match &this.menu {
+        Some(Menu::ThreadActions { host, id, at, pointer }) => (host, id, at, pointer),
+        Some(Menu::Snooze { host, id, pointer: Some(pointer), .. }) => {
+            return Some(menu::popup(Side::At(*pointer), vec![snooze::picker(host, id, this, cx)], cx));
+        }
+        _ => return None,
+    };
     let mut items = if this.retitling(host, id) {
         vec![menu::header("Regenerating the title…")]
     } else {
@@ -467,7 +480,7 @@ pub fn context_menu(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyEl
             menu::item("retitle", "Regenerate title", "", false, move |this, cx| this.retitle(&h2, &id2, cx), cx),
         ]
     };
-    items.extend(thread_actions(host, id, *at, this, cx));
+    items.extend(thread_actions(host, id, *at, *pointer, this, cx));
     items.push(menu::separator());
     items.extend(link_menu::items(&link_menu::Target::Thread(id.clone()), cx));
     Some(menu::popup(Side::At(*pointer), items, cx))

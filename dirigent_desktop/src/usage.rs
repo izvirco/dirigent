@@ -270,7 +270,7 @@ fn now_ms() -> i64 {
     std::time::UNIX_EPOCH.elapsed().map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-fn local(ms: i64) -> chrono::DateTime<Local> {
+pub fn local(ms: i64) -> chrono::DateTime<Local> {
     Local.timestamp_millis_opt(ms).single().unwrap_or_else(|| Local.timestamp_millis_opt(0).unwrap())
 }
 

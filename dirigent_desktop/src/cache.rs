@@ -78,6 +78,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "forked_from", "TEXT"),
     ("threads", "parent_service", "TEXT"),
     ("threads", "summary", "TEXT"),
+    ("threads", "snoozed_until", "INTEGER"),
 ];
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
@@ -257,7 +258,7 @@ impl Cache {
     pub fn threads(&self, host: &str) -> Result<Vec<ThreadSummary>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, project_id, cwd, name, model, thinking_level, created_at, updated_at, entry_count, archived, last_run_ms, workspace,
-                    parent_id, snoozed, prompted_at, pinned, seen_at, pinned_entries, spend, forked_from, parent_service
+                    parent_id, snoozed, prompted_at, pinned, seen_at, pinned_entries, spend, forked_from, parent_service, snoozed_until
              FROM threads WHERE host = ?1 ORDER BY updated_at DESC",
         )?;
         let rows = stmt.query_map([host], |r| {
@@ -280,6 +281,7 @@ impl Cache {
                 parent_id: r.get(12)?,
                 parent_service: r.get(20)?,
                 snoozed: r.get(13)?,
+                snoozed_until: r.get(21)?,
                 pinned: r.get(15)?,
                 seen_at: r.get(16)?,
                 pinned_entries: r.get::<_, Option<String>>(17)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
@@ -349,8 +351,8 @@ impl Cache {
         }
         {
             let mut put = tx.prepare(
-                "INSERT OR REPLACE INTO threads (host, id, project_id, cwd, name, model, thinking_level, created_at, updated_at, entry_count, archived, last_run_ms, workspace, parent_id, snoozed, prompted_at, pinned, seen_at, pinned_entries, spend, forked_from, parent_service, summary)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+                "INSERT OR REPLACE INTO threads (host, id, project_id, cwd, name, model, thinking_level, created_at, updated_at, entry_count, archived, last_run_ms, workspace, parent_id, snoozed, prompted_at, pinned, seen_at, pinned_entries, spend, forked_from, parent_service, summary, snoozed_until)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
             )?;
             for t in threads.iter().filter(|t| known.get(t.id.as_str()).is_none_or(|k| k != t)) {
                 put.execute(params![
@@ -376,7 +378,8 @@ impl Cache {
                     serde_json::to_string(&t.spend)?,
                     t.forked_from.as_ref().map(serde_json::to_string).transpose()?,
                     t.parent_service,
-                    serde_json::to_string(t)?
+                    serde_json::to_string(t)?,
+                    t.snoozed_until
                 ])?;
             }
         }
@@ -664,6 +667,7 @@ mod tests {
             parent_id: None,
             parent_service: None,
             snoozed: false,
+            snoozed_until: None,
             pinned: false,
             seen_at: None,
             pinned_entries: vec![],
@@ -724,7 +728,7 @@ mod tests {
             Change::Delete { thread_id: t() },
             Change::Rename { thread_id: t(), name: "n".into() },
             Change::Pin { thread_id: t(), pinned: true },
-            Change::Snooze { thread_id: t(), snoozed: true, updated_at: 5 },
+            Change::Snooze { thread_id: t(), snoozed: true, until: None, updated_at: 5 },
             Change::Seen { thread_id: t(), updated_at: 5 },
             Change::PinMessage { thread_id: t(), entry_id: "e".into(), pinned: true },
         ];

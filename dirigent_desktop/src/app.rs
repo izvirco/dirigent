@@ -17,7 +17,7 @@ use crate::theme::{self, Status, text, u};
 use crate::transcripts::{self, ENTRIES_AT_ONCE, Transcript, known_already, timeline_of};
 use crate::view::{self, Echo, Item, Streaming, Timeline};
 use crate::viewer::Viewer;
-use crate::{account, leaderboard, lists, menu, onboarding, ruler, sidebar, thread, titlebar, usage};
+use crate::{account, leaderboard, lists, menu, onboarding, ruler, sidebar, snooze, thread, titlebar, usage};
 use crate::{changelog, config, hosts, images, instance, link_menu, notifications, perf, settings, toasts, update, visual};
 use base64::Engine;
 use dirigent_protocol::transcript::{Block, Body, Entry, Event};
@@ -469,6 +469,7 @@ pub enum Menu {
     NewProjectHost,
     ConfirmDelete,
     ConfirmArchive { host: String, id: String, at: ThreadAt },
+    Snooze { host: String, id: String, at: ThreadAt, pointer: Option<Point<Pixels>> },
     Workspace,
     Base,
     UsageGroup,
@@ -559,6 +560,7 @@ pub struct Dirigent {
     pub base_search: Entity<TextInput>,
     pub target_search: Entity<TextInput>,
     pub link_search: Entity<TextInput>,
+    pub snooze_input: Entity<TextInput>,
     pub usage: usage::State,
     pub usage_from: Entity<TextInput>,
     pub usage_to: Entity<TextInput>,
@@ -695,7 +697,8 @@ impl Dirigent {
         let base_search = cx.new(|cx| TextInput::new(cx, "Branch, commit or revset", true));
         let target_search = cx.new(|cx| TextInput::new(cx, "Search projects", true));
         let link_search = cx.new(|cx| TextInput::new(cx, "Search projects", true));
-        for input in [&model_search, &base_search, &target_search, &link_search] {
+        let snooze_input = cx.new(|cx| TextInput::new(cx, snooze::EXAMPLES, true));
+        for input in [&model_search, &base_search, &target_search, &link_search, &snooze_input] {
             cx.subscribe(input, |_, _, _: &input::UserEdited, cx| menu::Nav::restart(cx)).detach();
         }
         let usage_from = cx.new(|cx| TextInput::new(cx, "2026-01-01", true));
@@ -708,6 +711,7 @@ impl Dirigent {
             cx.subscribe(input, |this, _, _: &input::UserEdited, cx| this.schedule_apply(cx)).detach();
         }
         cx.subscribe(&settings.sample, |this, _, _: &Submitted, cx| this.run_title_test(cx)).detach();
+        cx.subscribe(&settings.snooze_timer, |this, _, _: &Submitted, cx| this.add_snooze_timer(cx)).detach();
         let shown_host = crate::login::HostTabs::new(cx);
         let proxy = proxy::State::new(cx);
         let mcp = mcp::State::new(cx);
@@ -760,6 +764,7 @@ impl Dirigent {
             base_search,
             target_search,
             link_search,
+            snooze_input,
             usage: usage::State::new(),
             usage_from,
             usage_to,
@@ -1024,10 +1029,45 @@ impl Dirigent {
         self.sort_by_status(rows);
     }
 
-    pub fn set_snoozed(&mut self, host: &str, thread_id: &str, snoozed: bool, cx: &mut Context<Self>) {
+    pub fn snooze(&mut self, host: &str, thread_id: &str, until: Option<i64>, cx: &mut Context<Self>) {
         let Some(updated_at) = self.summary(host, thread_id).map(|t| t.updated_at) else { return };
-        self.change(host, Change::Snooze { thread_id: thread_id.to_owned(), snoozed, updated_at });
+        self.change(host, Change::Snooze { thread_id: thread_id.to_owned(), snoozed: true, until, updated_at });
         cx.notify();
+    }
+
+    pub fn wake(&mut self, host: &str, thread_id: &str, cx: &mut Context<Self>) {
+        let Some(updated_at) = self.summary(host, thread_id).map(|t| t.updated_at) else { return };
+        self.change(host, Change::Snooze { thread_id: thread_id.to_owned(), snoozed: false, until: None, updated_at });
+        cx.notify();
+    }
+
+    pub fn wake_or_pick_snooze(&mut self, host: &str, thread_id: &str, at: ThreadAt, cx: &mut Context<Self>) {
+        match self.summary(host, thread_id) {
+            Some(t) if t.snoozed => self.wake(host, thread_id, cx),
+            _ => self.pick_snooze(host, thread_id, at, None, cx),
+        }
+    }
+
+    pub fn pick_snooze(&mut self, host: &str, thread_id: &str, at: ThreadAt, pointer: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        if self.open_menu(Menu::Snooze { host: host.to_owned(), id: thread_id.to_owned(), at, pointer }, cx) {
+            self.set_input(&self.snooze_input, "", cx);
+            self.focus_search(&self.snooze_input, cx);
+        }
+    }
+
+    pub fn add_snooze_timer(&mut self, cx: &mut Context<Self>) {
+        let timer = self.settings.snooze_timer.read(cx).text().trim().to_owned();
+        if snooze::until(&timer, self.clock).is_none() {
+            return self.toast(format!("Timers look like {}", snooze::EXAMPLES), cx);
+        }
+        self.set_input(&self.settings.snooze_timer, "", cx);
+        if !self.config.snooze.timers.contains(&timer) {
+            self.edit_config(|c| c.snooze.timers.push(timer), cx);
+        }
+    }
+
+    pub fn remove_snooze_timer(&mut self, timer: &str, cx: &mut Context<Self>) {
+        self.edit_config(|c| c.snooze.timers.retain(|t| t != timer), cx);
     }
 
     pub fn pinned_threads(&self) -> Vec<(&str, &ThreadSummary)> {
@@ -1076,10 +1116,15 @@ impl Dirigent {
     }
 
     fn drop_gone_thread(&mut self, cx: &mut Context<Self>) {
-        if let Some(Menu::ThreadActions { host, id, at, .. } | Menu::ConfirmArchive { host, id, at }) = &self.menu
-            && !self.shows_thread(*at, host, id)
-        {
-            self.menu = None;
+        let menu_still_shows = match &self.menu {
+            Some(Menu::ThreadActions { host, id, at, .. } | Menu::ConfirmArchive { host, id, at }) => self.shows_thread(*at, host, id),
+            Some(Menu::Snooze { host, id, at, .. }) => {
+                self.shows_thread(*at, host, id) && self.summary(host, id).is_some_and(|t| self.snoozable(host, t))
+            }
+            _ => true,
+        };
+        if !menu_still_shows {
+            self.close_menu(cx);
         }
         if let Some(Renaming::Thread { host, id, at }) = &self.renaming
             && !self.shows_thread(*at, host, id)
@@ -1246,7 +1291,7 @@ impl Dirigent {
                     };
                     for thread_id in snoozes {
                         let id = self.next_id();
-                        self.net.send(&host, ClientMessage::SnoozeThread { id, thread_id, snoozed: true });
+                        self.net.send(&host, ClientMessage::SnoozeThread { id, thread_id, snoozed: true, until: None });
                     }
                     for thread_id in pins {
                         let id = self.next_id();
@@ -2166,6 +2211,10 @@ impl Dirigent {
     /// On Android a focused input opens the on-screen keyboard, over the thread.
     pub fn focus_composer(&self, cx: &mut Context<Self>) {
         if theme::TOUCH { self.focus_root(cx) } else { self.type_message(cx) }
+    }
+
+    fn focus_composer_if_shown(&self, cx: &mut Context<Self>) {
+        if composer_key(&self.pane).is_some() { self.focus_composer(cx) } else { self.focus_root(cx) }
     }
 
     pub fn type_message(&self, cx: &mut Context<Self>) {
@@ -3381,9 +3430,11 @@ impl Dirigent {
 
     pub fn thread_menu_open(&self, host: &str, id: &str, at: ThreadAt) -> bool {
         match &self.menu {
-            Some(Menu::ThreadActions { host: h, id: i, at: a, .. } | Menu::ConfirmArchive { host: h, id: i, at: a }) => {
-                h == host && i == id && *a == at
-            }
+            Some(
+                Menu::ThreadActions { host: h, id: i, at: a, .. }
+                | Menu::ConfirmArchive { host: h, id: i, at: a }
+                | Menu::Snooze { host: h, id: i, at: a, .. },
+            ) => h == host && i == id && *a == at,
             _ => false,
         }
     }
@@ -4172,6 +4223,7 @@ impl Dirigent {
             self.base_search.clone(),
             self.target_search.clone(),
             self.link_search.clone(),
+            self.snooze_input.clone(),
             self.usage_from.clone(),
             self.usage_to.clone(),
             self.settings.font_ui.clone(),
@@ -4179,6 +4231,7 @@ impl Dirigent {
             self.settings.font_code.clone(),
             self.settings.prompt.clone(),
             self.settings.sample.clone(),
+            self.settings.snooze_timer.clone(),
         ];
         inputs.extend(self.hosts_tab.inputs());
         inputs.extend(self.mcp.inputs());
@@ -4646,6 +4699,7 @@ impl Dirigent {
         match self.menu {
             Some(Menu::AllModels | Menu::Base | Menu::Target) => self.focus_composer(cx),
             Some(Menu::Link { .. }) => self.focus_root(cx),
+            Some(Menu::Snooze { .. }) => self.focus_composer_if_shown(cx),
             _ => {}
         }
         self.menu = Some(menu);
@@ -4657,6 +4711,7 @@ impl Dirigent {
         match self.menu.take() {
             Some(Menu::AllModels | Menu::Base | Menu::Target) => self.focus_composer(cx),
             Some(Menu::Link { .. }) => self.focus_root(cx),
+            Some(Menu::Snooze { .. }) => self.focus_composer_if_shown(cx),
             Some(_) => {}
             None => return,
         }
