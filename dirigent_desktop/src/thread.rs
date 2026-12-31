@@ -18,7 +18,7 @@ use crate::visual::{Picture, Visuals};
 use crate::working;
 use dirigent_protocol::transcript::SHOWN_RESULT_CHARS;
 use dirigent_protocol::visuals::WIDTH;
-use dirigent_protocol::{PromptMode, Setup, ThreadSummary};
+use dirigent_protocol::{PromptMode, Setup, ThreadSummary, Vcs};
 use dirigent_service::vcs::default_base;
 use gpui::{
     Anchor, Animation, AnimationExt, AnyElement, Bounds, Context, Div, ElementId, Focusable, FontWeight, MouseButton, MouseDownEvent,
@@ -49,7 +49,7 @@ pub fn render(this: &mut Dirigent, window: &Window, cx: &mut Context<Dirigent>) 
     }
     let Pane::Thread(t) = &this.pane else {
         return match &this.pane {
-            Pane::Draft { target } => draft_page(pane, target.clone(), this, window, cx),
+            Pane::Draft { target, .. } => draft_page(pane, target.clone(), this, window, cx),
             _ => pane,
         };
     };
@@ -698,6 +698,10 @@ fn draft_warnings(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<Div> {
     )))
 }
 
+pub fn workspace_to_come(base: Option<&str>, vcs: Vcs) -> String {
+    format!("workspace from {}", base.unwrap_or(default_base(vcs)))
+}
+
 fn workspace_chip(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElement> {
     let t = theme::t();
     let picker_open = this.menu == Some(Menu::Base);
@@ -707,7 +711,7 @@ fn workspace_chip(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElem
             let (_, _, info) = this.draft_vcs()?;
             let vcs = info?.vcs?;
             let label = match this.isolate {
-                true => format!("workspace from {}", this.base.as_deref().unwrap_or(default_base(vcs))),
+                true => workspace_to_come(this.base.as_deref(), vcs),
                 false => "in project".to_owned(),
             };
             Some(
@@ -748,8 +752,8 @@ fn workspace_chip(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElem
                     .into_any_element(),
                 Some(w) => {
                     let kind = match vcs {
-                        dirigent_protocol::Vcs::Git => "worktree",
-                        dirigent_protocol::Vcs::Jj => "workspace",
+                        Vcs::Git => "worktree",
+                        Vcs::Jj => "workspace",
                     };
                     let open_menu = this.menu == Some(Menu::Workspace);
                     let menu = open_menu.then(|| {
@@ -787,7 +791,7 @@ fn workspace_chip(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<AnyElem
 
 const BASE_LIST_H: f32 = 160.;
 
-fn base_picker(this: &Dirigent, vcs: dirigent_protocol::Vcs, cx: &mut Context<Dirigent>) -> AnyElement {
+fn base_picker(this: &Dirigent, vcs: Vcs, cx: &mut Context<Dirigent>) -> AnyElement {
     let search = menu::search(this.base_search.clone());
     let typed = this.base_search.read(cx).text().trim().to_owned();
     let refs = this.filtered_refs(cx);
@@ -846,7 +850,7 @@ fn base_picker(this: &Dirigent, vcs: dirigent_protocol::Vcs, cx: &mut Context<Di
 
 fn model_chips(this: &Dirigent, below: bool, cx: &mut Context<Dirigent>) -> (Stateful<Div>, Stateful<Div>) {
     let side = || if below { Side::Below { trigger_h: 24. } } else { Side::Above };
-    let no_target = matches!(this.pane, Pane::Draft { target: None });
+    let no_target = matches!(this.pane, Pane::Draft { target: None, .. });
     let model_label = this.model.as_deref().map(|m| theme::short_model(m).to_owned()).unwrap_or_else(|| "Model".into());
     let model_open = matches!(this.menu, Some(Menu::Model | Menu::AllModels));
     let model_menu = model_open.then(|| picker::menu(this, no_target, side(), cx));
@@ -949,7 +953,7 @@ fn composer(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Div
     let running = this.is_running();
     let has_text = !this.composer.read(cx).text().trim().is_empty();
     let drafting = matches!(this.pane, Pane::Draft { .. });
-    let no_target = matches!(this.pane, Pane::Draft { target: None });
+    let no_target = matches!(this.pane, Pane::Draft { target: None, .. });
     let (model_chip, effort_chip) = model_chips(this, false, cx);
 
     let usage = (!drafting).then(|| this.open().and_then(|t| t.timeline.context_tokens.map(|u| (t, u)))).flatten().map(|(t, used)| {

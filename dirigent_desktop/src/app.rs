@@ -1,6 +1,7 @@
 use crate::add_project;
 use crate::ambient::{self, Pattern, Reach};
 use crate::cache::Cache;
+use crate::drafts::{self, DraftThread, Options};
 use crate::hosts_tab;
 use crate::input::{self, Arrow, ImagePasted, Submitted, TextInput, image_token};
 use crate::island::{Islands, Part};
@@ -49,10 +50,6 @@ pub const KEY_CONTEXT: &str = "Dirigent";
 const VCS_REFRESH_SECS: u64 = 2;
 const VCS_AT_REST_REFRESH_SECS: u64 = 15;
 const SUSPENDED_MS: i64 = 5000;
-const LAST_MODEL_KEY: &str = "last_model";
-const LAST_EFFORT_KEY: &str = "last_effort";
-const LAST_TARGET_KEY: &str = "last_target";
-const LAST_ISOLATE_KEY: &str = "last_isolate";
 const PRESETS_KEY: &str = "presets";
 const SIDEBAR_WIDTH_KEY: &str = "sidebar_width";
 const COLLAPSED_KEY: &str = "collapsed";
@@ -354,7 +351,7 @@ pub struct VcsInfo {
     pub refs: Vec<String>,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Target {
     pub host: String,
     pub project_id: String,
@@ -371,7 +368,7 @@ pub enum Pane {
     Workpool,
     Project { group_key: String },
     Projects,
-    Draft { target: Option<Target> },
+    Draft { id: String, target: Option<Target> },
     Thread(Box<OpenThread>),
 }
 
@@ -390,9 +387,10 @@ pub const IMAGE_NOT_LOADED: &str = "The image hasn't loaded yet";
 struct PendingDraft {
     id: u64,
     target: Target,
-    base: Option<String>,
+    options: Options,
     text: String,
     images: Vec<Attachment>,
+    typed_since: Draft,
     thread: ThreadSummary,
 }
 
@@ -486,6 +484,7 @@ pub enum Menu {
     Toasts,
     ThreadActions { host: String, id: String, at: ThreadAt, pointer: Point<Pixels> },
     LinkActions { target: link_menu::Target, at: Point<Pixels>, line: Option<ElementId> },
+    DraftActions { id: String, pointer: Point<Pixels> },
 }
 
 #[derive(Clone)]
@@ -598,6 +597,7 @@ pub struct Dirigent {
     pub screen_preview: bool,
     pub selection: Selection,
     pub blobs: Blobs,
+    pub drafts: Vec<DraftThread>,
     pending: Vec<PendingDraft>,
     prompts: HashMap<u64, SentPrompt>,
     forks: HashMap<u64, (String, Option<Draft>)>,
@@ -631,10 +631,9 @@ impl Dirigent {
                 pinned_projects.clone()
             }
         };
-        let model = cache.get(LAST_MODEL_KEY);
-        let effort = cache.get(LAST_EFFORT_KEY);
+        let Options { model, effort, isolate, .. } = Options::last_used(&cache);
+        let drafts = drafts::load(&cache);
         let presets: Vec<Preset> = cache.get(PRESETS_KEY).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let isolate = cache.get(LAST_ISOLATE_KEY).as_deref() == Some("1");
         let sidebar_width = cache.get(SIDEBAR_WIDTH_KEY).and_then(|w| w.parse().ok()).unwrap_or(sidebar::DEFAULT_WIDTH);
         let log_width = cache.get(LOG_WIDTH_KEY).and_then(|w| w.parse().ok()).unwrap_or(thread::LOG_WIDTH);
         let collapsed = Section::parse_folded(cache.get(COLLAPSED_KEY).as_deref());
@@ -802,6 +801,7 @@ impl Dirigent {
             screen_preview: false,
             selection: Selection::default(),
             blobs: Blobs::default(),
+            drafts,
             pending: vec![],
             prompts: HashMap::new(),
             forks: HashMap::new(),
@@ -1181,9 +1181,12 @@ impl Dirigent {
     }
 
     pub fn project_name(&self, host: &str, t: &ThreadSummary) -> String {
-        t.project_id
-            .as_deref()
-            .and_then(|pid| self.host(host)?.projects.iter().find(|p| p.id == pid))
+        t.project_id.as_deref().map(|id| self.name_of_project(host, id)).unwrap_or_default()
+    }
+
+    pub fn name_of_project(&self, host: &str, id: &str) -> String {
+        self.host(host)
+            .and_then(|h| h.projects.iter().find(|p| p.id == id))
             .map(|p| {
                 let key = projects::group_key(host, p, &self.links);
                 self.names.get(&key).cloned().unwrap_or_else(|| projects::basename(&p.path).to_owned())
@@ -1193,7 +1196,7 @@ impl Dirigent {
 
     pub fn composer_host(&self) -> Option<&str> {
         match &self.pane {
-            Pane::Draft { target: Some(t) } => Some(&t.host),
+            Pane::Draft { target: Some(t), .. } => Some(&t.host),
             Pane::Thread(t) => Some(&t.host),
             _ => None,
         }
@@ -1261,7 +1264,7 @@ impl Dirigent {
                 if status == HostStatus::Disconnected {
                     let lost: Vec<_> = self.pending.extract_if(.., |p| p.target.host == host).collect();
                     if !lost.is_empty() {
-                        self.toast(format!("{host}: connection lost, the message is back in the draft"), cx);
+                        self.toast(format!("{host}: connection lost, the new thread is a draft again"), cx);
                     }
                     for p in lost {
                         self.unsend_draft(p, cx);
@@ -1512,7 +1515,7 @@ impl Dirigent {
                 if let Some((_, draft)) = self.forks.remove(&reply_to).filter(|(h, _)| *h == host) {
                     if let Some((text, images)) = draft {
                         let content = input::Content { selection: text.len()..text.len(), text, reversed: false };
-                        let _ = self.cache.lock().unwrap().set_draft(&host, &thread.id, &content, &image_rows(&images));
+                        let _ = self.cache.lock().unwrap().set_draft(&host, &thread.id, &content, &image_rows(&images), None);
                     }
                     self.select_thread(&host, &thread.id, cx);
                 }
@@ -1797,6 +1800,7 @@ impl Dirigent {
         let (leaving, entering) = (from != to && from.is_some(), from != to && to.is_some());
         if leaving {
             self.save_draft(cx);
+            self.list_drafts();
         } else {
             self.end_edit(cx);
         }
@@ -1817,7 +1821,6 @@ impl Dirigent {
                 transcripts::drop_in_background(vec![transcript], cx);
             }
         }
-        self.hold_effort();
         if entering {
             self.load_composer(cx);
         }
@@ -1919,10 +1922,6 @@ impl Dirigent {
         let _span = perf::span("open thread");
         self.stash_log();
         let (transcript, loading) = self.open_transcript(host, id, cx);
-        if let Some((m, e)) = self.summary(host, id).filter(|s| s.model.is_some()).map(|s| (s.model.clone(), s.effort.clone())) {
-            self.model = m;
-            self.effort = e;
-        }
         let left_at_its_end = self.scrolls.get(id).is_none_or(ListState::is_following_tail);
         let list = match &loading {
             None => self.scrolls.entry(id.to_owned()).or_insert_with(transcript_list).clone(),
@@ -1948,6 +1947,11 @@ impl Dirigent {
         }
         thread.pins = self.summary(host, id).map(|s| s.pinned_entries.iter().cloned().collect()).unwrap_or_default();
         self.set_pane(Pane::Thread(Box::new(thread)), cx);
+        if let Some((m, e)) = self.summary(host, id).filter(|s| s.model.is_some()).map(|s| (s.model.clone(), s.effort.clone())) {
+            self.model = m;
+            self.effort = e;
+        }
+        self.hold_effort();
         if self.log_on {
             self.show_latest_log();
         }
@@ -2049,6 +2053,11 @@ impl Dirigent {
                 paths.push(t.cwd.clone());
             }
         }
+        for t in self.drafts.iter().filter_map(|d| d.options.target.as_ref()).filter(|t| t.host == host) {
+            if let Some((path, None)) = self.target_vcs(t).filter(|(path, _)| self.vcs_unknown(host, path)) {
+                paths.push(path.to_owned());
+            }
+        }
         for p in paths {
             self.request_vcs(host, &p);
         }
@@ -2059,9 +2068,13 @@ impl Dirigent {
     }
 
     pub fn draft_vcs(&self) -> Option<(&Target, &str, Option<&VcsInfo>)> {
-        let Pane::Draft { target: Some(t) } = &self.pane else { return None };
+        let Pane::Draft { target: Some(t), .. } = &self.pane else { return None };
+        self.target_vcs(t).map(|(path, info)| (t, path, info))
+    }
+
+    pub fn target_vcs(&self, t: &Target) -> Option<(&str, Option<&VcsInfo>)> {
         let path = self.host(&t.host)?.projects.iter().find(|p| p.id == t.project_id)?.path.as_str();
-        Some((t, path, self.vcs_of(&t.host, path)))
+        Some((path, self.vcs_of(&t.host, path)))
     }
 
     pub fn working_in(&self, host: &str, path: &str) -> Vec<&ThreadSummary> {
@@ -2072,7 +2085,8 @@ impl Dirigent {
 
     pub fn set_isolate(&mut self, isolate: bool, cx: &mut Context<Self>) {
         self.isolate = isolate;
-        let _ = self.cache.lock().unwrap().set(LAST_ISOLATE_KEY, if isolate { "1" } else { "0" });
+        let _ = self.cache.lock().unwrap().set(drafts::LAST_ISOLATE_KEY, if isolate { "1" } else { "0" });
+        self.save_draft(cx);
         self.focus_composer(cx);
         cx.notify();
     }
@@ -2249,17 +2263,64 @@ impl Dirigent {
         if let Some(t) = target.filter(|t| self.target_valid(t)) {
             self.remember_target(&t);
         }
-        let target = self.last_target().filter(|t| self.target_valid(t));
-        (self.model, self.effort) = {
-            let cache = self.cache.lock().unwrap();
-            (cache.get(LAST_MODEL_KEY), cache.get(LAST_EFFORT_KEY))
-        };
-        self.set_pane(Pane::Draft { target }, cx);
+        let options = Options::last_used(&self.cache.lock().unwrap());
+        self.show_draft(drafts::new_id(), options, cx);
+        self.type_message(cx);
+    }
+
+    pub fn open_draft(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(draft) = self.drafts.iter().find(|d| d.id == id).cloned() {
+            self.show_draft(draft.id, draft.options, cx);
+            self.focus_composer(cx);
+        }
+    }
+
+    fn show_draft(&mut self, id: String, options: Options, cx: &mut Context<Self>) {
+        let target = options.target.filter(|t| self.target_valid(t));
+        self.set_pane(Pane::Draft { id, target }, cx);
+        (self.model, self.effort) = (options.model, options.effort);
+        (self.isolate, self.base) = (options.isolate, options.base);
+        self.hold_effort();
         self.menu = None;
         self.selection.clear();
         self.refresh_draft_vcs();
-        self.type_message(cx);
         cx.notify();
+    }
+
+    pub fn delete_draft(&mut self, id: &str, cx: &mut Context<Self>) {
+        let leaving_saves_it = self.drafting(id);
+        if leaving_saves_it {
+            self.leave_pane(cx);
+        }
+        let _ = self.cache.lock().unwrap().remove_draft(drafts::NO_HOST, id);
+        self.drafts.retain(|d| d.id != id);
+        self.menu = None;
+        cx.notify();
+    }
+
+    pub fn show_draft_menu(&mut self, id: &str, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        self.finish_rename(false, cx);
+        self.menu = Some(Menu::DraftActions { id: id.to_owned(), pointer });
+        cx.notify();
+    }
+
+    pub fn drafting(&self, id: &str) -> bool {
+        matches!(&self.pane, Pane::Draft { id: open, .. } if open == id)
+    }
+
+    fn list_drafts(&mut self) {
+        self.drafts = drafts::load(&self.cache.lock().unwrap());
+    }
+
+    fn draft_options(&self) -> Option<Options> {
+        let Pane::Draft { target, .. } = &self.pane else { return None };
+        Some(Options {
+            target: target.clone(),
+            model: self.model.clone(),
+            effort: self.effort.clone(),
+            isolate: self.isolate,
+            base: self.base.clone(),
+        })
     }
 
     pub fn new_thread(&mut self, _: &NewThread, _: &mut Window, cx: &mut Context<Self>) {
@@ -2269,17 +2330,12 @@ impl Dirigent {
         self.new_draft(None, cx);
     }
 
-    fn remember_target(&mut self, target: &Target) {
-        if self.last_target().as_ref() != Some(target) {
-            self.base = None;
-        }
-        let _ = self.cache.lock().unwrap().set(LAST_TARGET_KEY, &format!("{}\n{}", target.host, target.project_id));
+    fn remember_target(&self, target: &Target) {
+        let _ = self.cache.lock().unwrap().set(drafts::LAST_TARGET_KEY, &format!("{}\n{}", target.host, target.project_id));
     }
 
     pub(crate) fn last_target(&self) -> Option<Target> {
-        let v = self.cache.lock().unwrap().get(LAST_TARGET_KEY)?;
-        let (host, project_id) = v.split_once('\n')?;
-        Some(Target { host: host.into(), project_id: project_id.into() })
+        Options::last_used(&self.cache.lock().unwrap()).target
     }
 
     pub(crate) fn target_valid(&self, t: &Target) -> bool {
@@ -2308,10 +2364,14 @@ impl Dirigent {
 
     pub fn set_target(&mut self, target: Target, cx: &mut Context<Self>) {
         self.remember_target(&target);
-        if let Pane::Draft { target: t } = &mut self.pane {
+        if let Pane::Draft { target: t, .. } = &mut self.pane
+            && t.as_ref() != Some(&target)
+        {
             *t = Some(target);
+            self.base = None;
         }
         self.hold_effort();
+        self.save_draft(cx);
         self.menu = None;
         self.refresh_draft_vcs();
         self.focus_composer(cx);
@@ -3274,11 +3334,12 @@ impl Dirigent {
         if let Some(t) = self.last_target().filter(|t| t.host == old) {
             self.remember_target(&Target { host: new.to_owned(), ..t });
         }
-        if let Pane::Draft { target: Some(t) } = &mut self.pane
+        if let Pane::Draft { target: Some(t), .. } = &mut self.pane
             && t.host == old
         {
             t.host = new.to_owned();
         }
+        self.list_drafts();
         self.sync_hosts(cx);
         if let Some(id) = open {
             self.select_thread(new, &id, cx);
@@ -3621,7 +3682,7 @@ impl Dirigent {
         let levels = self.models().iter().find(|m| m.id == key).map(|m| m.efforts.clone()).unwrap_or_default();
         self.effort = held_effort(self.effort.as_deref().unwrap_or("high"), &levels);
         self.model = Some(key);
-        self.remember_draft_model();
+        self.remember_draft_model(cx);
         self.menu = None;
         self.focus_composer(cx);
         cx.notify();
@@ -3629,7 +3690,7 @@ impl Dirigent {
 
     pub fn set_effort(&mut self, level: String, cx: &mut Context<Self>) {
         self.effort = Some(level);
-        self.remember_draft_model();
+        self.remember_draft_model(cx);
         self.menu = None;
         self.focus_composer(cx);
         cx.notify();
@@ -3643,17 +3704,18 @@ impl Dirigent {
         }
     }
 
-    fn remember_draft_model(&self) {
+    fn remember_draft_model(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.pane, Pane::Draft { .. }) {
             return;
         }
+        self.save_draft(cx);
         let cache = self.cache.lock().unwrap();
         if let Some(m) = &self.model {
-            let _ = cache.set(LAST_MODEL_KEY, m);
+            let _ = cache.set(drafts::LAST_MODEL_KEY, m);
         }
         let _ = match &self.effort {
-            Some(e) => cache.set(LAST_EFFORT_KEY, e),
-            None => cache.remove(LAST_EFFORT_KEY),
+            Some(e) => cache.set(drafts::LAST_EFFORT_KEY, e),
+            None => cache.remove(drafts::LAST_EFFORT_KEY),
         };
     }
 
@@ -3665,7 +3727,7 @@ impl Dirigent {
         self.model = Some(p.model.clone());
         self.effort = p.effort.clone();
         self.hold_effort();
-        self.remember_draft_model();
+        self.remember_draft_model(cx);
         self.menu = None;
         self.focus_composer(cx);
         cx.notify();
@@ -3758,8 +3820,8 @@ impl Dirigent {
     pub fn pick_images(&mut self, cx: &mut Context<Self>) {
         let images = PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) };
         let picked = cx.prompt_for_paths(images);
-        if matches!(self.pane, Pane::Draft { .. }) {
-            let _ = self.cache.lock().unwrap().set(PICKING_IN_DRAFT_KEY, "1");
+        if let Pane::Draft { id, .. } = &self.pane {
+            let _ = self.cache.lock().unwrap().set(PICKING_IN_DRAFT_KEY, id);
         }
         // Android copies the images after its picker has closed: a message sent then would go without them.
         self.attach_picked(picked, theme::TOUCH, cx);
@@ -3796,11 +3858,12 @@ impl Dirigent {
     /// for what the user picked.
     #[cfg(target_os = "android")]
     fn resume_pick(&mut self, cx: &mut Context<Self>) {
-        let in_draft = self.cache.lock().unwrap().get(PICKING_IN_DRAFT_KEY).is_some();
-        if in_draft {
+        let picking_in = self.cache.lock().unwrap().get(PICKING_IN_DRAFT_KEY);
+        if let Some(draft) = picking_in {
             let _ = self.cache.lock().unwrap().remove(PICKING_IN_DRAFT_KEY);
             // `restore_pane` never opens a draft.
-            self.new_draft(None, cx);
+            let had_text = self.drafts.iter().any(|d| d.id == draft);
+            if had_text { self.open_draft(&draft, cx) } else { self.new_draft(None, cx) }
         }
         self.attach_picked(gpui_platform_android::resumed_prompt(), false, cx);
     }
@@ -3826,18 +3889,30 @@ impl Dirigent {
         composer_key(&self.pane).map(|(host, id)| (host.to_owned(), id.to_owned()))
     }
 
-    fn save_draft(&self, cx: &App) {
+    fn save_draft(&mut self, cx: &mut Context<Self>) {
         let Some((host, id)) = composer_key(&self.pane) else { return };
         let (content, images) = match self.open().and_then(|t| t.editing.as_ref()) {
             Some(e) => (e.stash.clone(), &e.images),
             None => (self.composer.read(cx).content(), &self.attachments),
         };
-        let gone = (host, id) != DRAFT_KEY && self.summary(host, id).is_none();
-        let mut cache = self.cache.lock().unwrap();
-        if gone || content.text.trim().is_empty() {
-            let _ = cache.remove_draft(host, id);
-        } else {
-            let _ = cache.set_draft(host, id, &content, &image_rows(images));
+        let gone = self.open().is_some() && self.summary(host, id).is_none();
+        let options = self.draft_options();
+        {
+            let mut cache = self.cache.lock().unwrap();
+            if gone || content.text.trim().is_empty() {
+                let _ = cache.remove_draft(host, id);
+            } else {
+                let _ = cache.set_draft(host, id, &content, &image_rows(images), options.as_ref());
+            }
+        }
+        if let Some(p) = self.pending.iter_mut().find(|p| p.target.host == host && p.thread.id == id) {
+            p.typed_since = (content.text.clone(), self.attachments.clone());
+        }
+        let Some(options) = options else { return };
+        let now = DraftThread { id: id.to_owned(), title: prompt_title(&content.text), options };
+        if let Some(listed) = self.drafts.iter_mut().find(|d| d.id == now.id && **d != now) {
+            *listed = now;
+            self.redraw(Part::Sidebar, cx);
         }
     }
 
@@ -3857,7 +3932,7 @@ impl Dirigent {
         }
         let (host, thread_id, project_id) = match &self.pane {
             Pane::Thread(t) => (t.host.clone(), t.id.clone(), None),
-            Pane::Draft { target: Some(target) } if !self.draft_gets_workspace() => {
+            Pane::Draft { target: Some(target), .. } if !self.draft_gets_workspace() => {
                 let target = target.clone();
                 (target.host.clone(), self.thread_to_come(&target), Some(target.project_id))
             }
@@ -3879,14 +3954,13 @@ impl Dirigent {
         }
         self.titling.remove(&(host.clone(), id.clone()));
         let open = self.open().is_some_and(|t| t.host == host && t.id == id);
+        let (text, images) = rejoin((p.text, p.images), p.typed_since);
+        let content = input::Content { selection: text.len()..text.len(), text, reversed: false };
+        let draft = drafts::new_id();
+        let _ = self.cache.lock().unwrap().set_draft(drafts::NO_HOST, &draft, &content, &image_rows(&images), Some(&p.options));
+        self.list_drafts();
         if open {
-            let typed = (self.composer.read(cx).text().to_owned(), self.attachments(cx));
-            self.give_back(DRAFT_KEY, typed, cx);
-        }
-        self.give_back(DRAFT_KEY, (p.text, p.images), cx);
-        if open {
-            self.new_draft(Some(p.target), cx);
-            self.base = p.base;
+            self.open_draft(&draft, cx);
         }
     }
 
@@ -3918,7 +3992,7 @@ impl Dirigent {
         let typed = self.cache.lock().unwrap().draft(host, id).map(|(c, images)| (c.text, attachments_from(images))).unwrap_or_default();
         let (text, images) = rejoin(message, typed);
         let content = input::Content { selection: text.len()..text.len(), text, reversed: false };
-        let _ = self.cache.lock().unwrap().set_draft(host, id, &content, &image_rows(&images));
+        let _ = self.cache.lock().unwrap().set_draft(host, id, &content, &image_rows(&images), None);
         if composer_key(&self.pane) != Some(key) {
             return;
         }
@@ -3961,7 +4035,7 @@ impl Dirigent {
         if self.open().is_some_and(|t| t.editing.is_some()) {
             return self.send_edit(text, images, window, cx);
         }
-        if let Pane::Draft { target } = &self.pane {
+        if let Pane::Draft { target, .. } = &self.pane {
             let Some(target) = target.clone() else {
                 self.toast("Pick a project first", cx);
                 self.menu = Some(Menu::Target);
@@ -4004,6 +4078,7 @@ impl Dirigent {
                 ..Default::default()
             };
             let thread_id = thread.id.clone();
+            let options = self.draft_options().unwrap_or_default();
             self.thread_to_come = None;
             self.clear_composer(window, cx);
             self.net.send(
@@ -4026,7 +4101,7 @@ impl Dirigent {
                 h.threads.insert(0, thread.clone());
             }
             let host = target.host.clone();
-            self.pending.push(PendingDraft { id, target, base: self.base.take(), text: text.clone(), images, thread });
+            self.pending.push(PendingDraft { id, target, options, text: text.clone(), images, typed_since: Default::default(), thread });
             self.titling.insert((host.clone(), thread_id.clone()), Instant::now());
             self.select_thread(&host, &thread_id, cx);
             self.echo(&host, &thread_id, text, PromptMode::Prompt);
@@ -4808,12 +4883,10 @@ fn until_next_second() -> Duration {
     Duration::from_millis((1000 - now_ms() % 1000) as u64)
 }
 
-const DRAFT_KEY: (&str, &str) = ("", "");
-
 fn composer_key(pane: &Pane) -> Option<(&str, &str)> {
     match pane {
         Pane::Thread(t) => Some((&t.host, &t.id)),
-        Pane::Draft { .. } => Some(DRAFT_KEY),
+        Pane::Draft { id, .. } => Some((drafts::NO_HOST, id)),
         _ => None,
     }
 }
@@ -5183,6 +5256,7 @@ impl Render for Dirigent {
             .children(crate::screen::preview(self, window.viewport_size(), cx))
             .children(link_menu::render(self, cx))
             .children(thread::context_menu(self, cx))
+            .children(drafts::context_menu(self, cx))
             .children(toasts::corner(self, cx))
             .children(self.performance_overlay.then(|| div().absolute().inset_0().child(self.island(Part::Perf))))
             .when(titlebar::CUSTOM, |d| d.child(titlebar::controls(window)));

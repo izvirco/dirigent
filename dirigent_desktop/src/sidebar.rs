@@ -1,5 +1,6 @@
 use crate::ambient::Reach;
 use crate::app::{Dirigent, DragProject, Menu, PANE_MIN, Pane, Renaming, Resize, Section, Target, ThreadAt};
+use crate::drafts::{self, DraftThread};
 use crate::hosts;
 use crate::icons::icon;
 use crate::island::Part;
@@ -12,12 +13,12 @@ use crate::theme::{self, Status, text, u};
 use crate::thread::{self, duration, elapsed};
 use crate::titlebar;
 use crate::toasts;
-use crate::transcripts::{load_when_hovered, open_when_pressed, press_opens_nothing};
+use crate::transcripts::{load_when_hovered, open_when_pressed, press_opens_nothing, when_pressed};
 use crate::update::{Offer, Stage};
 use dirigent_protocol::{ThreadSummary, release};
 use gpui::{
-    AnyElement, Context, Div, DragMoveEvent, FontWeight, MouseButton, MouseDownEvent, Render, ScrollHandle, SharedString, Stateful, Window,
-    div, prelude::*, px, rgba,
+    AnyElement, ClickEvent, Context, Div, DragMoveEvent, FontWeight, MouseButton, MouseDownEvent, Render, ScrollHandle, SharedString,
+    Stateful, Window, div, prelude::*, px, rgba,
 };
 use std::ops::Range;
 
@@ -99,6 +100,7 @@ pub fn peek(this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
         Some(
             Menu::Toasts
                 | Menu::Update
+                | Menu::DraftActions { .. }
                 | Menu::ThreadActions { at: ThreadAt::Sidebar, .. }
                 | Menu::ConfirmArchive { at: ThreadAt::Sidebar, .. }
                 | Menu::Snooze { at: ThreadAt::Sidebar, .. }
@@ -210,6 +212,13 @@ pub fn content(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> 
         share("pinned-threads", natural).flex().flex_col().gap(u(GAP)).pb(u(PINNED_PAD_B)).children(rows)
     });
 
+    let drafts = (!this.drafts.is_empty()).then(|| {
+        let vcs: Vec<String> = this.drafts.iter().map(|d| draft_vcs_label(d, this)).collect();
+        let natural = vcs.iter().map(|vcs| card_height(vcs) + GAP).sum::<f32>() - GAP + PINNED_PAD_B;
+        let cards = this.drafts.iter().zip(vcs).map(|(d, vcs)| draft_card(d, vcs, this, cx));
+        share("drafts", natural).flex().flex_col().gap(u(GAP)).px_2().pb(u(PINNED_PAD_B)).children(cards)
+    });
+
     let (n_inbox, n_working) = (inbox.len(), working.len());
     let show_inbox = !this.inbox_all().is_empty();
     let show_workpool = !this.busy_threads().is_empty();
@@ -252,6 +261,7 @@ pub fn content(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> 
         .child(title_row.flex_shrink_0())
         .children(pinned)
         .children(pinned_threads)
+        .children(drafts)
         .when(show_inbox, |d| d.child(inbox_header))
         .child(inbox_cards)
         .children(workpool_top)
@@ -450,85 +460,31 @@ fn in_sight(heights: &[f32], scrolled: f32, window_height: f32) -> Range<usize> 
     first..(last + 1).min(heights.len())
 }
 
-fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
-    let (h, id) = (host.to_owned(), t.id.clone());
-    let selected = this.open().is_some_and(|o| o.host == host && o.id == t.id);
-    let renaming = this.renaming == Some(Renaming::Thread { host: h.clone(), id: id.clone(), at: ThreadAt::Sidebar });
-    let hovered = !theme::compact()
-        && !theme::TOUCH
-        && this.menu.is_none()
-        && !renaming
-        && this.hovered_card.as_ref().is_some_and(|(hh, i)| hh == host && *i == t.id);
-    let unread = this.unread(host, t);
-    let place = this.project_name(host, t);
-    let waiting = this.status(host, t) == Status::Waiting;
-    let marks = || {
-        let server = (host != hosts::LOCAL).then(|| icon("server", theme::t().fg_2).size(u(12.)));
-        server.into_iter().chain(t.model.as_deref().map(|m| icon(lab_logo(m), theme::t().fg_2).size(u(12.))))
-    };
-    let small = |text: String, color: u32| div().min_w_0().truncate().text_size(text::xs()).text_color(rgba(color)).child(text);
-    let archive_confirm = thread::archive_confirm(host, &t.id, ThreadAt::Sidebar, Side::Below { trigger_h: 20. }, this, cx);
-    let snooze_popup = snooze::popup(host, &t.id, ThreadAt::Sidebar, Side::Below { trigger_h: 20. }, this, cx);
-    let (asking, snoozing) = (archive_confirm.is_some(), snooze_popup.is_some());
-    let menu_open = asking || snoozing;
-    type Action = Box<dyn Fn(&mut Dirigent, &mut Context<Dirigent>)>;
-    let button = |id: String, name: &'static str, on_click: Action| {
-        div()
-            .id(SharedString::from(id))
-            .size(u(20.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_sm()
-            .hover(|d| d.bg(rgba(theme::t().line)))
-            .on_mouse_down(MouseButton::Left, press_opens_nothing)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                on_click(this, cx)
-            }))
-            .child(icon(name, theme::t().fg_1))
-    };
-    let actions = (!theme::TOUCH && this.snoozable(host, t)).then(|| {
-        let (h1, id1, h2, id2) = (h.clone(), id.clone(), h.clone(), id.clone());
-        let at_rest = this.at_rest(host, t);
-        div()
-            .absolute()
-            .top(u(-4.))
-            .right(u(-4.))
-            .flex()
-            .flex_row()
-            .gap_0p5()
-            .opacity(if menu_open { 1. } else { 0. })
-            .group_hover("card", |d| d.opacity(1.))
-            .child(
-                button(
-                    format!("snooze/{h}/{id}"),
-                    "moon",
-                    Box::new(move |this, cx| this.wake_or_pick_snooze(&h1, &id1, ThreadAt::Sidebar, cx)),
-                )
-                .relative()
-                .when(snoozing, |d| d.bg(rgba(theme::t().line)))
-                .children(snooze_popup),
-            )
-            .when(at_rest, |d| {
-                d.child(
-                    button(
-                        format!("archive/{h}/{id}"),
-                        "archive",
-                        Box::new(move |this, cx| this.set_archived(&h2, &id2, true, ThreadAt::Sidebar, cx)),
-                    )
-                    .relative()
-                    .when(asking, |d| d.bg(rgba(theme::t().line)))
-                    .children(archive_confirm),
-                )
-            })
-    });
-    let (h1, id1, h2, id2) = (h.clone(), id.clone(), h.clone(), id.clone());
+struct Card<'a> {
+    id: String,
+    lit: bool,
+    host: &'a str,
+    place: String,
+    corner: Div,
+    actions: Option<Div>,
+    title: Div,
+    vcs: String,
+    model: Option<&'a str>,
+}
+
+fn small(text: impl Into<SharedString>, color: u32) -> Div {
+    div().min_w_0().truncate().text_size(text::xs()).text_color(rgba(color)).child(text.into())
+}
+
+fn card(c: Card) -> Stateful<Div> {
+    let server = (c.host != hosts::LOCAL).then(|| icon("server", theme::t().fg_2).size(u(12.)));
+    let marks = server.into_iter().chain(c.model.map(|m| icon(lab_logo(m), theme::t().fg_2).size(u(12.))));
+    let (beside_title, beside_vcs): (Vec<_>, Vec<_>) = if c.vcs.is_empty() { (marks.collect(), vec![]) } else { (vec![], marks.collect()) };
     div()
-        .id(SharedString::from(format!("card/{h}/{id}")))
+        .id(SharedString::from(c.id))
         .group("card")
         .relative()
-        .h(u(card_height(&vcs)))
+        .h(u(card_height(&c.vcs)))
         .flex_shrink_0()
         .flex()
         .flex_col()
@@ -537,40 +493,15 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
         .py(u(CARD_PAD_Y))
         .rounded_md()
         .cursor_pointer()
-        .when(selected || this.thread_menu_open(host, &t.id, ThreadAt::Sidebar), |d| d.bg(rgba(theme::t().hover)))
+        .when(c.lit, |d| d.bg(rgba(theme::t().hover)))
         .hover(|d| d.bg(rgba(theme::t().hover)))
-        .on_mouse_down(MouseButton::Left, open_when_pressed(host, &t.id, cx))
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.show_thread_menu(&h2, &id2, ThreadAt::Sidebar, ev.position, cx)),
-        )
-        .on_hover(cx.listener(move |this, over, _, cx| {
-            let me = (h1.clone(), id1.clone());
-            if *over {
-                this.hovered_card = Some(me);
-            } else if this.hovered_card == Some(me) {
-                this.hovered_card = None;
-            }
-            this.pointer_on_thread(&h1, &id1, *over, cx);
-            this.redraw(Part::Sidebar, cx);
-        }))
         .child(
-            div().flex().flex_row().items_center().gap_2().child(small(place, theme::t().fg_2).flex_1()).child(
+            div().flex().flex_row().items_center().gap_2().child(small(c.place, theme::t().fg_2).flex_1()).child(
                 div()
                     .relative()
                     .flex_shrink_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .children(waiting.then(|| icon("hourglass", theme::t().working).size(u(8.))))
-                            .child(small(elapsed.clone(), theme::t().fg_2))
-                            .when(menu_open, |d| d.opacity(0.))
-                            .when(actions.is_some(), |d| d.group_hover("card", |d| d.opacity(0.))),
-                    )
-                    .children(actions),
+                    .child(c.corner.when(c.actions.is_some(), |d| d.group_hover("card", |d| d.opacity(0.))))
+                    .children(c.actions),
             ),
         )
         .child(
@@ -580,15 +511,175 @@ fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this
                 .items_center()
                 .gap_1()
                 .min_w_0()
-                .text_color(rgba(this.title_color(host, t)))
-                .when(unread || t.asking(), |d| d.font_weight(FontWeight::MEDIUM))
-                .child(title_line(host, t, ThreadAt::Sidebar, this).flex_1().min_w_0())
-                .when(vcs.is_empty(), |d| d.children(marks().map(|m| m.ml_0p5()))),
+                .child(c.title.flex_1().min_w_0())
+                .children(beside_title.into_iter().map(|m| m.ml_0p5())),
         )
-        .when(!vcs.is_empty(), |d| {
-            d.child(div().flex().flex_row().items_center().gap_1p5().child(small(vcs.clone(), theme::t().fg_2).flex_1()).children(marks()))
+        .when(!c.vcs.is_empty(), |d| {
+            d.child(div().flex().flex_row().items_center().gap_1p5().child(small(c.vcs, theme::t().fg_2).flex_1()).children(beside_vcs))
         })
-        .children(hovered.then(|| menu::popup(Side::Right, specs(host, t, vcs, elapsed, this), cx)))
+}
+
+fn card_actions(shown: bool) -> Div {
+    div()
+        .absolute()
+        .top(u(-4.))
+        .right(u(-4.))
+        .flex()
+        .flex_row()
+        .gap_0p5()
+        .opacity(if shown { 1. } else { 0. })
+        .group_hover("card", |d| d.opacity(1.))
+}
+
+fn card_button(
+    id: String,
+    name: &'static str,
+    on_click: impl Fn(&mut Dirigent, &ClickEvent, &mut Context<Dirigent>) + 'static,
+    cx: &mut Context<Dirigent>,
+) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .size(u(20.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .hover(|d| d.bg(rgba(theme::t().line)))
+        .on_mouse_down(MouseButton::Left, press_opens_nothing)
+        .on_click(cx.listener(move |this, ev, _, cx| {
+            cx.stop_propagation();
+            on_click(this, ev, cx)
+        }))
+        .child(icon(name, theme::t().fg_1))
+}
+
+fn shows_specs(host: &str, id: &str, this: &Dirigent) -> bool {
+    let hovered = this.hovered_card.as_ref().is_some_and(|(h, i)| h == host && i == id);
+    hovered && !theme::compact() && !theme::TOUCH && this.menu.is_none()
+}
+
+fn hover_card(this: &mut Dirigent, host: &str, id: &str, over: bool, cx: &mut Context<Dirigent>) {
+    let card = (host.to_owned(), id.to_owned());
+    if over {
+        this.hovered_card = Some(card);
+    } else if this.hovered_card == Some(card) {
+        this.hovered_card = None;
+    }
+    this.redraw(Part::Sidebar, cx);
+}
+
+fn thread_card(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
+    let (h, id) = (host.to_owned(), t.id.clone());
+    let renaming = this.renaming == Some(Renaming::Thread { host: h.clone(), id: id.clone(), at: ThreadAt::Sidebar });
+    let unread = this.unread(host, t);
+    let waiting = this.status(host, t) == Status::Waiting;
+    let archive_confirm = thread::archive_confirm(host, &t.id, ThreadAt::Sidebar, Side::Below { trigger_h: 20. }, this, cx);
+    let snooze_popup = snooze::popup(host, &t.id, ThreadAt::Sidebar, Side::Below { trigger_h: 20. }, this, cx);
+    let (asking, snoozing) = (archive_confirm.is_some(), snooze_popup.is_some());
+    let menu_open = asking || snoozing;
+    let actions = (!theme::TOUCH && this.snoozable(host, t)).then(|| {
+        let (h1, id1, h2, id2) = (h.clone(), id.clone(), h.clone(), id.clone());
+        let pick_snooze = move |this: &mut Dirigent, _: &ClickEvent, cx: &mut Context<Dirigent>| {
+            this.wake_or_pick_snooze(&h1, &id1, ThreadAt::Sidebar, cx)
+        };
+        let snooze = card_button(format!("snooze/{h}/{id}"), "moon", pick_snooze, cx)
+            .relative()
+            .when(snoozing, |d| d.bg(rgba(theme::t().line)))
+            .children(snooze_popup);
+        let archive = this.at_rest(host, t).then(|| {
+            let archive = move |this: &mut Dirigent, _: &ClickEvent, cx: &mut Context<Dirigent>| {
+                this.set_archived(&h2, &id2, true, ThreadAt::Sidebar, cx)
+            };
+            card_button(format!("archive/{h}/{id}"), "archive", archive, cx)
+                .relative()
+                .when(asking, |d| d.bg(rgba(theme::t().line)))
+                .children(archive_confirm)
+        });
+        card_actions(menu_open).child(snooze).children(archive)
+    });
+    let corner = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .children(waiting.then(|| icon("hourglass", theme::t().working).size(u(8.))))
+        .child(small(elapsed.clone(), theme::t().fg_2))
+        .when(menu_open, |d| d.opacity(0.));
+    let title = title_line(host, t, ThreadAt::Sidebar, this)
+        .text_color(rgba(this.title_color(host, t)))
+        .when(unread || t.asking(), |d| d.font_weight(FontWeight::MEDIUM));
+    let specs = (!renaming && shows_specs(host, &t.id, this))
+        .then(|| menu::popup(Side::Right, thread_specs(host, t, vcs.clone(), elapsed, this), cx));
+    let (h1, id1, h2, id2) = (h.clone(), id.clone(), h.clone(), id.clone());
+    card(Card {
+        id: format!("card/{h}/{id}"),
+        lit: this.is_open(host, &t.id) || this.thread_menu_open(host, &t.id, ThreadAt::Sidebar),
+        host,
+        place: this.project_name(host, t),
+        corner,
+        actions,
+        title,
+        vcs,
+        model: t.model.as_deref(),
+    })
+    .on_mouse_down(MouseButton::Left, open_when_pressed(host, &t.id, cx))
+    .on_mouse_down(
+        MouseButton::Right,
+        cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.show_thread_menu(&h2, &id2, ThreadAt::Sidebar, ev.position, cx)),
+    )
+    .on_hover(cx.listener(move |this, over, _, cx| {
+        this.pointer_on_thread(&h1, &id1, *over, cx);
+        hover_card(this, &h1, &id1, *over, cx);
+    }))
+    .children(specs)
+}
+
+fn draft_card(d: &DraftThread, vcs: String, this: &Dirigent, cx: &mut Context<Dirigent>) -> Stateful<Div> {
+    let menu_open = matches!(&this.menu, Some(Menu::DraftActions { id, .. }) if *id == d.id);
+    let (id, id1, id2, id3) = (d.id.clone(), d.id.clone(), d.id.clone(), d.id.clone());
+    let actions = (!theme::TOUCH).then(|| {
+        let ask = move |this: &mut Dirigent, ev: &ClickEvent, cx: &mut Context<Dirigent>| {
+            this.open_menu(Menu::DraftActions { id: id.clone(), pointer: ev.position() }, cx);
+        };
+        let delete = card_button(format!("delete-draft/{}", d.id), "trash-2", ask, cx);
+        card_actions(menu_open).child(delete.when(menu_open, |d| d.bg(rgba(theme::t().line))))
+    });
+    let target = d.options.target.as_ref().filter(|t| this.target_valid(t));
+    let (host, place, whole_place) = match target {
+        Some(t) => {
+            let project = this.name_of_project(&t.host, &t.project_id);
+            (t.host.as_str(), project.clone(), format!("{project}, {}", t.host))
+        }
+        None => (hosts::LOCAL, "No project".to_owned(), "No project".to_owned()),
+    };
+    let title = d.title.clone().unwrap_or_else(|| "New thread".into());
+    let specs = shows_specs(drafts::NO_HOST, &d.id, this).then(|| {
+        let lines = [whole_place, model_label(d.options.model.as_deref(), d.options.effort.as_deref()), vcs.clone()];
+        menu::popup(Side::Right, specs(title.clone(), lines), cx)
+    });
+    card(Card {
+        id: format!("draft/{}", d.id),
+        lit: this.drafting(&d.id) || menu_open,
+        host,
+        place,
+        corner: small("Draft", theme::t().fg_1).when(menu_open, |d| d.opacity(0.)),
+        actions,
+        title: div().truncate().child(title),
+        vcs,
+        model: d.options.model.as_deref(),
+    })
+    .on_mouse_down(MouseButton::Left, when_pressed(move |this, cx| this.open_draft(&id1, cx), cx))
+    .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _, cx| this.show_draft_menu(&id2, ev.position, cx)))
+    .on_hover(cx.listener(move |this, over, _, cx| hover_card(this, drafts::NO_HOST, &id3, *over, cx)))
+    .children(specs)
+}
+
+fn draft_vcs_label(d: &DraftThread, this: &Dirigent) -> String {
+    let info = d.options.target.as_ref().and_then(|t| this.target_vcs(t)?.1);
+    match info.and_then(|v| v.vcs) {
+        Some(vcs) if d.options.isolate => thread::workspace_to_come(d.options.base.as_deref(), vcs),
+        _ => info.and_then(|v| v.branch.clone()).unwrap_or_default(),
+    }
 }
 
 pub fn title_line(host: &str, t: &ThreadSummary, at: ThreadAt, this: &Dirigent) -> Div {
@@ -625,12 +716,15 @@ fn lab_logo(model: &str) -> &'static str {
     }
 }
 
-fn specs(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this: &Dirigent) -> Vec<AnyElement> {
-    let model = match (&t.model, &t.effort) {
+fn model_label(model: Option<&str>, effort: Option<&str>) -> String {
+    match (model, effort) {
         (Some(m), Some(e)) => format!("{m} ({e})"),
-        (Some(m), None) => m.clone(),
+        (Some(m), None) => m.to_owned(),
         (None, _) => String::new(),
-    };
+    }
+}
+
+fn thread_specs(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this: &Dirigent) -> Vec<AnyElement> {
     let run = match (elapsed.is_empty(), t.running()) {
         (true, _) => String::new(),
         (false, true) => format!("running for {elapsed}"),
@@ -641,14 +735,16 @@ fn specs(host: &str, t: &ThreadSummary, vcs: String, elapsed: String, this: &Dir
         1 => "1 job left running".into(),
         n => format!("{n} jobs left running"),
     };
+    let place = format!("{}, {host}", this.project_name(host, t));
+    let title = t.name.clone().unwrap_or_else(|| "Untitled".into());
+    specs(title, [place, model_label(t.model.as_deref(), t.effort.as_deref()), vcs, run, free])
+}
+
+fn specs(title: String, lines: impl IntoIterator<Item = String>) -> Vec<AnyElement> {
     let row = |value: String| div().px_2().py_0p5().max_w(u(360.)).child(value);
-    let line = |value: String| row(value).text_size(text::sm()).into_any();
-    let mut rows = vec![
-        row(t.name.clone().unwrap_or_else(|| "Untitled".into())).font_weight(FontWeight::MEDIUM).into_any(),
-        line(format!("{}, {host}", this.project_name(host, t))),
-    ];
-    rows.extend([model, vcs, run, free].into_iter().filter(|s| !s.is_empty()).map(line));
-    rows
+    let title = row(title).font_weight(FontWeight::MEDIUM).into_any();
+    let lines = lines.into_iter().filter(|line| !line.is_empty()).map(|line| row(line).text_size(text::sm()).into_any());
+    std::iter::once(title).chain(lines).collect()
 }
 
 fn trailing(id: SharedString) -> Stateful<Div> {

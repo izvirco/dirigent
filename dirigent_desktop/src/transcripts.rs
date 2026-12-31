@@ -184,12 +184,19 @@ pub fn load_when_hovered(host: &str, id: &str, cx: &Context<Dirigent>) -> impl F
 
 pub fn open_when_pressed(host: &str, id: &str, cx: &Context<Dirigent>) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
     let (host, id) = (host.to_owned(), id.to_owned());
+    when_pressed(move |this, cx| this.open_by_id(&id, &host, cx), cx)
+}
+
+pub fn when_pressed(
+    open: impl Fn(&mut Dirigent, &mut Context<Dirigent>) + 'static,
+    cx: &Context<Dirigent>,
+) -> impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static {
     cx.listener(move |this, _, window, cx| {
         let pressed_a_button_on_it = window.default_prevented();
         if !pressed_a_button_on_it {
             window.prevent_default();
             this.finish_rename(false, cx);
-            this.open_by_id(&id, &host, cx);
+            open(this, cx);
         }
     })
 }

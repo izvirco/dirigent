@@ -11,10 +11,12 @@
 - Zoom into an opened picture, and save it at full size to Downloads or Android's gallery ([#336])
 - Snooze a thread for 1 hour, 6 hours, 1 day or any time you type (remote hosts need 0.0.14) ([#330])
 - Pick your own snooze timers in Settings › General ([#330])
+- A new thread you typed and left stays as a draft above the Inbox, with its options ([#333])
 - Fixed: a thread or project lost its highlight when its menu opened ([#335])
 - Fixed: on Android, editing a message with a long reply no longer closes the keyboard ([#329])
 - Fixed: a sub-agent given a reasoning effort its model doesn't have ran at the default without a word ([#326])
 - Fixed: a thread forgot the model or effort you switched to while it was working ([#326])
+- Fixed: a message typed while a new thread was starting was lost if the start failed ([#333])
 
 [#323]: https://forge.sebba.dev/izvir/dirigent/changes/323
 [#324]: https://forge.sebba.dev/izvir/dirigent/changes/324
@@ -28,6 +30,7 @@
 [#325]: https://forge.sebba.dev/izvir/dirigent/changes/325
 [#336]: https://forge.sebba.dev/izvir/dirigent/changes/336
 [#330]: https://forge.sebba.dev/izvir/dirigent/changes/330
+[#333]: https://forge.sebba.dev/izvir/dirigent/changes/333
 
 ## 0.0.13
 
