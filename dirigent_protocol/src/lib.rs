@@ -4,6 +4,7 @@
 //! A thread's entries and events are `transcript`'s: the format the agent writes, the host
 //! stores and clients draw.
 //! `release` and `leaderboard` are the other wire: the update api's (`dirigent_api`).
+//! What a message has attached goes ahead of it, on a websocket of its own (`upload`).
 //!
 //! A host and a client talk only when they speak the same `PROTOCOL`: the host says its
 //! own in `Hello`, and a client that reads another one tells its user which side to update.
@@ -12,6 +13,7 @@ pub mod images;
 pub mod leaderboard;
 pub mod release;
 pub mod transcript;
+pub mod upload;
 pub mod visuals;
 pub mod wire;
 
@@ -207,7 +209,7 @@ pub enum ClientMessage {
         path: String,
     },
     /// `model` (its id) and `effort` switch the thread before sending, if they differ.
-    /// `images` are attached to the message, files too (`Attachment::file`); the host scales the
+    /// `images` are attached to the message, other files too (`Attachment`); the host scales the
     /// images to what a model takes.
     /// `title` (sent with a thread's first prompt) asks the host to name the thread from `text`.
     /// `tools` names the tool switches that are on from now on (`async_bash`, `ask_user`,
@@ -1049,28 +1051,20 @@ pub struct FirstPrompt {
     pub tools: Option<Vec<String>>,
 }
 
-/// An image or a file sent with a prompt: base64 bytes and their mime type (`image/png`, ...).
-/// `n` is the `N` of the `[image-N]` or `[file-N]` token that names it in the text. The host saves
-/// it as a file and links the token to it, so the model can use the file.
+/// An image (`mime_type` is `image/…`) or another file sent with a prompt. `n` is the `N` of the
+/// `[image-N]` or `[file-N]` token that names it in the text. The host links the token to the file,
+/// so the model can use it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attachment {
     pub mime_type: String,
+    /// An image's bytes as base64, if it was not uploaded: the host saves them. Empty with a `path`,
+    /// except in `Unqueued`, where an image that the host could read has both.
     pub data: String,
     #[serde(default)]
     pub n: Option<u32>,
-    /// `None`: an image. A host from before 0.0.14 takes a file for an image too: it leaves the
-    /// file out, and tells the model that an image was omitted.
+    /// Where the host saved it (`upload`). Anything but an image needs one.
     #[serde(default)]
-    pub file: Option<AttachedFile>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AttachedFile {
-    /// The name of a file whose bytes are in `data`.
-    Named(String),
-    /// The path of a file the host has saved already. `data` is empty.
-    Saved(String),
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1316,7 +1310,7 @@ mod tests {
                 text: "hi".into(),
                 model: Some("a/b".into()),
                 effort: Some("low".into()),
-                images: vec![Attachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1), file: None }],
+                images: vec![Attachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1), path: None }],
                 title: Some(TitleGen { model: "a/c".into(), reasoning: "low".into(), prompt: "name it".into() }),
                 tools: None,
             }),
@@ -1340,7 +1334,7 @@ mod tests {
             mode: PromptMode::FollowUp,
             model: Some("a/b".into()),
             effort: None,
-            images: vec![Attachment { mime_type: "image/png".into(), data: "AAAA".into(), n: None, file: None }],
+            images: vec![Attachment { mime_type: "image/png".into(), data: "AAAA".into(), n: None, path: None }],
             title: Some(TitleGen { model: "a/c".into(), reasoning: "low".into(), prompt: "name it".into() }),
             tools: Some(vec!["async_bash".into()]),
         });
@@ -1365,9 +1359,8 @@ mod tests {
             model: Some("a/b".into()),
             effort: Some("low".into()),
             images: vec![
-                Attachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1), file: None },
-                Attachment { mime_type: "x/y".into(), data: "AAAA".into(), n: Some(2), file: Some(AttachedFile::Named("a.pdf".into())) },
-                Attachment { mime_type: "x/y".into(), data: "".into(), n: Some(3), file: Some(AttachedFile::Saved("/d/b.pdf".into())) },
+                Attachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1), path: None },
+                Attachment { mime_type: "x/y".into(), data: "".into(), n: Some(2), path: Some("/d/b.pdf".into()) },
             ],
             tools: Some(vec![]),
         });
@@ -1552,7 +1545,7 @@ mod tests {
             at: 1,
             body: transcript::Body::User { content: vec![transcript::Block::text("hi")] },
         };
-        let wire = Some(wire::Wire { pushes: wire::Pushes::Changes, zstd: true, pieces: true, prepares: true });
+        let wire = Some(wire::Wire { pushes: wire::Pushes::Changes, zstd: true, pieces: true, prepares: true, uploads: true });
         roundtrip(ServerMessage::Hello { host_name: "h".into(), version: "0".into(), service_id: "s".into(), protocol: PROTOCOL, wire });
         let old: ServerMessage = serde_json::from_value(json!({"type":"hello","host_name":"h","version":"0.0.10"})).unwrap();
         assert!(matches!(old, ServerMessage::Hello { protocol: 1, wire: None, .. }));
@@ -1609,7 +1602,7 @@ mod tests {
             reply_to: 4,
             thread_id: "t".into(),
             text: "see [image-1]".into(),
-            images: vec![Attachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1), file: None }],
+            images: vec![Attachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1), path: None }],
         });
         roundtrip(ServerMessage::Update { reply_to: 9, version: Some("0.0.11".into()) });
         roundtrip(ServerMessage::ThreadSettled {

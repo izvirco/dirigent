@@ -208,6 +208,7 @@ impl Cache {
             "UPDATE drafts SET options = json_set(options, '$.target.host', ?2) WHERE options ->> '$.target.host' = ?1",
             [old, new],
         )?;
+        tx.execute("UPDATE draft_images SET file = json_set(file, '$.saved.host', ?2) WHERE file ->> '$.saved.host' = ?1", [old, new])?;
         tx.commit()?;
         Ok(())
     }
@@ -582,8 +583,7 @@ impl Cache {
             self.conn.prepare("SELECT n, mime, bytes, file FROM draft_images WHERE host = ?1 AND thread_id = ?2 ORDER BY n").ok()?;
         let attachments = stmt
             .query_map(params![host, thread_id], |r| {
-                let file = r.get::<_, Option<String>>(3)?.and_then(|json| serde_json::from_str(&json).ok());
-                Ok(Attachment::new(r.get(0)?, &r.get::<_, String>(1)?, r.get(2)?, file))
+                Ok(Attachment::from_row(r.get(0)?, &r.get::<_, String>(1)?, r.get(2)?, r.get::<_, Option<String>>(3)?.as_deref()))
             })
             .map(|rows| rows.filter_map(|r| r.ok().flatten()).collect())
             .unwrap_or_default();
@@ -615,15 +615,15 @@ impl Cache {
             &format!("DELETE FROM draft_images WHERE host = ?1 AND thread_id = ?2 AND n NOT IN ({})", keep.join(",")),
             params![host, thread_id],
         )?;
-        for Attachment { n, content } in attachments {
-            let stored = "SELECT EXISTS (SELECT 1 FROM draft_images WHERE host = ?1 AND thread_id = ?2 AND n = ?3)";
-            if tx.query_row(stored, params![host, thread_id, n], |r| r.get(0))? {
+        for a in attachments {
+            let (mime, bytes, file) = a.to_row();
+            let same = "SELECT EXISTS (SELECT 1 FROM draft_images WHERE host = ?1 AND thread_id = ?2 AND n = ?3 AND file = ?4)";
+            if tx.query_row(same, params![host, thread_id, a.n, file], |r| r.get(0))? {
                 continue;
             }
-            let file = content.file().map(|file| serde_json::to_string(&file)).transpose()?;
             tx.execute(
-                "INSERT INTO draft_images (host, thread_id, n, mime, bytes, file) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![host, thread_id, n, content.mime(), content.bytes(), file],
+                "INSERT OR REPLACE INTO draft_images (host, thread_id, n, mime, bytes, file) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![host, thread_id, a.n, mime, bytes, file],
             )?;
         }
         tx.commit()?;
@@ -659,7 +659,8 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dirigent_protocol::AttachedFile;
+    use crate::attachments::{Content as Attached, Saved};
+    use crate::pictures::Blob;
 
     #[test]
     fn renaming_a_host_keeps_its_cache() {
@@ -993,18 +994,23 @@ mod tests {
     fn drafts_round_trip_and_follow_their_thread() {
         let mut cache = Cache::in_memory().unwrap();
         let content = Content { text: "see [image-1], [file-2] and [file-3]".into(), selection: 4..13, reversed: true };
-        let attached = [
-            Attachment::new(1, "image/png", b"one".to_vec(), None).unwrap(),
-            Attachment::new(2, "", b"two".to_vec(), Some(AttachedFile::Named("a.pdf".into()))).unwrap(),
-            Attachment::new(3, "", vec![], Some(AttachedFile::Saved("/d/b.pdf".into()))).unwrap(),
+        let image = Attached::Image(Blob::from_bytes("image/png", b"one".to_vec()).unwrap());
+        let mut attached = [
+            Attachment::new(1, image, None),
+            Attachment::new(2, Attached::File { name: "a.pdf".into(), picked: Some("/home/a.pdf".into()) }, None),
+            Attachment::saved_file(3, "h", "/d/b.pdf"),
         ];
         cache.set_draft("h", "t", &content, &attached, None).unwrap();
         cache.set_draft("", "", &Content { text: "new".into(), ..Default::default() }, &[], None).unwrap();
 
         let (got, got_attached) = cache.draft("h", "t").unwrap();
         assert_eq!(got, content);
-        let sent = |attached: &[Attachment]| attached.iter().map(Attachment::to_wire).collect::<Vec<_>>();
-        assert_eq!(sent(&got_attached), sent(&attached));
+        let rows = |attached: &[Attachment]| attached.iter().map(|a| (a.n, format!("{:?}", a.to_row()))).collect::<Vec<_>>();
+        assert_eq!(rows(&got_attached), rows(&attached));
+
+        attached[1].saved = Some(Saved { host: "h".into(), path: "/d/a.pdf".into() });
+        cache.set_draft("h", "t", &content, &attached, None).unwrap();
+        assert_eq!(rows(&cache.draft("h", "t").unwrap().1), rows(&attached));
 
         cache.set_draft("h", "t", &content, &attached[1..], None).unwrap();
         assert_eq!(cache.draft("h", "t").unwrap().1.len(), 2);

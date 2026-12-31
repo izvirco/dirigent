@@ -117,6 +117,10 @@ scripts/ui.sh log 400 | grep 'bench scroll'
 - **A link that dies without a word** (a laptop that slept or changed networks): a TCP proxy of your own between the
   app and that service, which stops forwarding what is open and takes new connections: the app is on a new one within
   seconds. `kill -STOP` the service instead for a host too busy to answer anyone: offline after some 12 s.
+- **A slow uplink** (does an upload hold up anything else?): a TCP proxy of your own between the app and that service, whose
+  connections share one budget of bytes a second and one queue of 2 MB, first in first out, as in an ssh tunnel. Attach a
+  file of 30 MB at 1.25 MB/s, press Stop in a running thread and compare with `run ended` in the service's log. Log how
+  much is queued, too: an upload should keep some 0.2 s of it.
 - **`ssh://` hosts**: a fake `ssh` in a `UI_PATH` directory (put before `PATH`) that forwards
   `-L 127.0.0.1:L:127.0.0.1:R` to a test service. Always name the port (`ssh://…/<port>`): 7777 is Seb's.
 - **Workspaces**: to see `Creating a workspace…` / `Activating nix dev shell…`, `sleep` in the test repo's

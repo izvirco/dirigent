@@ -1,5 +1,5 @@
 use crate::app::{AskForm, Dirigent, Menu, OpenThread, Pane, PanelPart, QueuedAction, Resize, Target, ThreadAt};
-use crate::attachments::Attached;
+use crate::attachments::Content;
 use crate::icons::icon;
 use crate::input::{Kind, token};
 use crate::link_menu;
@@ -15,6 +15,7 @@ use crate::snooze;
 use crate::theme::{self, Fonts, Status, dollars, kilo, text, u};
 use crate::titlebar;
 use crate::transcripts::{load_when_hovered, open_when_pressed};
+use crate::uploads::Shown;
 use crate::view::{Echo, Item, Pending, Refs, Stats, Step, ToolCall, Work, file_name, split_refs};
 use crate::visual::{Picture, Visuals};
 use crate::working;
@@ -1286,18 +1287,29 @@ fn attachment_strip(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<Div> 
             }))
             .child(icon("x", theme::t().fg).size(u(11.)));
         let id = ElementId::NamedInteger("att".into(), n as u64);
+        let upload = this.upload_shown(&a);
         let shown = match a.content {
-            Attached::Image(blob) => thumb_box(blob.size)
+            Content::Image(blob) => thumb_box(blob.size)
                 .id(id)
                 .cursor_pointer()
                 .child(thumb(&blob))
                 .on_click(cx.listener(move |this, _, _, cx| this.view_picture(blob.image.clone(), None, cx))),
-            Attached::File { name, .. } => file_chip(&name).id(id),
-            Attached::SavedFile { path } => file_chip(file_name(&path)).id(id),
+            Content::File { name, .. } => file_chip(&name).id(id),
+        };
+        let shown = match upload {
+            Shown::Uploaded => shown,
+            Shown::Uploading(fraction) => shown.child(upload_bar(fraction)),
+            Shown::Failed => shown.border_1().border_color(rgba(theme::t().error)),
         };
         shown.group("att").child(remove)
     });
     Some(div().flex().flex_row().flex_wrap().items_end().gap_3().px_4().pt_1().pb_3().children(attached))
+}
+
+fn upload_bar(fraction: f32) -> Div {
+    let t = theme::t();
+    let bar = || div().h(u(2.)).rounded_full();
+    bar().absolute().left_2().right_2().bottom(u(2.)).bg(rgba(t.line)).child(bar().w(relative(fraction)).bg(rgba(t.accent_ink)))
 }
 
 fn file_chip(name: &str) -> Div {

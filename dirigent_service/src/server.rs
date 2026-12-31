@@ -2,13 +2,13 @@ use crate::Service;
 use crate::auth::Gate;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{ConnectInfo, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::serve::ListenerExt;
 use dirigent_protocol::wire::{self, Decoder, Encoder, Pushes, Wire};
-use dirigent_protocol::{ClientMessage, ListPoint, MAX_MESSAGE, ServerMessage};
+use dirigent_protocol::{ClientMessage, ListPoint, MAX_MESSAGE, ServerMessage, upload};
 use futures_util::stream::SplitSink;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use std::net::SocketAddr;
@@ -101,6 +101,7 @@ async fn upgrade(
     ws: WebSocketUpgrade,
     State(Listener { svc, gate }): State<Listener>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
     let wire = headers.get(wire::HEADER).and_then(|h| h.to_str().ok()).map(Wire::parse).unwrap_or_default();
@@ -111,6 +112,10 @@ async fn upgrade(
             warn!(%peer, "refused: {why}");
             return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Bearer")], why).into_response();
         }
+    }
+    if query.is_some_and(|query| query.split('&').any(|part| part == upload::QUERY)) {
+        let attachments = svc.agent.dirs.data.join("attachments");
+        return ws.on_upgrade(move |socket| crate::upload::receive(socket, attachments));
     }
     // axum's 16 MiB frame default would cut off big requests far below its message limit.
     ws.max_frame_size(MAX_MESSAGE).max_message_size(MAX_MESSAGE).on_upgrade(move |socket| connection(socket, svc, wire, peer))
@@ -755,5 +760,58 @@ mod tests {
         let before_a_restart = ListPoint { list: "another".into(), rev: now.rev };
         let ServerMessage::Threads { threads, .. } = client.list(Some(before_a_restart)).await else { panic!("not the whole list") };
         assert_eq!(sorted(threads.iter().map(|t| &t.id)), ["pinned", "same"]);
+    }
+
+    async fn upload(host: &Host, name: &str, chunks: &[&[u8]], end: bool) -> Vec<upload::Reply> {
+        let mut ws = tokio_tungstenite::connect_async(format!("{}?{}", host.url, upload::QUERY)).await.unwrap().0;
+        let text = |request| tungstenite::Message::Text(serde_json::to_string(&request).unwrap().into());
+        ws.send(text(upload::Request::Start { name: name.into() })).await.unwrap();
+        for chunk in chunks {
+            ws.send(tungstenite::Message::Binary(chunk.to_vec().into())).await.unwrap();
+        }
+        if end {
+            ws.send(text(upload::Request::End)).await.unwrap();
+        } else {
+            ws.send(tungstenite::Message::Close(None)).await.unwrap();
+        }
+        let mut replies = vec![];
+        while let Some(Ok(tungstenite::Message::Text(reply))) = ws.next().await {
+            replies.push(serde_json::from_str(&reply).unwrap());
+            if !matches!(replies.last(), Some(upload::Reply::Received(_))) {
+                break;
+            }
+        }
+        replies
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_saved_whole_under_its_name_in_a_directory_of_its_own() {
+        let host = host(&[]).await;
+        let attachments = host.svc.agent.dirs.data.join("attachments");
+        let mut paths = vec![];
+        for _ in 0..2 {
+            let replies = upload(&host, "my notes.txt", &[b"he", b"llo"], true).await;
+            let [upload::Reply::Received(2), upload::Reply::Received(5), upload::Reply::Saved(path)] = &replies[..] else {
+                panic!("{replies:?}")
+            };
+            let path = std::path::PathBuf::from(path);
+            assert_eq!(path.parent().unwrap().parent().unwrap(), attachments);
+            assert_eq!((path.ends_with("my notes.txt"), std::fs::read(&path).unwrap()), (true, b"hello".to_vec()));
+            paths.push(path);
+        }
+        assert_ne!(paths[0], paths[1]);
+
+        assert!(!upload(&host, "cut.txt", &[b"off"], false).await.iter().any(|reply| matches!(reply, upload::Reply::Saved(_))));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while std::fs::read_dir(&attachments).unwrap().count() > 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a cut off upload left something");
+
+        std::fs::create_dir(attachments.join("x.part")).unwrap();
+        crate::upload::remove_parts_of_a_crash(&attachments);
+        assert_eq!(std::fs::read_dir(&attachments).unwrap().count(), 2);
     }
 }
