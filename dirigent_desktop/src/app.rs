@@ -582,6 +582,7 @@ pub struct Dirigent {
     retitles: HashMap<u64, (String, String)>,
     attachments: Vec<Attachment>,
     fitting: usize,
+    room: Pixels,
     pub preview: Option<Arc<gpui::Image>>,
     pub screen_preview: bool,
     pub selection: Selection,
@@ -780,6 +781,7 @@ impl Dirigent {
             retitles: HashMap::new(),
             attachments: vec![],
             fitting: 0,
+            room: px(0.),
             thread_to_come: None,
             prepared: None,
             preview: None,
@@ -2748,6 +2750,7 @@ impl Dirigent {
                 let _span = perf::span("pane");
                 self.selection.forget_laid(Doc::Thread);
                 self.settle_jump(window);
+                self.keep_edit_in_view(window);
                 if let Pane::Thread(t) = &mut self.pane {
                     t.visuals.spec = Some(visual::Spec::new(window.scale_factor(), &self.fonts));
                 }
@@ -4395,6 +4398,18 @@ impl Dirigent {
         if tries > 0 {
             t.center_on = Some((ix, tries - 1));
             window.request_animation_frame();
+        }
+    }
+
+    /// Android's keyboard takes its room from the list, which follows its end. An edited message that
+    /// leaves the view loses the focus, which closes the keyboard.
+    fn keep_edit_in_view(&mut self, window: &Window) {
+        let covered = window.insets().effective();
+        let room = window.viewport_size().height - covered.top - covered.bottom;
+        let shrank = room < std::mem::replace(&mut self.room, room);
+        let Pane::Thread(t) = &self.pane else { return };
+        if let Some(ix) = t.editing.as_ref().filter(|_| shrank).and_then(|e| t.item_at(&e.entry_id)) {
+            t.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
         }
     }
 
