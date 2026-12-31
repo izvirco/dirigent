@@ -15,8 +15,8 @@ use crate::transcripts::{load_when_hovered, open_when_pressed, press_opens_nothi
 use crate::update::{Offer, Stage};
 use dirigent_protocol::{ThreadSummary, release};
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, DragMoveEvent, FontWeight, Hsla, MouseButton, MouseDownEvent, Pixels, Render, ScrollHandle,
-    SharedString, Stateful, Window, canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, rgba, size,
+    AnyElement, Context, Div, DragMoveEvent, FontWeight, MouseButton, MouseDownEvent, Render, ScrollHandle, SharedString, Stateful, Window,
+    div, prelude::*, px, rgba,
 };
 use std::ops::Range;
 
@@ -212,11 +212,12 @@ pub fn content(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> 
     let show_inbox = !this.inbox_all().is_empty();
     let show_workpool = !this.busy_threads().is_empty();
     let n_snoozed = this.inbox_all().iter().filter(|(_, t)| t.snoozed && !t.pinned).count();
-    let inbox_header = header(Section::Inbox, n_inbox, n_snoozed, this, cx);
-    let working_header = header(Section::Workpool, n_working, 0, this, cx);
-    let both = !this.collapsed.contains(&Section::Inbox) && !this.collapsed.contains(&Section::Workpool) && n_inbox > 0 && n_working > 0;
-    let inbox_cards = cards("inbox-cards", Section::Inbox, inbox, &this.inbox_scroll, this, window, cx);
-    let working_cards = cards("workpool-cards", Section::Workpool, working, &this.workpool_scroll, this, window, cx).mt_auto();
+    let inbox_header = header("inbox", Section::Inbox, "chevron-down", n_inbox, n_snoozed, this, cx);
+    let workpool_open = !this.collapsed.contains(&Section::Workpool) && n_working > 0;
+    let workpool_top = workpool_open.then(|| header("workpool-top", Section::Workpool, "chevron-down", n_working, 0, this, cx));
+    let workpool_header = header("workpool", Section::Workpool, "chevron-up", n_working, 0, this, cx);
+    let inbox_cards = cards("inbox-cards", Section::Inbox, inbox, &this.inbox_scroll, this, window, cx).mb_auto();
+    let working_cards = cards("workpool-cards", Section::Workpool, working, &this.workpool_scroll, this, window, cx);
 
     let hidden = this.sidebar_hidden;
     let panel_icon = if hidden { "panel-left-open" } else { "panel-left-close" };
@@ -251,9 +252,9 @@ pub fn content(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> 
         .children(pinned_threads)
         .when(show_inbox, |d| d.child(inbox_header))
         .child(inbox_cards)
-        .when(both, |d| d.child(seam(this)))
+        .children(workpool_top)
         .child(working_cards)
-        .when(show_workpool, |d| d.child(working_header))
+        .when(show_workpool, |d| d.child(workpool_header))
         .child(bottom.flex_shrink_0())
 }
 
@@ -343,10 +344,18 @@ fn row(id: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
         .hover(|d| d.bg(rgba(theme::t().hover)))
 }
 
-fn header(section: Section, n_cards: usize, n_snoozed: usize, this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
-    let (id, label, color, open_chevron) = match section {
-        Section::Inbox => ("inbox", "Inbox", theme::t().warn, "chevron-down"),
-        Section::Workpool => ("workpool", "Workpool", theme::t().working, "chevron-up"),
+fn header(
+    id: &'static str,
+    section: Section,
+    open_chevron: &'static str,
+    n_cards: usize,
+    n_snoozed: usize,
+    this: &Dirigent,
+    cx: &mut Context<Dirigent>,
+) -> Div {
+    let (label, color) = match section {
+        Section::Inbox => ("Inbox", theme::t().warn),
+        Section::Workpool => ("Workpool", theme::t().working),
     };
     let pane = move || match section {
         Section::Inbox => Pane::Inbox,
@@ -383,27 +392,6 @@ fn share(id: &'static str, natural: f32) -> Stateful<Div> {
     div().id(id).flex_1().min_h_0().max_h(u(natural)).overflow_y_scroll()
 }
 
-fn seam(this: &Dirigent) -> impl IntoElement {
-    const FADE: f32 = 48.;
-    const ROUNDING_SLACK: Pixels = px(1.);
-    let (inbox, workpool) = (this.inbox_scroll.clone(), this.workpool_scroll.clone());
-    let clipped = |list: &ScrollHandle| list.max_offset().y >= ROUNDING_SLACK;
-    let paint = move |b: Bounds<Pixels>, _: (), window: &mut Window, _: &mut App| {
-        if !clipped(&inbox) && !clipped(&workpool) {
-            return;
-        }
-        let line: Hsla = rgba(theme::t().line).into();
-        let clear = line.opacity(0.);
-        let left = Bounds::new(b.origin, size(u(FADE), b.size.height));
-        let right = Bounds::new(point(b.right() - u(FADE), b.top()), left.size);
-        // As in CSS, a 90° gradient runs left to right.
-        window.paint_quad(fill(left, linear_gradient(90., linear_color_stop(clear, 0.), linear_color_stop(line, 1.))));
-        window.paint_quad(fill(Bounds::from_corners(left.top_right(), right.bottom_left()), line));
-        window.paint_quad(fill(right, linear_gradient(90., linear_color_stop(line, 0.), linear_color_stop(clear, 1.))));
-    };
-    canvas(|_, _, _| {}, paint).flex_shrink_0().h(px(1.)).mx_4()
-}
-
 fn cards(
     id: &'static str,
     section: Section,
@@ -414,10 +402,9 @@ fn cards(
     cx: &mut Context<Dirigent>,
 ) -> Stateful<Div> {
     let rows = if this.collapsed.contains(&section) { vec![] } else { rows };
-    let below = section == Section::Inbox;
     let vcs: Vec<String> = rows.iter().map(|(host, t)| vcs_label(host, t, this)).collect();
     let heights: Vec<f32> = vcs.iter().map(|vcs| card_height(vcs) + GAP).collect();
-    let around = if !below && !rows.is_empty() { GAP } else { 0. };
+    let around = if rows.is_empty() { 0. } else { GAP };
     let in_sight = in_sight(&heights, -scroll.offset().y / u(1.), window.viewport_size().height / u(1.));
     let instead = |heights: &[f32]| (!heights.is_empty()).then(|| div().flex_shrink_0().h(u(heights.iter().sum::<f32>() - GAP)));
     let (above, under) = (instead(&heights[..in_sight.start]), instead(&heights[in_sight.end..]));
@@ -439,7 +426,7 @@ fn cards(
         .flex_col()
         .gap(u(GAP))
         .px_2()
-        .when(!heights.is_empty(), |d| if below { d.pt(u(GAP)) } else { d.py(u(GAP)) })
+        .when(!heights.is_empty(), |d| d.py(u(GAP)))
         .children(above)
         .children(cards)
         .children(under)
