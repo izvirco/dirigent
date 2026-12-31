@@ -1,3 +1,4 @@
+use crate::drafts::Options;
 use crate::input::Content;
 use crate::outbox::Change;
 use anyhow::Result;
@@ -79,6 +80,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "parent_service", "TEXT"),
     ("threads", "summary", "TEXT"),
     ("threads", "snoozed_until", "INTEGER"),
+    ("drafts", "options", "TEXT"),
 ];
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
@@ -202,6 +204,10 @@ impl Cache {
             tx.execute(&format!("DELETE FROM {table} WHERE host = ?1"), [new])?;
             tx.execute(&format!("UPDATE {table} SET host = ?2 WHERE host = ?1"), [old, new])?;
         }
+        tx.execute(
+            "UPDATE drafts SET options = json_set(options, '$.target.host', ?2) WHERE options ->> '$.target.host' = ?1",
+            [old, new],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -580,11 +586,25 @@ impl Cache {
         Some((content, images))
     }
 
-    pub fn set_draft(&mut self, host: &str, thread_id: &str, content: &Content, images: &[(u32, &str, &[u8])]) -> Result<()> {
+    pub fn drafts_newest_first(&self, host: &str) -> Result<Vec<(String, String, Option<Options>)>> {
+        let mut stmt = self.conn.prepare("SELECT thread_id, text, options FROM drafts WHERE host = ?1 ORDER BY thread_id DESC")?;
+        let options = |json: Option<String>| serde_json::from_str(&json?).ok();
+        Ok(stmt.query_map([host], |r| Ok((r.get(0)?, r.get(1)?, options(r.get(2)?))))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_draft(
+        &mut self,
+        host: &str,
+        thread_id: &str,
+        content: &Content,
+        images: &[(u32, &str, &[u8])],
+        options: Option<&Options>,
+    ) -> Result<()> {
+        let options = options.map(serde_json::to_string).transpose()?;
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT OR REPLACE INTO drafts (host, thread_id, text, sel_start, sel_end, reversed) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![host, thread_id, content.text, content.selection.start as i64, content.selection.end as i64, content.reversed],
+            "INSERT OR REPLACE INTO drafts (host, thread_id, text, sel_start, sel_end, reversed, options) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![host, thread_id, content.text, content.selection.start as i64, content.selection.end as i64, content.reversed, options],
         )?;
         let keep: Vec<String> = images.iter().map(|(n, ..)| n.to_string()).collect();
         tx.execute(
@@ -964,14 +984,14 @@ mod tests {
         let mut cache = Cache::in_memory().unwrap();
         let content = Content { text: "see [image-1] and [image-2]".into(), selection: 4..13, reversed: true };
         let images = [(1, "image/png", &b"one"[..]), (2, "image/png", &b"two"[..])];
-        cache.set_draft("h", "t", &content, &images).unwrap();
-        cache.set_draft("", "", &Content { text: "new".into(), ..Default::default() }, &[]).unwrap();
+        cache.set_draft("h", "t", &content, &images, None).unwrap();
+        cache.set_draft("", "", &Content { text: "new".into(), ..Default::default() }, &[], None).unwrap();
 
         let (got, got_images) = cache.draft("h", "t").unwrap();
         assert_eq!(got, content);
         assert_eq!(got_images, vec![(1, "image/png".to_owned(), b"one".to_vec()), (2, "image/png".to_owned(), b"two".to_vec())]);
 
-        cache.set_draft("h", "t", &content, &images[1..]).unwrap();
+        cache.set_draft("h", "t", &content, &images[1..], None).unwrap();
         assert_eq!(cache.draft("h", "t").unwrap().1.len(), 1);
 
         cache.set_threads("h", &[thread("other")], None).unwrap();
@@ -980,5 +1000,27 @@ mod tests {
 
         cache.remove_draft("", "").unwrap();
         assert!(cache.draft("", "").is_none());
+    }
+
+    #[test]
+    fn new_threads_keep_their_options_and_follow_a_renamed_host() {
+        let mut cache = Cache::in_memory().unwrap();
+        let on = |host: &str| Options {
+            target: Some(crate::app::Target { host: host.into(), project_id: "p".into() }),
+            model: Some("m".into()),
+            effort: Some("high".into()),
+            isolate: true,
+            base: Some("main".into()),
+        };
+        let text = |text: &str| Content { text: text.into(), ..Default::default() };
+        cache.set_draft("", "", &text("typed in 0.0.13"), &[], None).unwrap();
+        cache.set_draft("", "1", &text("first"), &[], Some(&on("old"))).unwrap();
+        cache.set_draft("", "2", &text("second"), &[], Some(&on("other"))).unwrap();
+        cache.set_draft("old", "t", &text("in a thread"), &[], None).unwrap();
+
+        cache.rename_host("old", "new").unwrap();
+        let drafts = cache.drafts_newest_first("").unwrap();
+        let expected = [("2", "second", Some(on("other"))), ("1", "first", Some(on("new"))), ("", "typed in 0.0.13", None)];
+        assert_eq!(drafts, expected.map(|(id, text, options)| (id.to_owned(), text.to_owned(), options)));
     }
 }

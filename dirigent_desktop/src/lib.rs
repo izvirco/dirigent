@@ -5,6 +5,7 @@ mod app;
 mod cache;
 mod changelog;
 mod config;
+mod drafts;
 mod hosts_tab;
 mod icons;
 mod images;
