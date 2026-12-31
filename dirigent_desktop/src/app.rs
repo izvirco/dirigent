@@ -16,10 +16,11 @@ use crate::select::{Doc, OpenAppLink, Selection};
 use crate::theme::{self, Status, text, u};
 use crate::transcripts::{self, ENTRIES_AT_ONCE, Transcript, known_already, timeline_of};
 use crate::view::{self, Echo, Item, Streaming, Timeline};
+use crate::viewer::Viewer;
 use crate::{account, leaderboard, lists, menu, onboarding, ruler, sidebar, thread, titlebar, usage};
 use crate::{changelog, config, hosts, images, instance, link_menu, notifications, perf, settings, toasts, update, visual};
 use base64::Engine;
-use dirigent_protocol::transcript::{Body, Entry, Event};
+use dirigent_protocol::transcript::{Block, Body, Entry, Event};
 use dirigent_protocol::{
     Ask, ClientMessage, EntryRef, FirstPrompt, ForkedFrom, ImageAttachment, ModelInfo, PromptMode, ServerMessage, Setup, ThreadSummary,
     TitleGen, Vcs, prompt_title,
@@ -28,9 +29,9 @@ use futures::StreamExt;
 use futures::channel::oneshot;
 use gpui::EntityInputHandler;
 use gpui::{
-    AnyElement, AnyWindowHandle, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable, FollowMode, FontFeatureTag,
-    FontFeatures, ListAlignment, ListOffset, ListState, MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point,
-    ScrollHandle, TouchPhase, Window, actions, div, prelude::*, px, rgba,
+    AnyElement, AnyView, AnyWindowHandle, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable, FollowMode,
+    FontFeatureTag, FontFeatures, ListAlignment, ListOffset, ListState, MouseButton, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
+    Pixels, Point, ScrollHandle, StyleRefinement, TouchPhase, Window, actions, div, prelude::*, px, rgba,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -150,6 +151,14 @@ fn transcript_list() -> ListState {
 }
 
 impl OpenThread {
+    pub fn original_of(&self, blob: &str) -> Option<String> {
+        let shown = self.entries.iter().filter_map(|e| if let Body::ToolResult(r) = &e.body { Some(&r.content) } else { None });
+        shown.flatten().find_map(|b| match b {
+            Block::Image { blob: id, original, .. } if id == blob => original.clone(),
+            _ => None,
+        })
+    }
+
     fn new(host: &str, id: &str, Transcript { entries, timeline }: Transcript, list: ListState) -> Self {
         let mut t = Self {
             host: host.to_owned(),
@@ -376,7 +385,7 @@ type Draft = (String, Vec<Attachment>);
 
 type ComposerAt = Option<(String, String)>;
 
-const IMAGE_NOT_LOADED: &str = "The image hasn't loaded yet";
+pub const IMAGE_NOT_LOADED: &str = "The image hasn't loaded yet";
 
 struct PendingDraft {
     id: u64,
@@ -583,7 +592,7 @@ pub struct Dirigent {
     attachments: Vec<Attachment>,
     fitting: usize,
     room: Pixels,
-    pub preview: Option<Arc<gpui::Image>>,
+    pub viewer: Option<Entity<Viewer>>,
     pub screen_preview: bool,
     pub selection: Selection,
     pub blobs: Blobs,
@@ -784,7 +793,7 @@ impl Dirigent {
             room: px(0.),
             thread_to_come: None,
             prepared: None,
-            preview: None,
+            viewer: None,
             screen_preview: false,
             selection: Selection::default(),
             blobs: Blobs::default(),
@@ -1838,10 +1847,7 @@ impl Dirigent {
 
     fn open_app_link(&mut self, link: &OpenAppLink, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = link.url.strip_prefix("dirigent://image/") {
-            return match self.blobs.get(id) {
-                Some(blob) => self.set_preview(Some(blob.image.clone()), cx),
-                None => self.toast(IMAGE_NOT_LOADED, cx),
-            };
+            return self.view_blob(id, cx);
         }
         let Some(id) = link.url.strip_prefix("dirigent://thread/") else {
             return self.toast(format!("Can't open {}", link.url), cx);
@@ -3888,14 +3894,6 @@ impl Dirigent {
         });
     }
 
-    pub fn set_preview(&mut self, image: Option<Arc<gpui::Image>>, cx: &mut Context<Self>) {
-        self.preview = image;
-        if self.preview.is_none() {
-            self.focus_composer(cx);
-        }
-        cx.notify();
-    }
-
     fn send(&mut self, queued: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu == Some(Menu::Send) {
             self.close_menu(cx);
@@ -4078,8 +4076,8 @@ impl Dirigent {
     }
 
     fn close_topmost(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.preview.is_some() {
-            self.set_preview(None, cx);
+        if self.viewer.is_some() {
+            self.close_viewer(cx);
         } else if self.screen_preview {
             self.set_screen_preview(false, cx);
         } else if self.menu.is_some() {
@@ -4124,7 +4122,7 @@ impl Dirigent {
     }
 
     fn overlay_open(&self) -> bool {
-        self.preview.is_some()
+        self.viewer.is_some()
             || self.screen_preview
             || self.menu.is_some()
             || self.add_project.is_some()
@@ -4852,7 +4850,7 @@ fn host_state(cache: &Cache, name: &str, host: &hosts::Host) -> HostState {
 /// The root's left presses, mouse moves and left releases (dropping the selection, saving a
 /// rename; resizing, dragging a selection or a project), at window level for the reason
 /// `reset_press_flags` is: a root listener only fires while the root is hovered, and an
-/// occluder under the mouse (a header's actions, the open sidebar peek, the image preview,
+/// occluder under the mouse (a header's actions, the open sidebar peek, an opened picture,
 /// a modal's dim) would keep a press from saving a rename, or leave a drag running after
 /// the release. Bubble phase, painted first, so they run last, as the root's did: after a
 /// text block marks its press as a selection drag, and only if the rename field didn't stop it.
@@ -5123,7 +5121,10 @@ impl Render for Dirigent {
                 }
             }))
             .when(theme::TOUCH, |d| d.child(self.selection.touch_controls(Doc::Changelog)))
-            .children(self.preview.clone().map(|image| thread::preview(image, cx)))
+            .children(self.viewer.clone().map(|viewer| {
+                let viewer = AnyView::from(viewer).cached(StyleRefinement::default().size_full());
+                div().absolute().inset_0().child(viewer)
+            }))
             .children(crate::screen::preview(self, window.viewport_size(), cx))
             .children(link_menu::render(self, cx))
             .children(thread::context_menu(self, cx))
@@ -5171,7 +5172,7 @@ impl Render for Dirigent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dirigent_protocol::transcript::{Api, Assistant, Block, Stop};
+    use dirigent_protocol::transcript::{Api, Assistant, Stop};
 
     fn entry(seq: u64) -> Entry {
         user(seq, &format!("e{seq}"), None, "")

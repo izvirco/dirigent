@@ -12,6 +12,7 @@ pub struct Image {
     pub mime: String,
     pub data: Vec<u8>,
     pub notes: Vec<String>,
+    pub scaled_down: bool,
 }
 
 pub fn sniff(head: &[u8]) -> Option<&'static str> {
@@ -82,9 +83,9 @@ pub fn process(bytes: &[u8]) -> Result<Image, String> {
             && !transparent(&image)
             && let Some(data) = jpeg(&image, QUALITIES[0]).filter(|jpeg| jpeg.len() < bytes.len())
         {
-            return Ok(Image { mime: "image/jpeg".into(), data, notes: vec![] });
+            return Ok(Image { mime: "image/jpeg".into(), data, notes: vec![], scaled_down: false });
         }
-        return Ok(Image { mime: mime.into(), data: bytes.to_vec(), notes: vec![] });
+        return Ok(Image { mime: mime.into(), data: bytes.to_vec(), notes: vec![], scaled_down: false });
     }
     let scale = (MAX_SIDE as f64 / width as f64).min(MAX_SIDE as f64 / height as f64).min(1.);
     let (mut w, mut h) = (((width as f64 * scale).round() as u32).max(1), ((height as f64 * scale).round() as u32).max(1));
@@ -95,13 +96,14 @@ pub fn process(bytes: &[u8]) -> Result<Image, String> {
             if !supported {
                 notes.push(format!("[Image converted from {mime} to {mime_out}.]"));
             }
-            if (w, h) != (width, height) {
+            let scaled_down = (w, h) != (width, height);
+            if scaled_down {
                 let factor = width as f64 / w as f64;
                 notes.push(format!(
                     "[Image: original {width}x{height}, displayed at {w}x{h}. Multiply coordinates by {factor:.2} to map to original image.]"
                 ));
             }
-            return Ok(Image { mime: mime_out.into(), data, notes });
+            return Ok(Image { mime: mime_out.into(), data, notes, scaled_down });
         }
         if (w, h) == (1, 1) {
             return Err(omitted("could not be resized below the inline image size limit"));
@@ -159,7 +161,7 @@ mod tests {
     fn small_images_go_as_they_are_and_big_ones_are_scaled() {
         let small = png(10, 10);
         assert_eq!(sniff(&small), Some("image/png"));
-        assert_eq!(process(&small).unwrap(), Image { mime: "image/png".into(), data: small, notes: vec![] });
+        assert_eq!(process(&small).unwrap(), Image { mime: "image/png".into(), data: small, notes: vec![], scaled_down: false });
         let big = process(&png(4000, 1000)).unwrap();
         assert_eq!(
             big.notes,
@@ -219,6 +221,6 @@ mod tests {
     #[test]
     fn a_png_with_transparency_stays_as_it_is() {
         let sprite = noisy(400, 300, 0);
-        assert_eq!(process(&sprite).unwrap(), Image { mime: "image/png".into(), data: sprite, notes: vec![] });
+        assert_eq!(process(&sprite).unwrap(), Image { mime: "image/png".into(), data: sprite, notes: vec![], scaled_down: false });
     }
 }

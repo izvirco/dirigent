@@ -28,7 +28,7 @@ pub(crate) const CODEMODE: &str = "codemode";
 pub(crate) const SERVER_COMPACTION: &str = "server_compaction";
 pub(crate) const MESSAGE_THREADS: &str = "message_threads";
 const SERVERS_WAIT: Duration = Duration::from_secs(10);
-const MAX_LINKED_IMAGE: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_KEPT_IMAGE: u64 = 16 * 1024 * 1024;
 const INTERRUPTED: &str = "The run was interrupted when Dirigent stopped";
 
 #[derive(Debug, Clone, Default)]
@@ -709,7 +709,7 @@ impl Session {
                 Err(e) => self.warn(format!("saving an attached image failed: {e}")),
             }
             notes.extend(image.notes);
-            blocks.push(Block::Image { mime: image.mime, blob });
+            blocks.push(Block::image(image.mime, blob));
         }
         let paragraphs = [text.to_owned(), refs.join("\n"), notes.join("\n")];
         let text = paragraphs.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
@@ -821,7 +821,7 @@ fn linked_image(cwd: &Path, target: &str) -> Option<(&'static str, Vec<u8>)> {
         "bmp" => "image/bmp",
         _ => return None,
     };
-    if std::fs::metadata(&path).ok()?.len() > MAX_LINKED_IMAGE {
+    if std::fs::metadata(&path).ok()?.len() > MAX_KEPT_IMAGE {
         return None;
     }
     Some((mime, std::fs::read(&path).ok()?))

@@ -125,20 +125,24 @@ impl Tool for Read {
         }
     }
 
-    async fn call(&self, input: Value, _call: &Call) -> Result<ToolOutput> {
+    async fn call(&self, input: Value, call: &Call) -> Result<ToolOutput> {
         let input: ReadInput = serde_json::from_value(input)?;
-        let cwd = self.env.cwd.clone();
-        tokio::task::spawn_blocking(move || read(&input, &cwd)).await?
+        let (cwd, script) = (self.env.cwd.clone(), call.script);
+        tokio::task::spawn_blocking(move || read(&input, &cwd, script)).await?
     }
 }
 
-fn read(input: &ReadInput, cwd: &Path) -> Result<ToolOutput> {
+fn read(input: &ReadInput, cwd: &Path, script: bool) -> Result<ToolOutput> {
     let path = resolve_existing(&input.path, cwd);
     let mut file = std::fs::File::open(&path).with_context(|| format!("{}", path.display()))?;
     let mut head = vec![];
     file.by_ref().take(4100).read_to_end(&mut head)?;
     if let Some(mime) = images::sniff(&head) {
         file.read_to_end(&mut head)?;
+        if !script {
+            let note = Content::Text(format!("Read image file [{mime}]"));
+            return Ok(ToolOutput { content: vec![note, Content::Image { mime: mime.into(), data: head }], ..Default::default() });
+        }
         return Ok(match images::process(&head) {
             Ok(image) => {
                 let note = std::iter::once(format!("Read image file [{mime}]")).chain(image.notes).collect::<Vec<_>>().join("\n");

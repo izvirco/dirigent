@@ -2,7 +2,7 @@ use crate::Out;
 use crate::config::Config;
 use crate::context::{self, Plan};
 use crate::proxy::{Chunk, Compaction, Failure, Message, Model, Reply, Request};
-use crate::session::{Counted, MESSAGE_THREADS, Queued, SERVER_COMPACTION, Session, State};
+use crate::session::{Counted, MAX_KEPT_IMAGE, MESSAGE_THREADS, Queued, SERVER_COMPACTION, Session, State};
 use crate::tool::{Call, Content, Tool, ToolOutput, ToolSpec};
 use crate::tools::images;
 use anyhow::Result;
@@ -368,12 +368,14 @@ impl Session {
                 }
                 Content::Image { data, .. } => data,
             };
-            match tokio::task::spawn_blocking(move || images::process(&data)).await {
-                Ok(Ok(image)) => {
-                    blocks.push(Block::Image { blob: self.env.host.put_blob(&image.mime, &image.data), mime: image.mime });
+            match tokio::task::spawn_blocking(move || (images::process(&data), data)).await {
+                Ok((Ok(image), came)) => {
+                    let keeps = image.scaled_down && came.len() as u64 <= MAX_KEPT_IMAGE;
+                    let original = images::sniff(&came).filter(|_| keeps).map(|mime| self.env.host.put_blob(mime, &came));
+                    blocks.push(Block::Image { blob: self.env.host.put_blob(&image.mime, &image.data), mime: image.mime, original });
                     blocks.extend(image.notes.into_iter().map(Block::text));
                 }
-                Ok(Err(why)) => blocks.push(Block::text(why)),
+                Ok((Err(why), _)) => blocks.push(Block::text(why)),
                 Err(e) => blocks.push(Block::text(format!("[Image omitted: {e}.]"))),
             }
         }
@@ -686,13 +688,20 @@ mod tests {
         session.prompt(prompt("go")).await.unwrap();
         host.settled(1).await;
         let Body::ToolResult(result) = &host.entries()[2].body else { panic!("no result") };
-        let [Block::Image { blob, .. }, Block::Text { text: scaled, .. }, Block::Text { text: omitted, .. }, Block::Image { mime, .. }] =
-            result.content.as_slice()
+        let [
+            Block::Image { blob, original: Some(original), .. },
+            Block::Text { text: scaled, .. },
+            Block::Text { text: omitted, .. },
+            Block::Image { mime, original: None, .. },
+        ] = result.content.as_slice()
         else {
             panic!("{:?}", result.content)
         };
-        let sent = image::load_from_memory(&crate::Host::blob(&*host, blob).unwrap().1).unwrap();
-        assert_eq!((sent.width(), sent.height()), (2000, 500));
+        let size = |blob: &str| {
+            let image = image::load_from_memory(&crate::Host::blob(&*host, blob).unwrap().1).unwrap();
+            (image.width(), image.height())
+        };
+        assert_eq!((size(blob), size(original)), ((2000, 500), (4000, 1000)));
         assert!(scaled.starts_with("[Image: original 4000x1000, displayed at 2000x500."), "{scaled}");
         assert!(omitted.starts_with("[Image omitted: it could not be decoded"), "{omitted}");
         assert_eq!(mime, "image/jpeg");

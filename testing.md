@@ -70,6 +70,9 @@ needs `/dev/kvm`.
   machine through `adb reverse` (it has to be `localhost`). Then `adb shell input keycombination 113 50` (ctrl+v).
 - **Android ending the app behind the image picker**: with the picker open go home (`input keyevent 3`), `adb root` and
   `kill -9` the app, and come back through the recent apps (`input keyevent 187`).
+- **Two fingers**: `adb shell input` has one. After `adb root`, `sendevent /dev/input/event2` takes both, a slot each
+  (`ABS_MT_SLOT`, `ABS_MT_TRACKING_ID`, `ABS_MT_POSITION_X` and `_Y`, 0 to 32767 across the screen).
+- It draws slowly: wait some 3 s before a picture. A swipe may come as its first and last point only.
 - Release builds only: a debug one crashes in the emulator's Vulkan driver.
 - The layout for a narrow window (`theme::compact`) needs no phone: float the window on the private screen and
   make it 480 wide (Window placement, below). What touch changes (`theme::TOUCH`) does.

@@ -868,10 +868,7 @@ mod tests {
     #[test]
     fn steer_stays_inside_the_work() {
         let bash = |id: &str| call(id, "bash", json!({}));
-        let steer = entry(
-            4,
-            Body::User { content: vec![Block::text("no, other way"), Block::Image { mime: "image/png".into(), blob: "abc".into() }] },
-        );
+        let steer = entry(4, Body::User { content: vec![Block::text("no, other way"), Block::image("image/png", "abc")] });
         let entries = [
             user(1, "hi"),
             assistant(2, Stop::ToolUse, vec![Block::text("before"), bash("c1")]),
@@ -1157,7 +1154,7 @@ mod tests {
     #[test]
     fn images_read_and_shown() {
         let (id, old) = ("a".repeat(64), "b".repeat(64));
-        let read = vec![Block::text("Read image file [image/png]"), Block::Image { mime: "image/png".into(), blob: "read1".into() }];
+        let read = vec![Block::text("Read image file [image/png]"), Block::image("image/png", "read1")];
         let shows = Block::Text {
             text: format!("Here it is:\n\n![home]( /s/home.png)\n![old](blob:{old})\n\nand not ![x](blob:short)"),
             blobs: [("/s/home.png".to_owned(), id.clone())].into(),
@@ -1208,7 +1205,7 @@ mod tests {
     #[test]
     fn a_timeline_knows_its_images_and_the_context_after_its_last_whole_reply() {
         let blob = |c: &str| c.repeat(64);
-        let image = |c: &str| Block::Image { mime: "image/png".into(), blob: blob(c) };
+        let image = |c: &str| Block::image("image/png", blob(c));
         let shown = Block::Text { text: "see ![chart](chart.png)".into(), blobs: [("chart.png".into(), blob("b"))].into() };
         let replied = |stop, content, input| used(assistant(2, stop, content), input, 0, 0, 10, Cost::default());
         let entries = [

@@ -2,6 +2,8 @@ use crate::app::{Dirigent, HostStatus, Pane};
 use crate::view;
 use base64::Engine;
 use dirigent_protocol::{ClientMessage, ImageSizes};
+use futures::channel::oneshot;
+use futures::future::{FutureExt, Shared};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -32,11 +34,18 @@ fn in_px([w, h]: [u32; 2]) -> Size {
     (w as f32, h as f32)
 }
 
+/// Dropped with the answer, or the connection: `answer` hears of either as of a cancelled channel.
+struct Asked {
+    id: String,
+    _pending: oneshot::Sender<()>,
+    answer: Shared<oneshot::Receiver<()>>,
+}
+
 #[derive(Default)]
 pub struct Blobs {
     loaded: HashMap<String, Blob>,
     sizes: HashMap<String, Size>,
-    asked: HashMap<String, HashMap<u64, String>>,
+    asked: HashMap<String, HashMap<u64, Asked>>,
     unavailable: HashSet<(String, String)>,
 }
 
@@ -67,7 +76,7 @@ impl Blobs {
     }
 
     pub fn refused(&mut self, host: &str, request: u64) -> Option<String> {
-        let id = self.asked.get_mut(host)?.remove(&request)?;
+        let Asked { id, .. } = self.asked.get_mut(host)?.remove(&request)?;
         self.unavailable.insert((host.to_owned(), id.clone()));
         Some(id)
     }
@@ -78,7 +87,11 @@ impl Blobs {
     }
 
     fn on_its_way(&self, host: &str, id: &str) -> bool {
-        self.asked.get(host).is_some_and(|asked| asked.values().any(|a| a == id))
+        self.asked.get(host).is_some_and(|asked| asked.values().any(|a| a.id == id))
+    }
+
+    pub fn answer(&self, id: &str) -> Option<Shared<oneshot::Receiver<()>>> {
+        self.asked.values().flat_map(HashMap::values).find(|a| a.id == id).map(|a| a.answer.clone())
     }
 
     fn in_flight(&self, host: &str) -> usize {
@@ -134,7 +147,7 @@ impl Dirigent {
         }
     }
 
-    fn load_images(&mut self, ids: Vec<String>, at_once: usize) {
+    pub fn load_images(&mut self, ids: Vec<String>, at_once: usize) {
         let Some(host) = self.open().map(|t| t.host.clone()) else { return };
         self.learn_cached_sizes(&ids);
         for id in ids {
@@ -149,7 +162,9 @@ impl Dirigent {
             let connected = self.host(&host).is_some_and(|h| h.status == HostStatus::Connected);
             if connected && self.blobs.in_flight(&host) < at_once {
                 let request = self.request(&host, |request| ClientMessage::GetBlob { id: request, blob_id: id.clone() });
-                self.blobs.asked.entry(host.clone()).or_default().insert(request, id);
+                let (pending, answer) = oneshot::channel();
+                let asked = Asked { id, _pending: pending, answer: answer.shared() };
+                self.blobs.asked.entry(host.clone()).or_default().insert(request, asked);
             }
         }
     }
