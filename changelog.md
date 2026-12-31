@@ -17,6 +17,7 @@
 - Fixed: a sub-agent given a reasoning effort its model doesn't have ran at the default without a word ([#326])
 - Fixed: a thread forgot the model or effort you switched to while it was working ([#326])
 - Fixed: a message typed while a new thread was starting was lost if the start failed ([#333])
+- Fixed: on Android, signing in to the forge works, and takes you back to the app ([#334])
 
 [#323]: https://forge.sebba.dev/izvir/dirigent/changes/323
 [#324]: https://forge.sebba.dev/izvir/dirigent/changes/324
@@ -31,6 +32,7 @@
 [#336]: https://forge.sebba.dev/izvir/dirigent/changes/336
 [#330]: https://forge.sebba.dev/izvir/dirigent/changes/330
 [#333]: https://forge.sebba.dev/izvir/dirigent/changes/333
+[#334]: https://forge.sebba.dev/izvir/dirigent/changes/334
 
 ## 0.0.13
 

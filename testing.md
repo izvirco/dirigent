@@ -63,6 +63,9 @@ needs `/dev/kvm`.
   autocorrect): tap its keys to test those.
 - A small phone: `scripts/phone.sh adb shell wm density 480` (360 dp wide; 420 is the default, 411 dp).
 - More in the log: `adb root`, then `adb shell "setprop wrap.dev.sebba.dirigent 'DIRIGENT_LOG=dirigent_desktop=debug'"`.
+- The forge sign-in: a stand-in forge on this machine, and `DIRIGENT_FORGE_URL=http://10.0.2.2.nip.io:<port>` in that
+  property. It needs a name: a lookup fails at once without a network, and an address only hangs. Stay in the browser
+  for more than 5 s, which is when Android takes the app's network.
 - **Images to pick**: `adb push` them to `/sdcard/Pictures`, then for each
   `adb shell content call --uri content://media --method scan_file --arg <its path>`. The emulator reads a HEIC with 8
   bits a channel only, and a photo's size only in tiles (`heif-enc --cut-tiles 512`).
