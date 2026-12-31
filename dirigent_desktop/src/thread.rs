@@ -1,5 +1,7 @@
 use crate::app::{AskForm, Dirigent, Menu, OpenThread, Pane, PanelPart, QueuedAction, Resize, Target, ThreadAt};
+use crate::attachments::Attached;
 use crate::icons::icon;
+use crate::input::{Kind, token};
 use crate::link_menu;
 use crate::lists::{Via, breadcrumb, header};
 use crate::markdown;
@@ -13,7 +15,7 @@ use crate::snooze;
 use crate::theme::{self, Fonts, Status, dollars, kilo, text, u};
 use crate::titlebar;
 use crate::transcripts::{load_when_hovered, open_when_pressed};
-use crate::view::{Echo, Item, Pending, Stats, Step, ToolCall, Work, split_image_refs};
+use crate::view::{Echo, Item, Pending, Refs, Stats, Step, ToolCall, Work, file_name, split_refs};
 use crate::visual::{Picture, Visuals};
 use crate::working;
 use dirigent_protocol::transcript::SHOWN_RESULT_CHARS;
@@ -881,10 +883,10 @@ fn model_chips(this: &Dirigent, below: bool, cx: &mut Context<Dirigent>) -> (Sta
 
 fn attach_button(cx: &mut Context<Dirigent>) -> Option<Stateful<Div>> {
     let pick = |this: &mut Dirigent, cx: &mut Context<Dirigent>| {
-        this.pick_images(cx);
+        this.pick_files(cx);
         this.focus_composer(cx);
     };
-    (!theme::TOUCH).then(|| theme::icon_button("attach", "image", cx, pick).flex_shrink_0().tooltip(theme::tooltip("Attach images")))
+    (!theme::TOUCH).then(|| theme::icon_button("attach", "paperclip", cx, pick).flex_shrink_0())
 }
 
 fn send_button(id: &'static str, ready: bool, cx: &mut Context<Dirigent>) -> Stateful<Div> {
@@ -1057,8 +1059,8 @@ fn composer(this: &Dirigent, window: &Window, cx: &mut Context<Dirigent>) -> Div
                         .children(usage),
                 )
                 .children(offline_note(this))
-                .children(stoppable.then(|| stop_button(cx).flex_shrink_0()))
                 .children(attach_button(cx))
+                .children(stoppable.then(|| stop_button(cx).flex_shrink_0()))
                 .child(send.relative().children(send_menu).flex_shrink_0()),
         )
 }
@@ -1262,7 +1264,7 @@ fn attachment_strip(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<Div> 
     if attachments.is_empty() {
         return None;
     }
-    let thumbs = attachments.into_iter().map(|a| {
+    let attached = attachments.into_iter().map(|a| {
         let n = a.n;
         let remove = theme::revealed(div().id(ElementId::NamedInteger("att-rm".into(), n as u64)), "att", false)
             .absolute()
@@ -1283,18 +1285,44 @@ fn attachment_strip(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<Div> 
                 this.remove_attachment(n, window, cx);
             }))
             .child(icon("x", theme::t().fg).size(u(11.)));
-        thumb_box(a.blob.size)
-            .id(ElementId::NamedInteger("att".into(), n as u64))
-            .group("att")
-            .cursor_pointer()
-            .on_click(cx.listener({
-                let image = a.blob.image.clone();
-                move |this, _, _, cx| this.view_picture(image.clone(), None, cx)
-            }))
-            .child(thumb(&a.blob))
-            .child(remove)
+        let id = ElementId::NamedInteger("att".into(), n as u64);
+        let shown = match a.content {
+            Attached::Image(blob) => thumb_box(blob.size)
+                .id(id)
+                .cursor_pointer()
+                .child(thumb(&blob))
+                .on_click(cx.listener(move |this, _, _, cx| this.view_picture(blob.image.clone(), None, cx))),
+            Attached::File { name, .. } => file_chip(&name).id(id),
+            Attached::SavedFile { path } => file_chip(file_name(&path)).id(id),
+        };
+        shown.group("att").child(remove)
     });
-    Some(div().flex().flex_row().flex_wrap().gap_3().px_4().pt_1().pb_3().children(thumbs))
+    Some(div().flex().flex_row().flex_wrap().items_end().gap_3().px_4().pt_1().pb_3().children(attached))
+}
+
+fn file_chip(name: &str) -> Div {
+    div()
+        .relative()
+        .flex_shrink_0()
+        .max_w(u(260.))
+        .h(u(28.))
+        .px_2()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .rounded_md()
+        .border_1()
+        .border_color(rgba(theme::t().line))
+        .text_size(text::sm())
+        .text_color(rgba(theme::t().fg_1))
+        .child(icon("paperclip", theme::t().fg_1).size(u(13.)).flex_shrink_0())
+        .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis_middle().child(name.to_owned()))
+}
+
+fn file_chips(refs: &Refs) -> Option<Div> {
+    let chips = refs.files.iter().map(|(_, path)| file_chip(file_name(path)));
+    (!refs.files.is_empty()).then(|| div().flex().flex_row().flex_wrap().gap_3().pt_3().children(chips))
 }
 
 const THUMB: f32 = 64.;
@@ -1473,7 +1501,7 @@ pub fn render_item(this: &mut Dirigent, ix: usize, cx: &mut Context<Dirigent>) -
             }
         }
         for e in echo(PromptMode::FollowUp) {
-            let body = markdown::render(split_image_refs(&e.text).0, &fonts.mono, keys, None, None, None, &[]);
+            let body = markdown::render(split_refs(&e.text).0, &fonts.mono, keys, None, None, None, &[]);
             col = col.child(labelled_bubble("follow-up", true, Some(e), bubble, &fonts, cx).child(body));
         }
         col = col.pb_6();
@@ -1669,7 +1697,7 @@ fn corner_buttons(ix: usize, text: &str, t: &OpenThread, fork: bool, edit: bool,
 // MUST KILL: rearchitect: pair images by stored refs only (backfill older messages) instead of guessing from token order
 fn image_links(text: &str, refs: &[u32], images: &[String]) -> Vec<(String, SharedString)> {
     let ns = if refs.is_empty() { crate::input::image_numbers(text) } else { refs.to_vec() };
-    ns.into_iter().zip(images).map(|(n, id)| (crate::input::image_token(n), format!("dirigent://image/{id}").into())).collect()
+    ns.into_iter().zip(images).map(|(n, id)| (token(Kind::Image, n), format!("dirigent://image/{id}").into())).collect()
 }
 
 /// A message's attached images as thumbnails (a blank box while the bytes are on their
@@ -1710,7 +1738,7 @@ fn user_bubble(
 ) -> Div {
     let typed = if ix == TAIL { None } else { t.typed_message(ix) };
     let (edit, fork) = (typed.is_some() && idle, typed.is_some_and(|e| e.parent_id.is_some()));
-    let (body, refs) = split_image_refs(text);
+    let (body, refs) = split_refs(text);
     let thumbs = thumbs(images, blobs, |i| ElementId::NamedInteger("bubble-img".into(), (ix as u64) << 8 | i as u64), cx);
     div()
         .group("msg")
@@ -1725,8 +1753,9 @@ fn user_bubble(
         .font_family(fonts.prose.clone())
         .text_size(text::lg())
         .line_height(u(22.))
-        .child(markdown::render(body, &fonts.mono, keys, None, None, None, &image_links(body, &refs, images)))
+        .child(markdown::render(body, &fonts.mono, keys, None, None, None, &image_links(body, &refs.images, images)))
         .children(thumbs)
+        .children(file_chips(&refs))
         .children(pin_bar(ix, t, PIN_GAP))
         .children(corner_buttons(ix, body, t, fork, edit, 8., cx))
 }
@@ -1778,8 +1807,8 @@ fn edit_bubble(this: &Dirigent, bubble: u32, fonts: &Fonts, cx: &mut Context<Dir
                 .pb_2()
                 .child(div().flex_1().min_w_0().flex().flex_row().items_center().gap_1().child(model).child(effort))
                 .children(offline_note(this))
-                .child(cancel.flex_shrink_0())
                 .children(attach_button(cx))
+                .child(cancel.flex_shrink_0())
                 .child(send_button("edit-send", ready, cx).flex_shrink_0()),
         )
 }
@@ -1840,11 +1869,12 @@ fn steer_bubble(
     keys: &mut Keys,
     cx: &mut Context<Dirigent>,
 ) -> Div {
-    let (body, refs) = split_image_refs(text);
+    let (body, refs) = split_refs(text);
     let queued = if let Some(Pending::Queued(e)) = pending { Some(e) } else { None };
     labelled_bubble("steer", pending.is_some(), queued, bubble, fonts, cx)
-        .child(markdown::render(body, &fonts.mono, keys, None, None, None, &image_links(body, &refs, images)))
+        .child(markdown::render(body, &fonts.mono, keys, None, None, None, &image_links(body, &refs.images, images)))
         .children(thumbs(images, blobs, |i| ElementId::NamedInteger("steer-img".into(), step_id_n(key) << 8 | i as u64), cx))
+        .children(file_chips(&refs))
 }
 
 fn labelled_bubble(
@@ -1926,7 +1956,7 @@ fn steer_row(key: (usize, usize), text: &str, pending: Option<&Pending>, keys: &
         .text_size(text::sm())
         .line_height(u(19.))
         .child(div().flex_shrink_0().text_color(rgba(theme::t().accent_ink)).child("steer"))
-        .child(div().flex_1().min_w_0().text_color(rgba(theme::t().fg_1)).child(keys.plain(split_image_refs(text).0.to_owned())))
+        .child(div().flex_1().min_w_0().text_color(rgba(theme::t().fg_1)).child(keys.plain(split_refs(text).0.to_owned())))
         .children(remove)
         .when(pending.is_some(), |d| d.child(div().flex_shrink_0().text_color(rgba(theme::t().fg_2)).child("queued")))
 }

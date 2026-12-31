@@ -1,3 +1,4 @@
+use crate::attachments::Attachment;
 use crate::drafts::Options;
 use crate::input::Content;
 use crate::outbox::Change;
@@ -48,8 +49,6 @@ CREATE TABLE IF NOT EXISTS draft_images (
 );
 ";
 
-pub type DraftImage = (u32, String, Vec<u8>);
-
 const PER_THREAD: [&str; 3] = ["transcript", "drafts", "draft_images"];
 
 const HOST_TABLES: [&str; 12] = [
@@ -81,6 +80,7 @@ const COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "summary", "TEXT"),
     ("threads", "snoozed_until", "INTEGER"),
     ("drafts", "options", "TEXT"),
+    ("draft_images", "file", "TEXT"),
 ];
 
 fn ensure_column(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
@@ -561,7 +561,7 @@ impl Cache {
         Ok(ids)
     }
 
-    pub fn draft(&self, host: &str, thread_id: &str) -> Option<(Content, Vec<DraftImage>)> {
+    pub fn draft(&self, host: &str, thread_id: &str) -> Option<(Content, Vec<Attachment>)> {
         let content = self
             .conn
             .query_row(
@@ -578,12 +578,16 @@ impl Cache {
             .optional()
             .ok()
             .flatten()?;
-        let mut stmt = self.conn.prepare("SELECT n, mime, bytes FROM draft_images WHERE host = ?1 AND thread_id = ?2 ORDER BY n").ok()?;
-        let images = stmt
-            .query_map(params![host, thread_id], |r| Ok((r.get::<_, i64>(0)? as u32, r.get(1)?, r.get(2)?)))
-            .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        let mut stmt =
+            self.conn.prepare("SELECT n, mime, bytes, file FROM draft_images WHERE host = ?1 AND thread_id = ?2 ORDER BY n").ok()?;
+        let attachments = stmt
+            .query_map(params![host, thread_id], |r| {
+                let file = r.get::<_, Option<String>>(3)?.and_then(|json| serde_json::from_str(&json).ok());
+                Ok(Attachment::new(r.get(0)?, &r.get::<_, String>(1)?, r.get(2)?, file))
+            })
+            .map(|rows| rows.filter_map(|r| r.ok().flatten()).collect())
             .unwrap_or_default();
-        Some((content, images))
+        Some((content, attachments))
     }
 
     pub fn drafts_newest_first(&self, host: &str) -> Result<Vec<(String, String, Option<Options>)>> {
@@ -597,7 +601,7 @@ impl Cache {
         host: &str,
         thread_id: &str,
         content: &Content,
-        images: &[(u32, &str, &[u8])],
+        attachments: &[Attachment],
         options: Option<&Options>,
     ) -> Result<()> {
         let options = options.map(serde_json::to_string).transpose()?;
@@ -606,15 +610,20 @@ impl Cache {
             "INSERT OR REPLACE INTO drafts (host, thread_id, text, sel_start, sel_end, reversed, options) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![host, thread_id, content.text, content.selection.start as i64, content.selection.end as i64, content.reversed, options],
         )?;
-        let keep: Vec<String> = images.iter().map(|(n, ..)| n.to_string()).collect();
+        let keep: Vec<String> = attachments.iter().map(|a| a.n.to_string()).collect();
         tx.execute(
             &format!("DELETE FROM draft_images WHERE host = ?1 AND thread_id = ?2 AND n NOT IN ({})", keep.join(",")),
             params![host, thread_id],
         )?;
-        for (n, mime, bytes) in images {
+        for Attachment { n, content } in attachments {
+            let stored = "SELECT EXISTS (SELECT 1 FROM draft_images WHERE host = ?1 AND thread_id = ?2 AND n = ?3)";
+            if tx.query_row(stored, params![host, thread_id, n], |r| r.get(0))? {
+                continue;
+            }
+            let file = content.file().map(|file| serde_json::to_string(&file)).transpose()?;
             tx.execute(
-                "INSERT OR IGNORE INTO draft_images (host, thread_id, n, mime, bytes) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![host, thread_id, *n as i64, mime, bytes],
+                "INSERT INTO draft_images (host, thread_id, n, mime, bytes, file) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![host, thread_id, n, content.mime(), content.bytes(), file],
             )?;
         }
         tx.commit()?;
@@ -650,6 +659,7 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dirigent_protocol::AttachedFile;
 
     #[test]
     fn renaming_a_host_keeps_its_cache() {
@@ -982,17 +992,22 @@ mod tests {
     #[test]
     fn drafts_round_trip_and_follow_their_thread() {
         let mut cache = Cache::in_memory().unwrap();
-        let content = Content { text: "see [image-1] and [image-2]".into(), selection: 4..13, reversed: true };
-        let images = [(1, "image/png", &b"one"[..]), (2, "image/png", &b"two"[..])];
-        cache.set_draft("h", "t", &content, &images, None).unwrap();
+        let content = Content { text: "see [image-1], [file-2] and [file-3]".into(), selection: 4..13, reversed: true };
+        let attached = [
+            Attachment::new(1, "image/png", b"one".to_vec(), None).unwrap(),
+            Attachment::new(2, "", b"two".to_vec(), Some(AttachedFile::Named("a.pdf".into()))).unwrap(),
+            Attachment::new(3, "", vec![], Some(AttachedFile::Saved("/d/b.pdf".into()))).unwrap(),
+        ];
+        cache.set_draft("h", "t", &content, &attached, None).unwrap();
         cache.set_draft("", "", &Content { text: "new".into(), ..Default::default() }, &[], None).unwrap();
 
-        let (got, got_images) = cache.draft("h", "t").unwrap();
+        let (got, got_attached) = cache.draft("h", "t").unwrap();
         assert_eq!(got, content);
-        assert_eq!(got_images, vec![(1, "image/png".to_owned(), b"one".to_vec()), (2, "image/png".to_owned(), b"two".to_vec())]);
+        let sent = |attached: &[Attachment]| attached.iter().map(Attachment::to_wire).collect::<Vec<_>>();
+        assert_eq!(sent(&got_attached), sent(&attached));
 
-        cache.set_draft("h", "t", &content, &images[1..], None).unwrap();
-        assert_eq!(cache.draft("h", "t").unwrap().1.len(), 1);
+        cache.set_draft("h", "t", &content, &attached[1..], None).unwrap();
+        assert_eq!(cache.draft("h", "t").unwrap().1.len(), 2);
 
         cache.set_threads("h", &[thread("other")], None).unwrap();
         assert!(cache.draft("h", "t").is_none());

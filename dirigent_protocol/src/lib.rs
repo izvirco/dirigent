@@ -207,7 +207,8 @@ pub enum ClientMessage {
         path: String,
     },
     /// `model` (its id) and `effort` switch the thread before sending, if they differ.
-    /// `images` are attached to the message; the host scales them to what a model takes.
+    /// `images` are attached to the message, files too (`Attachment::file`); the host scales the
+    /// images to what a model takes.
     /// `title` (sent with a thread's first prompt) asks the host to name the thread from `text`.
     /// `tools` names the tool switches that are on from now on (`async_bash`, `ask_user`,
     /// `dirigent`, `computer`, `codemode`) and the options `bash_background`,
@@ -226,7 +227,7 @@ pub enum ClientMessage {
         model: Option<String>,
         effort: Option<String>,
         #[serde(default)]
-        images: Vec<ImageAttachment>,
+        images: Vec<Attachment>,
         #[serde(default)]
         title: Option<TitleGen>,
         #[serde(default)]
@@ -245,7 +246,7 @@ pub enum ClientMessage {
         model: Option<String>,
         effort: Option<String>,
         #[serde(default)]
-        images: Vec<ImageAttachment>,
+        images: Vec<Attachment>,
         #[serde(default)]
         tools: Option<Vec<String>>,
     },
@@ -605,7 +606,7 @@ pub enum ServerMessage {
         reply_to: u64,
         thread_id: String,
         text: String,
-        images: Vec<ImageAttachment>,
+        images: Vec<Attachment>,
     },
     Error {
         reply_to: Option<u64>,
@@ -1041,22 +1042,35 @@ pub struct FirstPrompt {
     pub model: Option<String>,
     pub effort: Option<String>,
     #[serde(default)]
-    pub images: Vec<ImageAttachment>,
+    pub images: Vec<Attachment>,
     #[serde(default)]
     pub title: Option<TitleGen>,
     #[serde(default)]
     pub tools: Option<Vec<String>>,
 }
 
-/// An image sent with a prompt: base64 bytes and their mime type (`image/png`, ...). `n` is
-/// the `N` of the `[image-N]` token that names it in the text. The host saves the image
-/// as a file and links the token to it, so the model can use the file.
+/// An image or a file sent with a prompt: base64 bytes and their mime type (`image/png`, ...).
+/// `n` is the `N` of the `[image-N]` or `[file-N]` token that names it in the text. The host saves
+/// it as a file and links the token to it, so the model can use the file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ImageAttachment {
+pub struct Attachment {
     pub mime_type: String,
     pub data: String,
     #[serde(default)]
     pub n: Option<u32>,
+    /// `None`: an image. A host from before 0.0.14 takes a file for an image too: it leaves the
+    /// file out, and tells the model that an image was omitted.
+    #[serde(default)]
+    pub file: Option<AttachedFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachedFile {
+    /// The name of a file whose bytes are in `data`.
+    Named(String),
+    /// The path of a file the host has saved already. `data` is empty.
+    Saved(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1302,7 +1316,7 @@ mod tests {
                 text: "hi".into(),
                 model: Some("a/b".into()),
                 effort: Some("low".into()),
-                images: vec![ImageAttachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1) }],
+                images: vec![Attachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1), file: None }],
                 title: Some(TitleGen { model: "a/c".into(), reasoning: "low".into(), prompt: "name it".into() }),
                 tools: None,
             }),
@@ -1326,7 +1340,7 @@ mod tests {
             mode: PromptMode::FollowUp,
             model: Some("a/b".into()),
             effort: None,
-            images: vec![ImageAttachment { mime_type: "image/png".into(), data: "AAAA".into(), n: None }],
+            images: vec![Attachment { mime_type: "image/png".into(), data: "AAAA".into(), n: None, file: None }],
             title: Some(TitleGen { model: "a/c".into(), reasoning: "low".into(), prompt: "name it".into() }),
             tools: Some(vec!["async_bash".into()]),
         });
@@ -1350,7 +1364,11 @@ mod tests {
             text: "hi again".into(),
             model: Some("a/b".into()),
             effort: Some("low".into()),
-            images: vec![ImageAttachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1) }],
+            images: vec![
+                Attachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1), file: None },
+                Attachment { mime_type: "x/y".into(), data: "AAAA".into(), n: Some(2), file: Some(AttachedFile::Named("a.pdf".into())) },
+                Attachment { mime_type: "x/y".into(), data: "".into(), n: Some(3), file: Some(AttachedFile::Saved("/d/b.pdf".into())) },
+            ],
             tools: Some(vec![]),
         });
         roundtrip(ClientMessage::ForkThread { id: 27, thread_id: "t".into(), entry_id: "e".into(), fork_id: Some("f".into()) });
@@ -1591,7 +1609,7 @@ mod tests {
             reply_to: 4,
             thread_id: "t".into(),
             text: "see [image-1]".into(),
-            images: vec![ImageAttachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1) }],
+            images: vec![Attachment { mime_type: "image/png".into(), data: "AAAA".into(), n: Some(1), file: None }],
         });
         roundtrip(ServerMessage::Update { reply_to: 9, version: Some("0.0.11".into()) });
         roundtrip(ServerMessage::ThreadSettled {

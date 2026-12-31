@@ -2,6 +2,7 @@ mod account;
 mod add_project;
 mod ambient;
 mod app;
+mod attachments;
 mod cache;
 mod changelog;
 mod config;

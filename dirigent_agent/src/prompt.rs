@@ -17,8 +17,9 @@ Your replies are rendered as markdown in a desktop app. To show the user an imag
 chart you rendered), put it in your reply as a markdown image with its path: `![what it shows](/absolute/path.png)`. It appears \
 inline in the reply. png, jpg, gif, webp and bmp work; a relative path is taken from the working directory.
 
-Images the user attaches to a message are also saved as files on this machine: the `[image-N]: /path` lines at the end of the \
-message give the file of each `[image-N]`, for when you need the image itself (to upload, edit or attach it).";
+What the user attaches to a message is saved on this machine: the `[image-N]: /path` and `[file-N]: /path` lines at the end of the \
+message give the file of each. You see an `[image-N]` in the message, and its file is for when you need the image itself (to upload, \
+edit or attach it). Of a `[file-N]` you see only the path: read the file.";
 
 fn visuals() -> String {
     format!(

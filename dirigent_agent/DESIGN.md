@@ -175,7 +175,7 @@ A copy of the data dir resumes nothing (`meta.data_dir`).
 <data dir>/mcp-auth.json       MCP OAuth tokens (0600)
 <data dir>/models.json, prices.json   what the proxy serves and what it costs, as last seen
 <data dir>/jobs/<thread>/      the logs of commands
-<data dir>/attachments/        images sent with prompts, as files the model can use
+<data dir>/attachments/        images and files sent with prompts, as files the model can use
 <data dir>/screens/<thread>/   a thread's screen (computer use)
 ```
 

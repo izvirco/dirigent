@@ -1,16 +1,17 @@
 use crate::add_project;
 use crate::ambient::{self, Pattern, Reach};
+use crate::attachments::{self, Attached, Attachment};
 use crate::cache::Cache;
 use crate::drafts::{self, DraftThread, Options};
 use crate::hosts_tab;
-use crate::input::{self, Arrow, ImagePasted, Submitted, TextInput, image_token};
+use crate::input::{self, Arrow, ImagePasted, Submitted, TextInput};
 use crate::island::{Islands, Part};
 use crate::mcp;
 pub use crate::net::HostStatus;
 use crate::net::{CONNECT_LIST_ID, Incoming, Net, Started};
 use crate::orchestra::{self, LineageNode};
 use crate::outbox::{Change, Outbox};
-use crate::pictures::{Blob, Blobs};
+use crate::pictures::Blobs;
 use crate::projects::{self, HostState, Links, Threads};
 use crate::proxy;
 use crate::select::{Doc, OpenAppLink, Selection};
@@ -19,12 +20,11 @@ use crate::transcripts::{self, ENTRIES_AT_ONCE, Transcript, known_already, timel
 use crate::view::{self, Echo, Item, Streaming, Timeline};
 use crate::viewer::Viewer;
 use crate::{account, leaderboard, lists, menu, onboarding, ruler, sidebar, snooze, thread, titlebar, usage};
-use crate::{changelog, config, hosts, images, instance, link_menu, notifications, perf, settings, toasts, update, visual};
-use base64::Engine;
+use crate::{changelog, config, hosts, instance, link_menu, notifications, perf, settings, toasts, update, visual};
 use dirigent_protocol::transcript::{Block, Body, Entry, Event};
 use dirigent_protocol::{
-    Ask, ClientMessage, EntryRef, FirstPrompt, ForkedFrom, ImageAttachment, ModelInfo, PromptMode, ServerMessage, Setup, ThreadSummary,
-    TitleGen, Vcs, prompt_title,
+    Ask, ClientMessage, EntryRef, FirstPrompt, ForkedFrom, ModelInfo, PromptMode, ServerMessage, Setup, ThreadSummary, TitleGen, Vcs,
+    prompt_title,
 };
 use futures::StreamExt;
 use futures::channel::oneshot;
@@ -372,12 +372,6 @@ pub enum Pane {
     Thread(Box<OpenThread>),
 }
 
-#[derive(Clone)]
-pub struct Attachment {
-    pub n: u32,
-    pub blob: Blob,
-}
-
 type Draft = (String, Vec<Attachment>);
 
 type ComposerAt = Option<(String, String)>;
@@ -676,7 +670,7 @@ impl Dirigent {
         cx.subscribe_in(&composer, window, |this, _, s: &Submitted, window, cx| this.send(*s == Submitted::ShiftEnter, window, cx))
             .detach();
         cx.subscribe(&composer, |this, _, p: &ImagePasted, cx| this.attach(p.0.clone(), cx)).detach();
-        cx.subscribe(&composer, |this, _, _: &input::PickImages, cx| this.pick_images(cx)).detach();
+        cx.subscribe(&composer, |this, _, _: &input::PickImages, cx| this.pick_files(cx)).detach();
         cx.subscribe(&composer, |this, _, _: &input::UserEdited, cx| {
             this.save_draft(cx);
             this.prepare_thread(cx);
@@ -1338,10 +1332,7 @@ impl Dirigent {
                     || self.on_host_update_reply(&host, reply_to, Ok(()), cx);
             }
             ServerMessage::Unqueued { thread_id, text, images, .. } => {
-                let images = images.iter().enumerate().filter_map(|(i, a)| {
-                    let bytes = base64::engine::general_purpose::STANDARD.decode(&a.data).ok()?;
-                    Some(Attachment { n: a.n.unwrap_or(i as u32 + 1), blob: Blob::from_bytes(&a.mime_type, bytes)? })
-                });
+                let images = images.into_iter().enumerate().filter_map(|(i, sent)| Attachment::from_wire(sent, i));
                 self.give_back((&host, &thread_id), (text, images.collect()), cx);
                 if composer_key(&self.pane) == Some((&host, &thread_id)) {
                     self.focus_composer(cx);
@@ -1515,7 +1506,7 @@ impl Dirigent {
                 if let Some((_, draft)) = self.forks.remove(&reply_to).filter(|(h, _)| *h == host) {
                     if let Some((text, images)) = draft {
                         let content = input::Content { selection: text.len()..text.len(), text, reversed: false };
-                        let _ = self.cache.lock().unwrap().set_draft(&host, &thread.id, &content, &image_rows(&images), None);
+                        let _ = self.cache.lock().unwrap().set_draft(&host, &thread.id, &content, &images, None);
                     }
                     self.select_thread(&host, &thread.id, cx);
                 }
@@ -3777,23 +3768,23 @@ impl Dirigent {
     }
 
     fn attach(&mut self, image: gpui::Image, cx: &mut Context<Self>) {
-        self.attach_each(vec![image], Some, self.composer_at(), cx);
+        self.attach_each(vec![image], |image| Ok(Attached::image(image)), self.composer_at(), cx);
     }
 
     fn attach_each<T: Send + 'static>(
         &mut self,
         sources: Vec<T>,
-        read: fn(T) -> Option<gpui::Image>,
+        read: fn(T) -> anyhow::Result<Attached>,
         at: ComposerAt,
         cx: &mut Context<Self>,
     ) {
         self.fitting += 1;
         cx.spawn(async move |this, cx| {
             for source in sources {
-                let blob = cx.background_spawn(async move { read(source).map(|image| Blob::new(images::fit(image))) }).await;
-                this.update(cx, |this, cx| match blob {
-                    Some(blob) => this.insert_image(blob, &at, cx),
-                    None => this.toast("Couldn't read a picked file as an image", cx),
+                let content = cx.background_spawn(async move { read(source) }).await;
+                this.update(cx, |this, cx| match content {
+                    Ok(content) => this.insert_attachment(content, &at, cx),
+                    Err(e) => this.toast(format!("{e:#}"), cx),
                 })
                 .ok();
             }
@@ -3802,14 +3793,28 @@ impl Dirigent {
         .detach();
     }
 
-    fn insert_image(&mut self, blob: Blob, at: &ComposerAt, cx: &mut Context<Self>) {
+    fn insert_attachment(&mut self, content: Attached, at: &ComposerAt, cx: &mut Context<Self>) {
         if self.composer_at() != *at {
             return;
         }
+        if self.too_big_with(content.bytes().len(), cx) {
+            return;
+        }
         let n = self.attachments.iter().map(|a| a.n).max().unwrap_or(0) + 1;
-        self.attachments.push(Attachment { n, blob });
-        self.update_composer(cx, |input, window, cx| input.insert(&format!("{} ", image_token(n)), window, cx));
+        let attachment = Attachment { n, content };
+        let token = attachment.token();
+        self.attachments.push(attachment);
+        self.update_composer(cx, |input, window, cx| input.insert(&format!("{token} "), window, cx));
         cx.notify();
+    }
+
+    fn too_big_with(&mut self, more: usize, cx: &mut Context<Self>) -> bool {
+        let attached: usize = self.attachments(cx).iter().map(|a| a.content.bytes().len()).sum();
+        let too_big = attached + more > attachments::MAX_BYTES;
+        if too_big {
+            self.toast(format!("Too big: a message takes {} MB of files", attachments::MAX_BYTES >> 20), cx);
+        }
+        too_big
     }
 
     fn update_composer(&self, cx: &mut Context<Self>, update: impl FnOnce(&mut TextInput, &mut Window, &mut Context<TextInput>)) {
@@ -3817,9 +3822,9 @@ impl Dirigent {
         self.window.update(cx, |_, window, cx| composer.update(cx, |input, cx| update(input, window, cx))).ok();
     }
 
-    pub fn pick_images(&mut self, cx: &mut Context<Self>) {
-        let images = PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) };
-        let picked = cx.prompt_for_paths(images);
+    pub fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let files = PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) };
+        let picked = cx.prompt_for_paths(files);
         if let Pane::Draft { id, .. } = &self.pane {
             let _ = self.cache.lock().unwrap().set(PICKING_IN_DRAFT_KEY, id);
         }
@@ -3840,10 +3845,9 @@ impl Dirigent {
                 match picked {
                     Ok(Some(paths)) => {
                         if this.composer_at() == at {
-                            // A pasted image replaces the selected text, a picked one goes after it.
                             this.update_composer(cx, |input, window, cx| input.move_to(input.content().selection.end, window, cx));
                         }
-                        this.attach_each(paths, images::read, at, cx);
+                        this.attach_each(paths, Attached::read, at, cx);
                     }
                     Ok(None) => {}
                     Err(e) => this.toast(format!("{e}"), cx),
@@ -3870,12 +3874,12 @@ impl Dirigent {
 
     pub fn attachments(&self, cx: &App) -> Vec<Attachment> {
         let text = self.composer.read(cx).text();
-        self.attachments.iter().filter(|a| text.contains(&image_token(a.n))).cloned().collect()
+        self.attachments.iter().filter(|a| text.contains(&a.token())).cloned().collect()
     }
 
     pub fn remove_attachment(&mut self, n: u32, window: &mut Window, cx: &mut Context<Self>) {
-        self.attachments.retain(|a| a.n != n);
-        let token = image_token(n);
+        let Some(i) = self.attachments.iter().position(|a| a.n == n) else { return };
+        let token = self.attachments.remove(i).token();
         self.composer.update(cx, |input, cx| {
             input.remove_all(&format!("{token} "), window, cx);
             input.remove_all(&token, window, cx);
@@ -3902,7 +3906,7 @@ impl Dirigent {
             if gone || content.text.trim().is_empty() {
                 let _ = cache.remove_draft(host, id);
             } else {
-                let _ = cache.set_draft(host, id, &content, &image_rows(images), options.as_ref());
+                let _ = cache.set_draft(host, id, &content, images, options.as_ref());
             }
         }
         if let Some(p) = self.pending.iter_mut().find(|p| p.target.host == host && p.thread.id == id) {
@@ -3957,7 +3961,7 @@ impl Dirigent {
         let (text, images) = rejoin((p.text, p.images), p.typed_since);
         let content = input::Content { selection: text.len()..text.len(), text, reversed: false };
         let draft = drafts::new_id();
-        let _ = self.cache.lock().unwrap().set_draft(drafts::NO_HOST, &draft, &content, &image_rows(&images), Some(&p.options));
+        let _ = self.cache.lock().unwrap().set_draft(drafts::NO_HOST, &draft, &content, &images, Some(&p.options));
         self.list_drafts();
         if open {
             self.open_draft(&draft, cx);
@@ -3989,10 +3993,10 @@ impl Dirigent {
         if message.0.trim().is_empty() {
             return;
         }
-        let typed = self.cache.lock().unwrap().draft(host, id).map(|(c, images)| (c.text, attachments_from(images))).unwrap_or_default();
+        let typed = self.cache.lock().unwrap().draft(host, id).map(|(c, images)| (c.text, images)).unwrap_or_default();
         let (text, images) = rejoin(message, typed);
         let content = input::Content { selection: text.len()..text.len(), text, reversed: false };
-        let _ = self.cache.lock().unwrap().set_draft(host, id, &content, &image_rows(&images), None);
+        let _ = self.cache.lock().unwrap().set_draft(host, id, &content, &images, None);
         if composer_key(&self.pane) != Some(key) {
             return;
         }
@@ -4008,7 +4012,7 @@ impl Dirigent {
     fn load_composer(&mut self, cx: &mut Context<Self>) {
         let Some((host, id)) = composer_key(&self.pane) else { return };
         let (content, images) = self.cache.lock().unwrap().draft(host, id).unwrap_or_default();
-        self.attachments = attachments_from(images);
+        self.attachments = images;
         self.set_composer(content, cx);
     }
 
@@ -4025,10 +4029,10 @@ impl Dirigent {
         }
         let text = self.composer.read(cx).text().trim().to_owned();
         if self.fitting > 0 {
-            self.toast("Still attaching an image", cx);
+            self.toast("Still attaching a file", cx);
             return;
         }
-        if text.is_empty() {
+        if text.is_empty() || self.too_big_with(0, cx) {
             return;
         }
         let images = self.attachments(cx);
@@ -4057,7 +4061,7 @@ impl Dirigent {
                 text: text.clone(),
                 model: self.model.clone(),
                 effort: self.effort.clone(),
-                images: wire_images(&images),
+                images: images.iter().map(Attachment::to_wire).collect(),
                 title: Some(self.config.title.clone()),
                 tools: Some(self.config.switches()),
             };
@@ -4174,7 +4178,7 @@ impl Dirigent {
                 mode,
                 model: self.model.clone(),
                 effort: self.effort.clone(),
-                images: wire_images(images),
+                images: images.iter().map(Attachment::to_wire).collect(),
                 title,
                 tools: Some(self.config.switches()),
             },
@@ -4568,12 +4572,14 @@ impl Dirigent {
     }
 
     fn bubble_draft(&self, text: &str, images: &[String]) -> Option<Draft> {
-        let (body, refs) = view::split_image_refs(text);
-        let ns = if refs.is_empty() { input::image_numbers(body) } else { refs };
+        let (body, refs) = view::split_refs(text);
+        let ns = if refs.images.is_empty() { input::image_numbers(body) } else { refs.images };
         let host = self.open()?.host.as_str();
         let available = ns.into_iter().zip(images).filter(|(_, id)| !self.blobs.unavailable(host, id));
-        let images = available.map(|(n, id)| Some(Attachment { n, blob: self.blobs.get(id)?.clone() })).collect::<Option<_>>()?;
-        Some((body.to_owned(), images))
+        let images = available.map(|(n, id)| Some(Attachment { n, content: Attached::Image(self.blobs.get(id)?.clone()) }));
+        let files = refs.files.into_iter().map(|(n, path)| Attachment { n, content: Attached::SavedFile { path: path.to_owned() } });
+        let attachments = images.chain(files.map(Some)).collect::<Option<_>>()?;
+        Some((body.to_owned(), attachments))
     }
 
     pub fn start_edit(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -4652,7 +4658,7 @@ impl Dirigent {
                 text: text.clone(),
                 model: self.model.clone(),
                 effort: self.effort.clone(),
-                images: wire_images(&images),
+                images: images.iter().map(Attachment::to_wire).collect(),
                 tools: Some(self.config.switches()),
             },
         );
@@ -4908,17 +4914,6 @@ fn merge_reply(after: Option<u64>, sent: Vec<Entry>, mut have: Vec<Entry>, stale
     (snapshot, fresh)
 }
 
-fn wire_images(images: &[Attachment]) -> Vec<ImageAttachment> {
-    images
-        .iter()
-        .map(|a| ImageAttachment {
-            mime_type: a.blob.image.format.mime_type().to_owned(),
-            data: base64::engine::general_purpose::STANDARD.encode(&a.blob.image.bytes),
-            n: Some(a.n),
-        })
-        .collect()
-}
-
 fn rejoin(back: Draft, typed: Draft) -> Draft {
     let ((mut text, mut images), (typed, typed_images)) = (back, typed);
     if typed.trim().is_empty() {
@@ -4927,20 +4922,13 @@ fn rejoin(back: Draft, typed: Draft) -> Draft {
     let shift = typed_images.iter().map(|a| a.n).max().unwrap_or(0);
     images.sort_by_key(|a| std::cmp::Reverse(a.n));
     for a in images.iter_mut().filter(|_| shift > 0) {
-        text = text.replace(&image_token(a.n), &image_token(a.n + shift));
+        let was = a.token();
         a.n += shift;
+        text = text.replace(&was, &a.token());
     }
     images.extend(typed_images);
     images.sort_by_key(|a| a.n);
     (format!("{text}\n\n{typed}"), images)
-}
-
-fn attachments_from(rows: Vec<crate::cache::DraftImage>) -> Vec<Attachment> {
-    rows.into_iter().filter_map(|(n, mime, bytes)| Some(Attachment { n, blob: Blob::from_bytes(&mime, bytes)? })).collect()
-}
-
-fn image_rows(images: &[Attachment]) -> Vec<(u32, &str, &[u8])> {
-    images.iter().map(|a| (a.n, a.blob.image.format.mime_type(), a.blob.image.bytes.as_slice())).collect()
 }
 
 pub fn image_from(mime: &str, bytes: Vec<u8>) -> Option<Arc<gpui::Image>> {
@@ -5301,6 +5289,7 @@ impl Render for Dirigent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dirigent_protocol::AttachedFile;
     use dirigent_protocol::transcript::{Api, Assistant, Stop};
 
     fn entry(seq: u64) -> Entry {
@@ -5313,8 +5302,8 @@ mod tests {
 
     #[test]
     fn a_message_given_back_joins_what_was_typed_since() {
-        let image = |n: u32, byte: u8| Attachment { n, blob: Blob::from_bytes("image/png", vec![byte]).unwrap() };
-        let images = |d: &Draft| d.1.iter().map(|a| (a.n, a.blob.image.bytes[0])).collect::<Vec<_>>();
+        let image = |n: u32, byte: u8| Attachment::new(n, "image/png", vec![byte], None).unwrap();
+        let images = |d: &Draft| d.1.iter().map(|a| (a.n, a.content.bytes()[0])).collect::<Vec<_>>();
         let back = || ("a [image-1] b [image-3]".to_owned(), vec![image(1, 11), image(3, 13)]);
         let d = rejoin(back(), (" \n".into(), vec![]));
         assert_eq!((d.0.as_str(), images(&d)), ("a [image-1] b [image-3]", vec![(1, 11), (3, 13)]));
@@ -5323,6 +5312,9 @@ mod tests {
         let d = rejoin(back(), ("new [image-2] [image-1]".into(), vec![image(1, 1), image(2, 2)]));
         assert_eq!(d.0, "a [image-3] b [image-5]\n\nnew [image-2] [image-1]");
         assert_eq!(images(&d), [(1, 1), (2, 2), (3, 11), (5, 13)]);
+        let file = Attachment::new(1, "", vec![7], Some(AttachedFile::Named("a.pdf".into()))).unwrap();
+        let d = rejoin(("read [file-1]".into(), vec![file]), ("see [image-1]".into(), vec![image(1, 1)]));
+        assert_eq!((d.0.as_str(), images(&d)), ("read [file-2]\n\nsee [image-1]", vec![(1, 1), (2, 7)]));
     }
 
     fn at(seq: u64, id: &str, parent: Option<&str>, body: Body) -> Entry {
