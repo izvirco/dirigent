@@ -141,7 +141,7 @@ on Android alone.
 - **In the background** Android stops the app, and its connections go. It reconnects when it is opened again. So it
   shows no notifications, and Settings has no tab for them.
 - **Not there yet:** attaching images (gpui's Android backend has no file picker, and its clipboard is text),
-  selecting text by touch, emoji on Android 13 and newer (the system's emoji font is in a format gpui can't draw).
+  emoji on Android 13 and newer (the system's emoji font is in a format gpui can't draw).
 
 ## Dirigent Nightly: an app of its own
 

@@ -1,8 +1,9 @@
 use crate::math::Formula;
+use crate::touch::{self, Edge};
 use gpui::{
-    App, Bounds, CursorStyle, ElementId, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseUpEvent, PathBuilder, Pixels, Point, SharedString, StyledText, TextLayout, Window, WrappedLineLayout, point,
-    prelude::*, px, rgba, size,
+    App, Bounds, CursorStyle, ElementId, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, LayoutId, LongPressEvent,
+    MouseButton, MouseDownEvent, MouseUpEvent, PathBuilder, Pixels, Point, SharedString, StyledText, TextLayout, TouchPhase, Window,
+    WrappedLineLayout, canvas, point, prelude::*, px, rgba, size,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -54,8 +55,9 @@ pub type Formulas = Rc<[PlacedFormula]>;
 struct State {
     anchor: Option<Range<Pos>>,
     head: Option<Pos>,
-    dragging: bool,
-    laid: Vec<(Key, TextLayout)>,
+    /// From the text that is dragged to the pointer: a finger holds a handle below its text.
+    drag: Option<Point<Pixels>>,
+    laid: BTreeMap<Key, (TextLayout, Bounds<Pixels>)>,
     texts: BTreeMap<Key, (SharedString, Formulas)>,
     link: Option<SharedString>,
 }
@@ -65,15 +67,19 @@ pub struct Selection(Rc<RefCell<State>>);
 
 impl Selection {
     pub fn forget_laid(&self, doc: Doc) {
-        self.0.borrow_mut().laid.retain(|(key, _)| key.doc != doc);
+        self.0.borrow_mut().laid.retain(|key, _| key.doc != doc);
     }
 
     pub fn is_dragging(&self) -> bool {
-        self.0.borrow().dragging
+        self.0.borrow().drag.is_some()
+    }
+
+    pub fn grip(&self) -> Point<Pixels> {
+        self.0.borrow().drag.unwrap_or_default()
     }
 
     pub fn end_drag(&self) {
-        self.0.borrow_mut().dragging = false;
+        self.0.borrow_mut().drag = None;
     }
 
     pub fn clear(&self) -> bool {
@@ -81,7 +87,7 @@ impl Selection {
         let mut s = self.0.borrow_mut();
         s.anchor = None;
         s.head = None;
-        s.dragging = false;
+        s.drag = None;
         had
     }
 
@@ -107,11 +113,23 @@ impl Selection {
             s.anchor = Some(Pos { key, offset: range.start }..Pos { key, offset: range.end });
         }
         s.head = Some(pos);
-        s.dragging = true;
+        s.drag = Some(Point::default());
+    }
+
+    fn grab(&self, edge: Edge, grip: Point<Pixels>) {
+        let Some(range) = self.range() else { return };
+        let (held, still) = match edge {
+            Edge::Start => (range.start, range.end),
+            Edge::End => (range.end, range.start),
+        };
+        let mut s = self.0.borrow_mut();
+        s.anchor = Some(still..still);
+        s.head = Some(held);
+        s.drag = Some(grip);
     }
 
     pub fn press_first(&self, doc: Doc) -> bool {
-        let first = self.0.borrow().laid.iter().map(|(key, _)| *key).filter(|key| key.doc == doc).min();
+        let first = self.0.borrow().laid.keys().copied().find(|key| key.doc == doc);
         let Some(key) = first else { return false };
         self.press(key, "", 0, 1, false);
         true
@@ -120,18 +138,17 @@ impl Selection {
     pub fn drag_to(&self, p: Point<Pixels>) -> bool {
         let mut s = self.0.borrow_mut();
         let Some(doc) = s.anchor.as_ref().map(|a| a.start.key.doc) else { return false };
-        let mut blocks: Vec<_> = s.laid.iter().filter(|(k, _)| k.doc == doc).collect();
-        blocks.sort_by_key(|(k, _)| *k);
-        let Some((last, _)) = blocks.last() else { return false };
-        let mut head = Pos { key: *last, offset: blocks.last().map(|(_, l)| l.len()).unwrap_or(0) };
-        for (key, layout) in &blocks {
+        let blocks = || s.laid.iter().filter(|(k, _)| k.doc == doc).map(|(k, (layout, _))| (*k, layout));
+        let Some((last, layout)) = blocks().next_back() else { return false };
+        let mut head = Pos { key: last, offset: layout.len() };
+        for (key, layout) in blocks() {
             let b = layout.bounds();
             if p.y < b.top() {
-                head = Pos { key: *key, offset: 0 };
+                head = Pos { key, offset: 0 };
                 break;
             }
             if p.y <= b.bottom() {
-                head = Pos { key: *key, offset: index_at(layout, p) };
+                head = Pos { key, offset: index_at(layout, p) };
                 break;
             }
         }
@@ -148,6 +165,43 @@ impl Selection {
         let a = if key == range.start.key { range.start.offset } else { 0 };
         let b = if key == range.end.key { range.end.offset } else { len };
         (a < b).then_some(a..b)
+    }
+
+    fn rows(&self, key: Key, layout: &TextLayout) -> Vec<Row> {
+        let Some(range) = self.block_range(key, layout.len()) else { return vec![] };
+        let lines = layout.line_layouts();
+        range_rows(lines.iter().map(|l| &**l), layout.bounds().origin, layout.line_height(), range)
+    }
+
+    fn shown(&self, doc: Doc) -> Option<touch::Shown> {
+        let range = self.range().filter(|r| r.start.key.doc == doc)?;
+        let s = self.0.borrow();
+        let blocks = s.laid.range(range.start.key..=range.end.key);
+        let parts = blocks.filter_map(|(key, (layout, view))| touch::bounds(&self.rows(*key, layout), layout.line_height(), *view));
+        let caret = |edge, pos: Pos| {
+            let (layout, view) = s.laid.get(&pos.key)?;
+            let top = edge_of(&self.rows(pos.key, layout), edge).or_else(|| layout.position_for_index(pos.offset))?;
+            touch::caret(top, layout.line_height(), *view)
+        };
+        let (start, end) = (caret(Edge::Start, range.start), caret(Edge::End, range.end));
+        Some(touch::Shown { bounds: parts.reduce(|a, b| a.union(&b)).or(start)?, start, end })
+    }
+
+    /// Goes by where the blocks of `doc` are in this frame: put it after them.
+    pub fn touch_controls(&self, doc: Doc) -> impl IntoElement + use<> {
+        let sel = self.clone();
+        let place = move |_, window: &mut Window, cx: &mut App| {
+            let Some(shown) = sel.shown(doc) else { return };
+            if !sel.is_dragging() {
+                touch::menu(shown, vec![("Copy", Box::new(crate::input::Copy))], window, cx);
+            }
+            let grab = move |edge, grip, window: &mut Window, _: &mut App| {
+                sel.grab(edge, grip);
+                window.refresh();
+            };
+            touch::handles(shown, grab, window, cx);
+        };
+        canvas(place, |_, _, _, _| {}).absolute().size_0()
     }
 
     #[cfg(test)]
@@ -203,6 +257,15 @@ pub fn word_at(text: &str, offset: usize) -> Range<usize> {
         }
     }
     last
+}
+
+/// `at` is a character of the laid out text, or how far the text goes left of the finger. A truncated
+/// one ends in an ellipsis that `text` doesn't have.
+fn word_under(text: &str, at: Result<usize, usize>) -> usize {
+    match at {
+        Ok(at) if text.get(at..).is_some_and(|t| t.starts_with(|c: char| !c.is_whitespace())) => at,
+        Ok(at) | Err(at) => text[..text.floor_char_boundary(at)].trim_end().char_indices().next_back().map_or(0, |(i, _)| i),
+    }
 }
 
 pub struct Keys {
@@ -303,10 +366,11 @@ impl Element for Block {
     ) -> Hitboxes {
         self.text.prepaint(None, id, bounds, &mut (), window, cx);
         let block = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let layout = self.text.layout();
+        self.sel.0.borrow_mut().laid.insert(self.key, (layout.clone(), window.content_mask().bounds));
         if self.links.is_empty() {
             return Hitboxes { block, link_rows: vec![] };
         }
-        let layout = self.text.layout();
         let (origin, lh) = (layout.bounds().origin, layout.line_height());
         let lines = layout.line_layouts();
         let link_rows = self
@@ -371,6 +435,19 @@ impl Element for Block {
             });
         }
         window.on_mouse_event({
+            let (sel, key, plain, hitbox) = (self.sel.clone(), self.key, self.plain.clone(), hitbox.clone());
+            let (links, layout) = (links.clone(), layout.clone());
+            move |ev: &LongPressEvent, phase, window, _| {
+                let p = ev.start_position;
+                if phase.bubble() && ev.phase == TouchPhase::Started && hitbox.is_hovered(window) && link_at(&links, &layout, p).is_none() {
+                    let at = layout.index_for_position(p);
+                    sel.press(key, &plain, word_under(&plain, at), 2, false);
+                    window.prevent_default();
+                    window.refresh();
+                }
+            }
+        });
+        window.on_mouse_event({
             let (sel, key, plain, hitbox, layout) = (self.sel.clone(), self.key, self.plain.clone(), hitbox.clone(), layout.clone());
             move |ev: &MouseDownEvent, phase, window, _| {
                 if phase.bubble() && ev.button == MouseButton::Left && hitbox.is_hovered(window) {
@@ -383,14 +460,9 @@ impl Element for Block {
                 }
             }
         });
-        self.sel.0.borrow_mut().laid.push((self.key, layout.clone()));
 
         let _ = layout.paint_background(window, cx);
-        if let Some(range) = self.sel.block_range(self.key, layout.len()) {
-            let (bounds, lh) = (layout.bounds(), layout.line_height());
-            let lines = layout.line_layouts();
-            paint_selection(&range_rows(lines.iter().map(|l| &**l), bounds.origin, lh, range), lh, window);
-        }
+        paint_selection(&self.sel.rows(self.key, &layout), layout.line_height(), window);
         let _ = layout.paint_foreground(window, cx);
         for formula in self.formulas.iter() {
             paint_formula(formula, &layout, window, cx);
@@ -403,6 +475,13 @@ pub struct Row {
     pub y: Pixels,
     pub x0: Pixels,
     pub x1: Pixels,
+}
+
+pub fn edge_of(rows: &[Row], edge: Edge) -> Option<Point<Pixels>> {
+    match edge {
+        Edge::Start => rows.first().map(|row| point(row.x0, row.y)),
+        Edge::End => rows.last().map(|row| point(row.x1, row.y)),
+    }
 }
 
 pub fn range_rows<'a>(
@@ -558,6 +637,41 @@ mod tests {
         assert_eq!(&t[word_at(t, 13)], "  ");
         assert_eq!(&t[word_at(t, 17)], "end");
         assert_eq!(word_at("", 0), 0..0);
+    }
+
+    #[test]
+    fn a_finger_selects_the_word_under_it_or_before_it() {
+        let t = "  one, wörld  ";
+        assert_eq!(&t[word_at(t, word_under(t, Ok(3)))], "one");
+        assert_eq!(&t[word_at(t, word_under(t, Ok(6)))], ",");
+        assert_eq!(&t[word_at(t, word_under(t, Ok(13)))], "wörld");
+        assert_eq!(&t[word_at(t, word_under(t, Err(t.len())))], "wörld");
+        assert_eq!(word_under(t, Ok(0)), 0);
+        assert_eq!(word_under("", Err(0)), 0);
+        let (wrapped, truncated) = ("one two", "one wör");
+        assert_eq!(&wrapped[word_at(wrapped, word_under(wrapped, Err(4)))], "one");
+        assert_eq!(&truncated[word_at(truncated, word_under(truncated, Err(6)))], "wör");
+        assert_eq!(&truncated[word_at(truncated, word_under(truncated, Err(20)))], "wör");
+    }
+
+    #[test]
+    fn a_handle_moves_one_end_and_may_cross_the_other() {
+        let sel = Selection::default();
+        let construct = |_: &Range<Pos>| {
+            Keys::new(&sel, Doc::Thread, 0).plain("one two three");
+        };
+        let drag = |edge, offset| {
+            sel.grab(edge, Point::default());
+            sel.0.borrow_mut().head = Some(Pos { key: key(0, 0), offset });
+            sel.end_drag();
+            sel.text(construct)
+        };
+        sel.press(key(0, 0), "one two three", 5, 2, false);
+        assert_eq!(drag(Edge::End, 13), "two three");
+        assert_eq!(drag(Edge::Start, 0), "one two three");
+        assert_eq!(drag(Edge::End, 7), "one two");
+        assert_eq!(drag(Edge::Start, 13), " three");
+        assert_eq!(drag(Edge::End, 3), " two");
     }
 
     #[test]
