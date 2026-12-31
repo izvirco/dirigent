@@ -12,11 +12,11 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 rusqlite.workspace = true
-gpui = { git = "https://forge.sebba.dev/sebba/gpui.git", rev = "207395b2a466447616e8d541cb728eddcfa80186", features = [
+gpui = { git = "https://forge.sebba.dev/sebba/gpui.git", rev = "97bebeac3626eb79a133ac74f5151d7190c1b6c2", features = [
   "profiler",
 ] }
 # font-kit: macOS's text system (without it gpui_platform_macos draws no text); the others, Linux's.
-gpui_platform = { git = "https://forge.sebba.dev/sebba/gpui.git", rev = "207395b2a466447616e8d541cb728eddcfa80186", features = [
+gpui_platform = { git = "https://forge.sebba.dev/sebba/gpui.git", rev = "97bebeac3626eb79a133ac74f5151d7190c1b6c2", features = [
   "font-kit",
   "wayland",
   "x11",
@@ -62,7 +62,7 @@ mimalloc = { version = "0.1", default-features = false }
 dirs = "6"
 
 [target.'cfg(target_os = "android")'.dependencies]
-gpui_platform_android = { git = "https://forge.sebba.dev/sebba/gpui.git", rev = "207395b2a466447616e8d541cb728eddcfa80186" }
+gpui_platform_android = { git = "https://forge.sebba.dev/sebba/gpui.git", rev = "97bebeac3626eb79a133ac74f5151d7190c1b6c2" }
 
 [build-dependencies]
 sha2 = "0.11"

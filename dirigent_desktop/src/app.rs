@@ -588,7 +588,7 @@ pub struct Dirigent {
     pub(crate) attachments: Vec<Attachment>,
     pub(crate) uploads: HashMap<uuid::Uuid, Upload>,
     pub(crate) held_send: Option<HeldSend>,
-    fitting: usize,
+    attaching: Vec<ComposerAt>,
     room: Pixels,
     pub viewer: Option<Entity<Viewer>>,
     pub screen_preview: bool,
@@ -668,12 +668,12 @@ impl Dirigent {
         })
         .detach();
 
-        let composer = cx.new(|cx| TextInput::new(cx, "IMANU x Flux Pavilion - Kintsugi (feat. Tasha Baxter)", false).taking_images());
+        let composer = cx.new(|cx| TextInput::new(cx, "IMANU x Flux Pavilion - Kintsugi (feat. Tasha Baxter)", false).taking_files());
         let path_input = cx.new(|cx| TextInput::new(cx, "~/path/to/project", true));
         cx.subscribe_in(&composer, window, |this, _, s: &Submitted, window, cx| this.send(*s == Submitted::ShiftEnter, window, cx))
             .detach();
         cx.subscribe(&composer, |this, _, p: &ImagePasted, cx| this.attach(p.0.clone(), cx)).detach();
-        cx.subscribe(&composer, |this, _, _: &input::PickImages, cx| this.pick_files(cx)).detach();
+        cx.subscribe(&composer, |this, _, _: &input::PickFiles, cx| this.pick_files(cx)).detach();
         cx.subscribe(&composer, |this, _, _: &input::UserEdited, cx| {
             this.held_send = None;
             this.save_draft(cx);
@@ -794,7 +794,7 @@ impl Dirigent {
             attachments: vec![],
             uploads: HashMap::new(),
             held_send: None,
-            fitting: 0,
+            attaching: vec![],
             room: px(0.),
             thread_to_come: None,
             prepared: None,
@@ -3798,7 +3798,7 @@ impl Dirigent {
         at: ComposerAt,
         cx: &mut Context<Self>,
     ) {
-        self.fitting += 1;
+        self.attaching.push(at.clone());
         cx.spawn(async move |this, cx| {
             for source in sources {
                 let content = cx.background_spawn(async move { read(source) }).await;
@@ -3808,17 +3808,23 @@ impl Dirigent {
                 })
                 .ok();
             }
-            this.update(cx, |this, _| this.fitting -= 1).ok();
+            this.update(cx, |this, _| this.done_attaching(&at)).ok();
         })
         .detach();
     }
 
-    fn insert_attachment(&mut self, content: Content, at: &ComposerAt, cx: &mut Context<Self>) {
-        if self.composer_at() != *at {
-            return;
+    fn done_attaching(&mut self, at: &ComposerAt) {
+        if let Some(i) = self.attaching.iter().position(|a| a == at) {
+            self.attaching.swap_remove(i);
         }
+    }
+
+    fn insert_attachment(&mut self, content: Content, at: &ComposerAt, cx: &mut Context<Self>) {
         let n = self.attachments.iter().map(|a| a.n).max().unwrap_or(0) + 1;
         let attachment = Attachment::new(n, content, None);
+        if self.composer_at() != *at {
+            return self.toast(format!("{} is not attached: you left its message before it was ready", attachment.name()), cx);
+        }
         let token = attachment.token();
         if attachment.is_file() {
             self.tell_if_files_are_refused(cx);
@@ -3839,18 +3845,21 @@ impl Dirigent {
         if let Pane::Draft { id, .. } = &self.pane {
             let _ = self.cache.lock().unwrap().set(PICKING_IN_DRAFT_KEY, id);
         }
-        // Android copies the images after its picker has closed: a message sent then would go without them.
+        // Android copies the files after its picker has closed: a message sent then would go without them.
         self.attach_picked(picked, theme::TOUCH, cx);
     }
 
     fn attach_picked(&mut self, picked: oneshot::Receiver<anyhow::Result<Option<Vec<PathBuf>>>>, holds_send: bool, cx: &mut Context<Self>) {
         let at = self.composer_at();
-        let held = usize::from(holds_send);
-        self.fitting += held;
+        if holds_send {
+            self.attaching.push(at.clone());
+        }
         cx.spawn(async move |this, cx| {
             let picked = picked.await;
             this.update(cx, |this, cx| {
-                this.fitting -= held;
+                if holds_send {
+                    this.done_attaching(&at);
+                }
                 let Ok(picked) = picked else { return };
                 let _ = this.cache.lock().unwrap().remove(PICKING_IN_DRAFT_KEY);
                 match picked {
@@ -3869,7 +3878,7 @@ impl Dirigent {
         .detach();
     }
 
-    /// Android may end the app while the image picker is in front of it, and starts it again
+    /// Android may end the app while the file picker is in front of it, and starts it again
     /// for what the user picked.
     #[cfg(target_os = "android")]
     fn resume_pick(&mut self, cx: &mut Context<Self>) {
@@ -4045,7 +4054,7 @@ impl Dirigent {
             self.close_menu(cx);
         }
         let text = self.composer.read(cx).text().trim().to_owned();
-        if self.fitting > 0 {
+        if self.attaching.contains(&self.composer_at()) {
             self.toast("Still attaching a file", cx);
             return;
         }

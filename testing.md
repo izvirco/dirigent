@@ -66,12 +66,12 @@ needs `/dev/kvm`.
 - The forge sign-in: a stand-in forge on this machine, and `DIRIGENT_FORGE_URL=http://10.0.2.2.nip.io:<port>` in that
   property. It needs a name: a lookup fails at once without a network, and an address only hangs. Stay in the browser
   for more than 5 s, which is when Android takes the app's network.
-- **Images to pick**: `adb push` them to `/sdcard/Pictures`, then for each
+- **Files to pick**: `adb push` them to `/sdcard/Download`. Images go to `/sdcard/Pictures`, then for each
   `adb shell content call --uri content://media --method scan_file --arg <its path>`. The emulator reads a HEIC with 8
   bits a channel only, and a photo's size only in tiles (`heif-enc --cut-tiles 512`).
 - **An image on the clipboard**: a page in Chrome that calls `navigator.clipboard.write` on a tap, served from this
   machine through `adb reverse` (it has to be `localhost`). Then `adb shell input keycombination 113 50` (ctrl+v).
-- **Android ending the app behind the image picker**: with the picker open go home (`input keyevent 3`), `adb root` and
+- **Android ending the app behind the file picker**: with the picker open go home (`input keyevent 3`), `adb root` and
   `kill -9` the app, and come back through the recent apps (`input keyevent 187`).
 - **Two fingers**: `adb shell input` has one. After `adb root`, `sendevent /dev/input/event2` takes both, a slot each
   (`ABS_MT_SLOT`, `ABS_MT_TRACKING_ID`, `ABS_MT_POSITION_X` and `_Y`, 0 to 32767 across the screen).
