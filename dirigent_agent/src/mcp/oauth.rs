@@ -794,7 +794,7 @@ async fn requested(stream: &mut TcpStream) -> Option<Url> {
 
 async fn respond(stream: &mut TcpStream, status: &str, text: &str) {
     let body = format!(
-        "<!doctype html><meta charset=utf-8><title>Dirigent</title>\
+        "<!doctype html><meta charset=utf-8><meta name=color-scheme content=dark><title>Dirigent</title>\
          <body style=\"font:16px system-ui;display:grid;place-items:center;height:90vh\"><p>{text}</p>"
     );
     let head = format!(

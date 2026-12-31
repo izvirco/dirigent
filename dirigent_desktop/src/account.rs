@@ -2,7 +2,7 @@ use crate::app::Dirigent;
 use crate::settings::{self, saved_to, section};
 use crate::theme::{self, text, u};
 use dirigent_service::forge::{self, BrowserLogin, Status};
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, div, prelude::*, rgba};
+use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, rgba};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tracing::info;
@@ -45,10 +45,14 @@ impl Dirigent {
         cx.open_url(&url);
         let cancel = Arc::new(AtomicBool::new(false));
         self.forge.signing_in = Some(cancel.clone());
+        let cancelled = cancel.clone();
         crate::leaderboard::http(
             cx,
             move || login.finish(&cancel),
-            |this, signed_in, cx| {
+            move |this, signed_in, cx| {
+                if cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
                 this.forge.signing_in = None;
                 match signed_in {
                     Ok(Some(account)) => {
@@ -115,96 +119,58 @@ pub fn render(this: &Dirigent, cx: &mut Context<Dirigent>) -> Vec<Div> {
 }
 
 fn board_row(this: &Dirigent, cx: &mut Context<Dirigent>) -> Option<Div> {
-    let t = theme::t();
     let player = this.leaderboard.active(&this.forge.status)?;
     let leave = settings::text_button("board-leave", "Leave and delete my usage")
-        .text_color(rgba(t.error))
+        .flex_shrink_0()
+        .text_color(rgba(theme::t().error))
         .on_click(cx.listener(|this, _, _, cx| this.leave_board(cx)));
     Some(
-        line(NO_DOT)
-            .h(u(38.))
-            .pr_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_shrink_0().font_weight(FontWeight::MEDIUM).child("Leaderboard"))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(text::sm())
-                            .text_color(rgba(t.fg_2))
-                            .child(SharedString::from(format!("on the board as {}", player.name))),
-                    ),
-            )
+        entry(NO_DOT, "Leaderboard", format!("on the board as {}", player.name))
+            .when(theme::compact(), |d| d.h_auto().flex_wrap().justify_end().gap_y_2())
             .child(leave),
     )
 }
 
 fn row(this: &Dirigent, cx: &mut Context<Dirigent>) -> Div {
     let t = theme::t();
-    let url = forge::forge().url.clone();
-    let host = url.split_once("://").map_or(url.as_str(), |(_, h)| h).to_owned();
-    let dot = match &this.forge.status {
-        Status::SignedIn(_) => t.done,
-        Status::Ended(_) => t.error,
-        Status::SignedOut => theme::alpha(t.fg_2, 0x60),
-    };
-    let quiet = |text: String| div().text_size(text::sm()).text_color(rgba(t.fg_1)).child(text);
-    let mut right: Vec<AnyElement> = vec![];
-    match (&this.forge.status, this.forge.signing_in.is_some()) {
-        (_, true) => {
-            right.push(quiet("Waiting for your browser…".into()).into_any_element());
-            right.push(
-                settings::text_button("forge-cancel", "Cancel")
-                    .on_click(cx.listener(|this, _, _, cx| this.forge_cancel_sign_in(cx)))
-                    .into_any_element(),
-            );
-        }
-        (Status::SignedIn(a), _) => {
-            let picture = this.leaderboard.avatars.get(&a.picture).cloned().flatten();
-            right.push(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(crate::usage::avatar(picture, &a.username, t.accent_ink, 18.))
-                    .child(quiet(a.username.clone()).text_color(rgba(t.fg)))
-                    .into_any_element(),
-            );
-            right.push(
-                settings::text_button("forge-sign-out", "Sign out")
-                    .on_click(cx.listener(|this, _, _, cx| this.forge_sign_out(cx)))
-                    .into_any_element(),
-            );
-        }
-        (Status::SignedOut | Status::Ended(_), _) => right.push(
-            settings::text_button("forge-sign-in", "Sign in")
-                .on_click(cx.listener(|this, _, _, cx| this.forge_sign_in(cx)))
-                .into_any_element(),
-        ),
+    let url = &forge::forge().url;
+    let host = url.split_once("://").map_or(url.as_str(), |(_, h)| h);
+    if this.forge.signing_in.is_some() {
+        let cancel = settings::text_button("forge-cancel", "Cancel")
+            .flex_shrink_0()
+            .on_click(cx.listener(|this, _, _, cx| this.forge_cancel_sign_in(cx)));
+        return entry(theme::alpha(t.fg_2, 0x60), NAME, "Signing in…").child(cancel);
     }
+    let Status::SignedIn(a) = &this.forge.status else {
+        let dot = if this.forge.status == Status::SignedOut { theme::alpha(t.fg_2, 0x60) } else { t.error };
+        let sign_in = settings::text_button("forge-sign-in", "Sign in")
+            .flex_shrink_0()
+            .on_click(cx.listener(|this, _, _, cx| this.forge_sign_in(cx)));
+        return entry(dot, NAME, host).child(sign_in);
+    };
+    let sign_out =
+        settings::text_button("forge-sign-out", "Sign out").flex_shrink_0().on_click(cx.listener(|this, _, _, cx| this.forge_sign_out(cx)));
+    if theme::compact() {
+        return entry(t.done, NAME, a.username.clone()).child(sign_out);
+    }
+    let picture = this.leaderboard.avatars.get(&a.picture).cloned().flatten();
+    let who = div()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(crate::usage::avatar(picture, &a.username, t.accent_ink, 18.))
+        .child(div().min_w_0().truncate().text_size(text::sm()).text_color(rgba(t.fg)).child(a.username.clone()));
+    entry(t.done, NAME, host).child(who).child(sign_out)
+}
+
+fn entry(dot: u32, name: &'static str, detail: impl Into<SharedString>) -> Div {
     line(dot)
         .h(u(38.))
         .pr_2()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(div().flex_shrink_0().font_weight(FontWeight::MEDIUM).child(NAME))
-                .child(div().min_w_0().truncate().text_size(text::sm()).text_color(rgba(t.fg_2)).child(SharedString::from(host))),
-        )
-        .child(div().flex().flex_row().items_center().gap_3().flex_shrink_0().children(right))
+        .child(div().flex_shrink_0().font_weight(FontWeight::MEDIUM).child(name))
+        .child(div().flex_1().min_w_0().truncate().text_size(text::sm()).text_color(rgba(theme::t().fg_2)).child(detail.into()))
 }
 
 fn line(dot: u32) -> Div {

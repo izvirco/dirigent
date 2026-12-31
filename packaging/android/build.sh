@@ -18,8 +18,8 @@ android_jar=$(ls "$ANDROID_HOME"/platforms/*/android.jar | sort -V | tail -1)
 
 version=${DIRIGENT_BUILD_VERSION:-$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)}
 case $version in
-  *-nightly.*) package=dev.sebba.dirigent.nightly name="Dirigent Nightly" icon=dirigent_nightly.png ;;
-  *) package=dev.sebba.dirigent name=Dirigent icon=dirigent.png ;;
+  *-nightly.*) package=dev.sebba.dirigent.nightly name="Dirigent Nightly" scheme=dirigent-nightly icon=dirigent_nightly.png ;;
+  *) package=dev.sebba.dirigent name=Dirigent scheme=dirigent icon=dirigent.png ;;
 esac
 
 cargo build --release -p dirigent_android --target "$triple"
@@ -35,6 +35,7 @@ mkdir -p "$out" "$work/res/values" "$work/res/xml" "$work/res/mipmap-xxxhdpi" "$
 cat > "$work/res/values/values.xml" <<XML
 <resources>
   <string name="name">$name</string>
+  <string name="scheme">$scheme</string>
   <style name="App" parent="@android:style/Theme.Material.NoActionBar">
     <item name="android:windowBackground">@android:color/black</item>
     <item name="android:statusBarColor">@android:color/transparent</item>

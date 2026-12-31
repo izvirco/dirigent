@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, bail};
 use dirigent_auth::{CALLBACK_PATH, Device, Forge, Tokens};
+use dirigent_protocol::release;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
@@ -222,6 +223,10 @@ pub fn login_device(show: impl FnOnce(&Device)) -> Result<Account> {
 
 const BROWSER_FOR: Duration = Duration::from_secs(600);
 
+const SIGN_IN_CODE_TTL: Duration = Duration::from_secs(60);
+
+const EXCHANGE_RETRY: Duration = Duration::from_millis(500);
+
 /// A browser sign-in (the code flow with PKCE): `start` gives the forge's sign-in page to
 /// open, which sends the browser back to a loopback port with a code; `finish` waits for it
 /// (blocking).
@@ -246,19 +251,48 @@ impl BrowserLogin {
     /// Wait for the browser and sign in with what it brings. `None` if `cancel` was set or
     /// nobody came back in time.
     pub fn finish(self, cancel: &AtomicBool) -> Result<Option<Account>> {
-        let Some((query, mut stream)) = wait_for_browser(&self.listener, &self.state, cancel)? else { return Ok(None) };
-        let signed_in = match (query.get("code"), query.get("error")) {
-            (Some(code), _) => forge().exchange_code(code, &self.verifier, &self.redirect).map_err(anyhow::Error::from).and_then(finish),
-            (None, Some(e)) if e == "access_denied" => Err(anyhow::anyhow!("the sign-in was turned down")),
-            (None, error) => Err(anyhow::anyhow!("the forge said {}", error.map_or("nothing", String::as_str))),
-        };
-        let page = match &signed_in {
-            Ok(a) => format!("Signed in to the forge as {}. Back to Dirigent!", html(&a.username)),
-            Err(e) => format!("Couldn't sign in: {}", html(&format!("{e:#}"))),
-        };
-        let _ = respond(&mut stream, "200 OK", &page);
-        signed_in.map(Some)
+        let Some(code) = self.code(cancel)? else { return Ok(None) };
+        let tokens = exchange(cancel, || forge().exchange_code(&code, &self.verifier, &self.redirect))?;
+        tokens.map(finish).transpose()
     }
+
+    fn code(&self, cancel: &AtomicBool) -> Result<Option<String>> {
+        let Some((mut query, mut stream)) = wait_for_browser(&self.listener, &self.state, cancel)? else { return Ok(None) };
+        // Before the code is exchanged: Android 15 and up cut an app's network about 5 s after the
+        // browser is in front of it.
+        let _ = respond(&mut stream, "200 OK", &back_to_app());
+        match (query.remove("code"), query.remove("error")) {
+            (Some(code), _) => Ok(Some(code)),
+            (None, Some(e)) if e == "access_denied" => bail!("the sign-in was turned down"),
+            (None, error) => bail!("the forge said {}", error.as_deref().unwrap_or("nothing")),
+        }
+    }
+}
+
+fn exchange(cancel: &AtomicBool, ask: impl Fn() -> Result<Tokens, dirigent_auth::Error>) -> Result<Option<Tokens>> {
+    let deadline = Instant::now() + SIGN_IN_CODE_TTL;
+    while !cancel.load(Ordering::Relaxed) {
+        match ask() {
+            _ if cancel.load(Ordering::Relaxed) => break,
+            // Android gives an app its network back only a moment after it is in front again.
+            Err(dirigent_auth::Error::Http(e)) if Instant::now() < deadline => {
+                warn!("forge sign-in: {e:#}");
+                std::thread::sleep(EXCHANGE_RETRY);
+            }
+            answer => return Ok(Some(answer?)),
+        }
+    }
+    Ok(None)
+}
+
+fn back_to_app() -> String {
+    if !cfg!(target_os = "android") {
+        return "Back to Dirigent! This page can be closed.".into();
+    }
+    let app = format!("{}://signed-in", release::app());
+    // Chrome may not open an app from a script without a tap, hence the link:
+    // https://developer.chrome.com/docs/android/intents
+    format!("<a href=\"{app}\">Back to {}</a><script>location.replace(\"{app}\")</script>", release::title())
 }
 
 fn wait_for_browser(listener: &TcpListener, state: &str, cancel: &AtomicBool) -> Result<Option<(HashMap<String, String>, TcpStream)>> {
@@ -305,13 +339,9 @@ fn parse_query(target: &str) -> HashMap<String, String> {
     form_urlencoded::parse(query.as_bytes()).into_owned().collect()
 }
 
-fn html(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
-
 fn respond(stream: &mut TcpStream, status: &str, text: &str) -> std::io::Result<()> {
     let body = format!(
-        "<!doctype html><meta charset=utf-8><title>Dirigent</title>\
+        "<!doctype html><meta charset=utf-8><meta name=color-scheme content=dark><meta name=viewport content=\"width=device-width\"><title>Dirigent</title>\
          <body style=\"font:16px system-ui;display:grid;place-items:center;height:90vh\"><p>{text}</p>"
     );
     write!(
@@ -435,6 +465,49 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn the_browser_has_its_answer_before_the_code_is_used() {
+        let (login, _) = BrowserLogin::start().unwrap();
+        let address = login.listener.local_addr().unwrap();
+        let request = format!("GET {CALLBACK_PATH}?code=c1&state={} HTTP/1.1\r\n\r\n", login.state);
+        let browser = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream.write_all(request.as_bytes()).unwrap();
+            let mut page = String::new();
+            stream.read_to_string(&mut page).unwrap();
+            page
+        });
+        assert_eq!(login.code(&AtomicBool::new(false)).unwrap().as_deref(), Some("c1"));
+        let page = browser.join().unwrap();
+        assert!(page.starts_with("HTTP/1.1 200 OK") && page.contains("Back to Dirigent"), "{page}");
+    }
+
+    #[test]
+    fn a_code_waits_for_the_network_but_not_after_a_refusal_or_a_cancel() {
+        let asked = std::cell::Cell::new(0);
+        let count = || asked.replace(asked.get() + 1);
+        let offline_first = || match count() {
+            0 => Err(dirigent_auth::Error::Http(anyhow::anyhow!("no network"))),
+            _ => Ok(tokens("t1")),
+        };
+        let got = exchange(&AtomicBool::new(false), offline_first).unwrap().unwrap();
+        assert_eq!((got.access_token.as_str(), asked.get()), ("t1", 2));
+
+        let refused = || {
+            count();
+            Err(dirigent_auth::Error::OAuth { error: "invalid_grant".into(), description: String::new() })
+        };
+        assert!(exchange(&AtomicBool::new(false), refused).is_err());
+        assert_eq!(asked.get(), 3);
+
+        let cancel = AtomicBool::new(false);
+        let cancelled_meanwhile = || {
+            cancel.store(true, Ordering::Relaxed);
+            Ok(tokens("t2"))
+        };
+        assert!(exchange(&cancel, cancelled_meanwhile).unwrap().is_none());
     }
 
     #[test]

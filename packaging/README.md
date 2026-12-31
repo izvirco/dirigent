@@ -139,7 +139,10 @@ on Android alone.
 - **Data** is the app's own (`/data/user/0/dev.sebba.dirigent/files/`), left out of Android's backups and of its copy to a
   new phone, as it has the hosts' API keys. Uninstalling removes it.
 - **In the background** Android stops the app, and its connections go. It reconnects when it is opened again. So it
-  shows no notifications, and Settings has no tab for them.
+  shows no notifications, and Settings has no tab for them. From Android 15 on it has no network 5 s after another
+  app is in front, the browser in a sign-in too. So the forge sign-in's last page, which the app serves, opens
+  `dirigent://` to bring the app back, and the app tries the code until it has the network again, for about a minute
+  (`dirigent_service/src/forge.rs`).
 - **Not there yet:** emoji on Android 13 and newer (the system's emoji font is in a format gpui can't draw).
 
 ## Dirigent Nightly: an app of its own
@@ -165,6 +168,7 @@ above holds for it with these names in the place of the stable ones:
 | window class and title   | `dirigent`, Dirigent                            | `dirigent-nightly`, Dirigent Nightly           |
 | install (Windows)        | `…\Programs\Dirigent`, its own `AppId`          | `…\Programs\Dirigent Nightly`, its own `AppId` |
 | Android package          | `dev.sebba.dirigent`                            | `dev.sebba.dirigent.nightly`                   |
+| Android link             | `dirigent://`                                   | `dirigent-nightly://`                          |
 | folder right-click entry | Open in Dirigent                                | Open in Dirigent Nightly                       |
 | icon                     | `dirigent.png` / `.ico`                         | `dirigent_nightly.png` / `.ico`                |
 
