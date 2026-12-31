@@ -28,7 +28,7 @@ pub use dirigent_agent::config::declared;
 use dirigent_agent::proxy::Proxy;
 use dirigent_agent::session::{Prompt, Session, Thread};
 use dirigent_agent::{Agent, Out};
-use dirigent_protocol::transcript::{Assistant, Body, Entry, Event, Notice};
+use dirigent_protocol::transcript::{Assistant, Body, Entry, Event, Notice, Stop};
 use dirigent_protocol::{
     ClientMessage, FirstPrompt, HostInfo, ImageSizes, ModelInfo, Notify, PromptMode, Report, ServerMessage, Settled, Setup, ThreadSummary,
     TitleGen, Vcs,
@@ -653,6 +653,7 @@ impl Service {
             }
             ClientMessage::Abort { id, thread_id } => {
                 info!(thread = %thread_id, "abort");
+                self.storage.lock().unwrap().set_archive_when_done(&thread_id, false)?;
                 match self.agent.session(&thread_id).filter(|session| session.busy()) {
                     Some(session) => {
                         session.abort();
@@ -688,13 +689,13 @@ impl Service {
             ClientMessage::ArchiveThread { id, thread_id, archived } => {
                 {
                     let storage = self.storage.lock().unwrap();
-                    let family = if archived { storage.family(&thread_id)? } else { vec![] };
-                    let busy = family.iter().any(|t| self.live.running_since(t).is_some() || self.live.jobs(t).waited_on > 0);
-                    anyhow::ensure!(!busy, "the thread or one of its sub-agents is still working; archive it once they are done");
-                    storage.set_archived(&thread_id, archived, now())?;
-                    for t in family.iter().filter(|t| self.live.jobs(t).left_running > 0) {
-                        info!(thread = %t, "archived: stopping the jobs it left running");
-                        self.unload(t);
+                    if archived {
+                        let family = storage.family(&thread_id)?;
+                        let busy = self.live.any_working(&family);
+                        anyhow::ensure!(!busy, "the thread or one of its sub-agents is still working; archive it once they are done");
+                        self.archive(&storage, &thread_id, &family)?;
+                    } else {
+                        storage.set_archived(&thread_id, false, now())?;
                     }
                 }
                 self.push_threads();
@@ -807,7 +808,11 @@ impl Service {
         self.takes_messages(thread_id)?;
         let idle = self.live.running_since(thread_id).is_none();
         let new_turn = idle || mode == PromptMode::Prompt;
-        let unarchived = self.storage.lock().unwrap().unarchive(thread_id)?;
+        let unarchived = {
+            let storage = self.storage.lock().unwrap();
+            storage.set_archive_when_done(thread_id, false)?;
+            storage.unarchive(thread_id)?
+        };
         let before = self.storage.lock().unwrap().thread_model(thread_id)?;
         if new_turn {
             {
@@ -985,14 +990,65 @@ impl Service {
         let ws = self.storage.lock().unwrap().thread_workspace(thread_id)?.ok_or_else(|| anyhow!("the thread has no workspace"))?;
         let repo = self.storage.lock().unwrap().thread_project_path_incl_deleted(thread_id)?.ok_or_else(|| anyhow!("no such thread"))?;
         if !detach {
-            match vcs::detect(Path::new(&repo)) {
-                Some(vcs) => vcs::remove_workspace(vcs, Path::new(&repo), Path::new(&ws), thread_id)?,
-                None if Path::new(&ws).exists() => std::fs::remove_dir_all(&ws)?,
-                None => {}
-            }
+            delete_workspace(&repo, &ws, thread_id)?;
         }
-        self.relocate(thread_id, &repo, None, &format!("Working directory is now {repo} again; use paths under it from now on."))?;
+        self.leave_workspace(thread_id, &repo)?;
         info!(thread = %thread_id, path = %ws, detach, "workspace removed");
+        Ok(())
+    }
+
+    fn leave_workspace(&self, thread_id: &str, repo: &str) -> Result<()> {
+        self.relocate(thread_id, repo, None, &format!("Working directory is now {repo} again; use paths under it from now on."))
+    }
+
+    fn archive(&self, storage: &Storage, thread_id: &str, family: &[String]) -> Result<()> {
+        storage.set_archived(thread_id, true, now())?;
+        for t in family.iter().filter(|t| self.live.jobs(t).left_running > 0) {
+            info!(thread = %t, "archived: stopping the jobs it left running");
+            self.unload(t);
+        }
+        Ok(())
+    }
+
+    fn archive_if_it_asked_to(self: &Arc<Self>, thread_id: &str) -> Result<()> {
+        let (workspace, repo, family) = {
+            let storage = self.storage.lock().unwrap();
+            if !storage.archive_when_done(thread_id)? {
+                return Ok(());
+            }
+            let failed_or_stopped = storage.last_answer(thread_id)?.is_none_or(|answer| answer.stop != Stop::End);
+            if failed_or_stopped {
+                return storage.set_archive_when_done(thread_id, false);
+            }
+            let family = storage.family(thread_id)?;
+            let mut asks = false;
+            for t in &family {
+                asks |= storage.thread(t)?.is_some_and(|t| !t.asks.is_empty());
+            }
+            let started_again = self.agent.session(thread_id).is_some_and(|session| session.running());
+            let awaits_remote = storage.awaited_remote_children()?.iter().any(|child| family.contains(&child.parent_id));
+            if asks || started_again || awaits_remote || self.live.any_working(&family) {
+                return Ok(());
+            }
+            storage.set_archive_when_done(thread_id, false)?;
+            self.archive(&storage, thread_id, &family)?;
+            info!(thread = %thread_id, "archived itself");
+            (storage.thread_workspace(thread_id)?, storage.thread_project_path_incl_deleted(thread_id)?, family)
+        };
+        let Some((workspace, repo)) = workspace.zip(repo) else { return Ok(()) };
+        let a_fork_works_there = self.refresh_listing()?.threads().any(|t| t.cwd == workspace && !t.archived && !family.contains(&t.id));
+        if a_fork_works_there {
+            return Ok(());
+        }
+        self.leave_workspace(thread_id, &repo)?;
+        let (this, id) = (self.clone(), thread_id.to_owned());
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = delete_workspace(&repo, &workspace, &id) {
+                error!(thread = %id, "delete the workspace of a thread that archived itself: {e:#}");
+                let event = Event::Warning { message: format!("its workspace was not deleted: {e:#}") };
+                this.push(ServerMessage::Event { thread_id: id, event });
+            }
+        });
         Ok(())
     }
 
@@ -1080,6 +1136,9 @@ impl Service {
             && let Err(e) = self.storage.lock().unwrap().set_last_run(thread_id, ms)
         {
             error!(thread = %thread_id, "set last run: {e:#}");
+        }
+        if let Err(e) = self.archive_if_it_asked_to(thread_id) {
+            error!(thread = %thread_id, "archive a thread that asked for it: {e:#}");
         }
         if let Some(parent) = parent {
             let (this, id) = (self.clone(), thread_id.to_owned());
@@ -1197,6 +1256,16 @@ impl dirigent_agent::Host for AgentHost {
     fn tools(&self, thread_id: &str) -> Vec<Arc<dyn dirigent_agent::tool::Tool>> {
         vec![Arc::new(dirigent::Dirigent::new(self.0.clone(), thread_id))]
     }
+}
+
+fn delete_workspace(repo: &str, workspace: &str, thread_id: &str) -> Result<()> {
+    let (repo, workspace) = (Path::new(repo), Path::new(workspace));
+    match vcs::detect(repo) {
+        Some(vcs) => vcs::remove_workspace(vcs, repo, workspace, thread_id)?,
+        None if workspace.exists() => std::fs::remove_dir_all(workspace)?,
+        None => {}
+    }
+    Ok(())
 }
 
 fn child_notice(thread_id: &str, host: Option<&str>, settled: &Settled, report: Report) -> Notice {
