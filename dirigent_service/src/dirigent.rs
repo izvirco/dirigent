@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use dirigent_agent::tool::{Call, Tool, ToolOutput, ToolSpec};
 use dirigent_protocol::transcript::{Body, Entry, Stop, branch, text_of};
 use dirigent_protocol::{
-    ClientMessage, FirstPrompt, HostInfo, Notify, Project, PromptMode, Report, SearchHit, ServerMessage, ThreadSummary, Vcs,
+    ClientMessage, FirstPrompt, HostInfo, ModelInfo, Notify, Project, PromptMode, Report, SearchHit, ServerMessage, ThreadSummary, Vcs,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -84,15 +84,16 @@ impl Tool for Dirigent {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["spawn", "new", "send", "read", "status", "list", "search", "projects", "add_project", "archive", "snooze", "pin", "abort", "open"],
+                            "enum": ["spawn", "new", "send", "read", "status", "list", "search", "projects", "models", "add_project", "archive", "snooze", "pin", "abort", "open"],
                             "description": "spawn: a sub-agent called `name` for `task`, here or on another `host`. \
                                 new: a top-level thread for the user (not a sub-agent) called `name` for `task`, in any project on any host. \
                                 send: message `thread_id` with `text`. \
                                 read: a thread's final reply (`full`: the whole conversation). \
-                                status: your sub-agents, or one `thread_id`. \
+                                status: you (your model and effort) and your sub-agents, or one `thread_id`. \
                                 list: the latest top-level threads on every host. \
                                 search: threads on every host whose name or messages contain `query`. \
                                 projects: every host's projects. \
+                                models: every host's models, with the reasoning efforts each takes, if any. \
                                 add_project: make the directory a project in dirigent. \
                                 archive / snooze / pin / abort / open (in the user's desktop): act on `thread_id`. \
                                 archive without `thread_id`: your own thread, once you are done, and its workspace is deleted. Only \
@@ -113,8 +114,8 @@ impl Tool for Dirigent {
                             "description": "When the result reaches you: \"asap\" (default) after your current tool calls, \"when_idle\" once your turn has ended.",
                         },
                         "text": string("send: the message."),
-                        "model": string("spawn / new: a model's id; default: your own model."),
-                        "effort": string("spawn / new: reasoning effort; default: your own."),
+                        "model": string("spawn / new: a model's id, from `models`; default: your own model."),
+                        "effort": string("spawn / new: a reasoning effort the model takes, from `models`; default: your own, or the model's default if it doesn't take yours."),
                         "workspace": boolean("spawn / new: give it its own git worktree / jj workspace (from `base`, default HEAD) instead of your directory (spawn) or the project's (new). Use it when it edits files while others work in the same checkout. On by default for a spawn on another host in a repo."),
                         "base": { "type": "string" },
                         "query": { "type": "string" },
@@ -205,22 +206,28 @@ impl Tool for Dirigent {
                         lines.push(d.remote_kid(&kid).await);
                     }
                     let kids = if lines.is_empty() { "No sub-agents.".to_owned() } else { format!("Sub-agents:\n{}", lines.join("\n")) };
-                    format!("You are thread {}.\n{kids}", self.thread_id)
+                    let me = d.me().await?;
+                    format!("You:\n{}\n{kids}", d.found(&local, me, None).await.describe())
                 }
             },
             "list" => listing(d.list(p.limit.unwrap_or(20) as usize).await?, "No threads."),
             "search" => listing(d.search(&need(&p.query, "query")?, p.limit.unwrap_or(10) as usize).await?, "No thread matches."),
-            "projects" => {
+            what @ ("projects" | "models") => {
+                let origin = |p: &Project| p.origin.as_ref().map(|o| format!(" ({o})")).unwrap_or_default();
+                let project = |p: Project| format!("  - {}{} id={}", p.path, origin(&p), p.id);
+                let efforts =
+                    |m: &ModelInfo| if m.efforts.is_empty() { String::new() } else { format!(" efforts={}", m.efforts.join(",")) };
+                let model = |m: ModelInfo| format!("  - {}{}", m.id, efforts(&m));
                 let mut lines = vec![];
                 for host in d.hosts().await {
-                    lines.push(match d.projects(&host).await {
+                    let listed: Result<Vec<String>> = match what {
+                        "models" => d.models(&host).await.map(|models| models.into_iter().map(model).collect()),
+                        _ => d.projects(&host).await.map(|projects| projects.into_iter().map(project).collect()),
+                    };
+                    lines.push(match listed {
                         Err(e) => format!("{}: not reached ({e:#})", host.name),
-                        Ok(projects) if projects.is_empty() => format!("{}:\n  (no projects)", host.name),
-                        Ok(projects) => {
-                            let origin = |p: &Project| p.origin.as_ref().map(|o| format!(" ({o})")).unwrap_or_default();
-                            let lines: Vec<String> = projects.iter().map(|p| format!("  - {}{} id={}", p.path, origin(p), p.id)).collect();
-                            format!("{}:\n{}", host.name, lines.join("\n"))
-                        }
+                        Ok(listed) if listed.is_empty() => format!("{}:\n  (no {what})", host.name),
+                        Ok(listed) => format!("{}:\n{}", host.name, listed.join("\n")),
                     });
                 }
                 lines.extend(d.unlisted().map(|why| format!("hosts.toml: not read ({why})")));
@@ -286,6 +293,18 @@ fn listing((found, failed): (Vec<Found>, Vec<String>), none: &str) -> String {
     out
 }
 
+fn pick_model(p: &Input, me: &ThreadSummary, host: &str, served: &[ModelInfo]) -> Result<(String, Option<String>)> {
+    let id = p.model.as_ref().or(me.model.as_ref()).ok_or_else(|| anyhow!("no model: pass `model`"))?;
+    let Some(model) = served.iter().find(|m| m.id == *id) else {
+        bail!("{host} doesn't serve {id}; it has: {}", served.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", "));
+    };
+    let effort = p.effort.as_ref().or(me.effort.as_ref()).filter(|e| model.efforts.contains(e));
+    if let Some(asked) = p.effort.as_ref().filter(|_| effort.is_none()) {
+        bail!("{id} doesn't take the effort {asked}: leave it out, or pass one of [{}]", model.efforts.join(", "));
+    }
+    Ok((id.clone(), effort.cloned()))
+}
+
 struct Found {
     host: HostInfo,
     thread: ThreadSummary,
@@ -312,9 +331,10 @@ impl Found {
         let parent = t.parent_id.as_ref().map(|p| format!(" parent={p}")).unwrap_or_default();
         let project = self.project.as_ref().map_or(" project=(removed)".to_owned(), |p| format!(" project={}", p.path));
         let cwd = if self.project.as_ref().is_some_and(|p| p.path == t.cwd) { String::new() } else { format!(" cwd={}", t.cwd) };
+        let effort = t.effort.as_ref().map(|e| format!(" effort={e}")).unwrap_or_default();
         let snippet = self.snippet.as_ref().map(|s| format!("\n    …{s}…")).unwrap_or_default();
         format!(
-            "- {} [{status}{jobs}] host={}{project}{cwd} model={}{parent} updated {} ago{snippet}",
+            "- {} [{status}{jobs}] host={}{project}{cwd} model={}{effort}{parent} updated {} ago{snippet}",
             self.link(),
             self.host.name,
             t.model.as_deref().unwrap_or("?"),
@@ -499,23 +519,18 @@ impl Hosts {
         self.thread(&local, &me).await?.ok_or_else(|| anyhow!("no thread {me} here"))
     }
 
-    async fn check_model(&mut self, host: &HostInfo, model: &str) -> Result<()> {
-        let ServerMessage::Models { models, .. } = self.request(host, |id| ClientMessage::ListModels { id }).await? else {
-            bail!("{} didn't list its models", host.name)
-        };
-        if !models.iter().any(|m| m.id == model) {
-            bail!("{} doesn't serve {model}; it has: {}", host.name, models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>().join(", "));
+    async fn models(&mut self, host: &HostInfo) -> Result<Vec<ModelInfo>> {
+        match self.request(host, |id| ClientMessage::ListModels { id }).await? {
+            ServerMessage::Models { models, .. } => Ok(models),
+            _ => bail!("{} didn't list its models", host.name),
         }
-        Ok(())
     }
 
     async fn spawn(&mut self, p: &Input, name: &str, task: &str) -> Result<String> {
         let me = self.me().await?;
         let project_id = me.project_id.clone().ok_or_else(|| anyhow!("no project to spawn in"))?;
         let local = self.this.clone();
-        if let Some(model) = &p.model {
-            self.check_model(&local, model).await?;
-        }
+        let (model, effort) = pick_model(p, &me, LOCAL, &self.models(&local).await?)?;
         let tail = match p.report {
             Some(Report::Done) => "When you finish, it is told that you did and may read your final reply",
             _ => "When you finish, your final reply is reported to it",
@@ -527,14 +542,7 @@ impl Hosts {
             task.trim(),
             self.me
         );
-        let prompt = FirstPrompt {
-            text,
-            model: p.model.clone().or(me.model),
-            effort: p.effort.clone().or(me.effort),
-            images: vec![],
-            title: None,
-            tools: None,
-        };
+        let prompt = FirstPrompt { text, model: Some(model), effort, images: vec![], title: None, tools: None };
         let parent = self.me.clone();
         let create = |id| ClientMessage::CreateThread {
             id,
@@ -565,8 +573,7 @@ impl Hosts {
         anyhow::ensure!(!lineage.any(|t| t.parent_service.is_some()), "a sub-agent of another host's thread spawns on its own host only");
         let host = self.host(host).await?;
         let project = self.pick_project(&host, p.project.as_deref(), &me).await?;
-        let model = p.model.clone().or(me.model.clone()).ok_or_else(|| anyhow!("no model: pass `model`"))?;
-        self.check_model(&host, &model).await?;
+        let (model, effort) = pick_model(p, &me, &host.name, &self.models(&host).await?)?;
         let thread_id = uuid::Uuid::now_v7().to_string();
         let probe = |id| ClientMessage::WaitThread { id, thread_id: thread_id.clone(), seen: None };
         match self.any_reply(&host, probe).await? {
@@ -596,14 +603,7 @@ impl Hosts {
             self.me
         );
         let tools = self.svc.thread_tools(&self.me)?;
-        let prompt = FirstPrompt {
-            text,
-            model: Some(model),
-            effort: p.effort.clone().or(me.effort),
-            images: vec![],
-            title: None,
-            tools: Some(tools),
-        };
+        let prompt = FirstPrompt { text, model: Some(model), effort, images: vec![], title: None, tools: Some(tools) };
         let row = RemoteChild {
             thread_id: thread_id.clone(),
             parent_id: self.me.clone(),
@@ -667,17 +667,10 @@ impl Hosts {
         let me = self.me().await?;
         let host = self.host(p.host.as_deref().unwrap_or(LOCAL)).await?;
         let project = self.pick_project(&host, p.project.as_deref(), &me).await?;
-        let model = p.model.clone().or(me.model.clone()).ok_or_else(|| anyhow!("no model: pass `model`"))?;
-        self.check_model(&host, &model).await?;
+        let (model, effort) = pick_model(p, &me, &host.name, &self.models(&host).await?)?;
         let tools = self.svc.thread_tools(&self.me)?;
-        let prompt = FirstPrompt {
-            text: task.trim().to_owned(),
-            model: Some(model),
-            effort: p.effort.clone().or(me.effort),
-            images: vec![],
-            title: None,
-            tools: Some(tools),
-        };
+        let prompt =
+            FirstPrompt { text: task.trim().to_owned(), model: Some(model), effort, images: vec![], title: None, tools: Some(tools) };
         let create = |id| ClientMessage::CreateThread {
             id,
             thread_id: None,
@@ -1016,6 +1009,37 @@ mod tests {
         assert!(t.asks_to_be_archived().await.is_err());
         t.run_ends("end");
         assert!(!t.thread().archived);
+    }
+
+    #[test]
+    fn a_new_threads_effort_is_one_its_model_takes() {
+        let model = |id: &str, efforts: &[&str]| ModelInfo {
+            id: id.into(),
+            name: id.into(),
+            owner: "anthropic".into(),
+            context_window: 200_000,
+            efforts: efforts.iter().map(|e| e.to_string()).collect(),
+        };
+        let served = [model("new", &["low", "high", "xhigh"]), model("old", &["low", "high"]), model("plain", &[])];
+        let me = ThreadSummary { model: Some("new".into()), effort: Some("xhigh".into()), ..Default::default() };
+        let pick = |asked: Value| {
+            let mut input = json!({"action": "spawn"});
+            input.as_object_mut().unwrap().extend(asked.as_object().unwrap().clone());
+            pick_model(&serde_json::from_value(input).unwrap(), &me, "box", &served).map_err(|e| e.to_string())
+        };
+        let picked = |model: &str, effort: Option<&str>| Ok((model.to_owned(), effort.map(str::to_owned)));
+        assert_eq!(pick(json!({})), picked("new", Some("xhigh")));
+        assert_eq!(pick(json!({"effort": "low"})), picked("new", Some("low")));
+        assert_eq!(pick(json!({"model": "old"})), picked("old", None), "the parent's effort is not one it takes");
+        assert_eq!(
+            pick(json!({"model": "old", "effort": "xhigh"})),
+            Err("old doesn't take the effort xhigh: leave it out, or pass one of [low, high]".into())
+        );
+        assert_eq!(
+            pick(json!({"model": "plain", "effort": "low"})),
+            Err("plain doesn't take the effort low: leave it out, or pass one of []".into())
+        );
+        assert_eq!(pick(json!({"model": "gone"})), Err("box doesn't serve gone; it has: new, old, plain".into()));
     }
 
     #[test]

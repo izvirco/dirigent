@@ -69,10 +69,18 @@ impl Prompt {
         Self { instructions, skills: skills(&dirs.config.join("skills")), cwd: cwd.to_owned() }
     }
 
-    pub fn system(&self, tools: &[ToolSpec], servers: &[(String, Option<String>)], unconnected: &[String]) -> String {
-        let mut out = String::from(
+    pub fn system(
+        &self,
+        model: &str,
+        effort: Option<&str>,
+        tools: &[ToolSpec],
+        servers: &[(String, Option<String>)],
+        unconnected: &[String],
+    ) -> String {
+        let effort = effort.map(|effort| format!(", at `{effort}` reasoning effort")).unwrap_or_default();
+        let mut out = format!(
             "You are a coding agent running in Dirigent, a desktop app for working with coding agents. You work on the user's \
-             machine, in their project: inspect files, run commands and change code to do what they ask.",
+             machine, in their project: inspect files, run commands and change code to do what they ask. Your model is `{model}`{effort}.",
         );
         let mut section = |name: &str, body: &str| out.push_str(&format!("\n\n<{name}>\n{body}\n</{name}>"));
         let listed: Vec<String> = tools.iter().filter_map(|t| Some(format!("- {}: {}", t.name, t.snippet.as_ref()?))).collect();
@@ -269,7 +277,8 @@ mod tests {
             ..ToolSpec::new("read", "", json!({}))
         };
         let bash = ToolSpec { guidelines: vec!["Use read.".into()], ..ToolSpec::new("bash", "", json!({})) };
-        let system = prompt.system(&[read, bash], &[], &[]);
+        let system = prompt.system("claude-opus-5-5", Some("high"), &[read, bash], &[], &[]);
+        assert!(system.contains("Your model is `claude-opus-5-5`, at `high` reasoning effort."));
         assert!(!system.contains("mcp_servers"));
         assert!(system.contains("<tools>\n- read: Read file contents\n\nAdditional tools may be available.\n</tools>"));
         assert!(
@@ -285,6 +294,8 @@ mod tests {
         assert_eq!(
             system,
             prompt.system(
+                "claude-opus-5-5",
+                Some("high"),
                 &[
                     ToolSpec {
                         snippet: Some("Read file contents".into()),
@@ -298,9 +309,14 @@ mod tests {
             )
         );
         let servers = [("mcp__docs".to_owned(), Some("Our docs.\nAll of them.".to_owned())), ("mcp__sentry".to_owned(), None)];
-        assert!(prompt.system(&[], &servers, &[]).contains("\n\n- mcp__docs: Our docs.\n- mcp__sentry\n</mcp_servers>"));
+        assert!(
+            prompt
+                .system("claude-opus-5-5", None, &[], &servers, &[])
+                .contains("\n\n- mcp__docs: Our docs.\n- mcp__sentry\n</mcp_servers>")
+        );
         let unconnected = ["MCP server \"web\" failed to connect: refused\nby the host".to_owned()];
-        let system = prompt.system(&[], &[], &unconnected);
+        let system = prompt.system("claude-opus-5-5", None, &[], &[], &unconnected);
+        assert!(system.contains("Your model is `claude-opus-5-5`.\n"));
         assert!(system.contains(&format!(
             "<mcp_servers>\n{UNCONNECTED}\n\n- MCP server \"web\" failed to connect: refused by the host\n</mcp_servers>"
         )));

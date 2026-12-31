@@ -826,8 +826,13 @@ impl Service {
             self.push_threads();
         }
         let sent = self.deliver(thread_id, mode, p, edit).await;
-        if sent.is_err() && idle && self.live.settle(thread_id).is_some() {
-            let (model, effort) = before;
+        let (model, effort) = before;
+        let runs_on = match &sent {
+            Ok(()) if !new_turn && p.model.is_some() => Some((p.model.clone(), p.effort.clone().or(effort))),
+            Err(_) if idle && self.live.settle(thread_id).is_some() => Some((model, effort)),
+            _ => None,
+        };
+        if let Some((model, effort)) = runs_on {
             self.storage.lock().unwrap().set_model(thread_id, model.as_deref(), effort.as_deref())?;
             self.push_threads();
         }
@@ -1597,6 +1602,41 @@ mod tests {
             svc.handle(ClientMessage::Abort { id: 1, thread_id: "t".into() }, &conn).await;
             assert!(svc.live.running_since("t").is_none(), "still shown as working, typed into: {typed_into}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_message_to_a_running_thread_changes_the_model_it_is_stored_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = AgentDirs { config: dir.path().join("config"), data: dir.path().join("data") };
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let storage = open_storage(&dirs.data).unwrap();
+        storage.get_or_add_project("p", &cwd, None, 1).unwrap();
+        storage.create_thread("t", "p", &cwd, None, None, 1).unwrap();
+        let url = "http://127.0.0.1:9";
+        let model = |id: &str| {
+            serde_json::json!({"id": id, "name": id, "owner": "anthropic", "api": "anthropic", "context_window": 200_000,
+                "max_output": 1000, "efforts": ["low", "high"], "images": false, "price": dirigent_agent::proxy::Price::default()})
+        };
+        let models = serde_json::json!({"url": url, "fetched_at": now(), "models": [model("first"), model("second")]});
+        std::fs::write(dirs.data.join("models.json"), models.to_string()).unwrap();
+        std::fs::write(dirs.data.join("proxy.json"), serde_json::json!({"url": url, "api_key": "key"}).to_string()).unwrap();
+        let svc = Service::new(dirs, storage).unwrap();
+        let send = async |mode, model: Option<&str>, effort: Option<&str>| {
+            let [model, effort] = [model, effort].map(|picked| picked.map(str::to_owned));
+            let prompt = FirstPrompt { text: "go".into(), model, effort, images: vec![], title: None, tools: None };
+            svc.prompt("t", mode, &prompt, None).await
+        };
+        let stored = || {
+            let (model, effort) = svc.storage.lock().unwrap().thread_model("t").unwrap();
+            (model.unwrap(), effort.unwrap())
+        };
+        send(PromptMode::Prompt, Some("first"), Some("low")).await.unwrap();
+        assert_eq!(stored(), ("first".into(), "low".into()));
+        send(PromptMode::Steer, Some("second"), Some("high")).await.unwrap();
+        assert!(svc.live.running_since("t").is_some());
+        assert_eq!(stored(), ("second".into(), "high".into()));
+        send(PromptMode::Steer, None, None).await.unwrap();
+        assert_eq!(stored(), ("second".into(), "high".into()), "an agent's message picks no model");
     }
 
     #[test]
