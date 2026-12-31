@@ -1438,7 +1438,7 @@ pub fn config_dir() -> PathBuf {
 }
 
 /// `--data-dir`, else the platform's (`platform::data_dir`): the service's and the
-/// desktop's dbs, workspaces, job logs, attached images (`attachments/`) and logs.
+/// desktop's dbs, workspaces, job logs, attached files (`attachments/`) and logs.
 pub fn data_dir() -> PathBuf {
     DIRS.get().and_then(|d| d.data.clone()).unwrap_or_else(platform::data_dir)
 }

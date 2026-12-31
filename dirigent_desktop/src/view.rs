@@ -1,3 +1,4 @@
+use crate::input::{Kind, tokens};
 use crate::markdown;
 use dirigent_protocol::PromptMode;
 use dirigent_protocol::transcript::{self, Api, Assistant, Block, Body, Entry, Event, Notice, Stop, text_of};
@@ -487,19 +488,40 @@ fn spawned_id(result: &ToolResult) -> Option<String> {
     Some(rest.split('.').next()?.to_owned())
 }
 
-// MUST KILL: rearchitect: split_image_refs parses dirigent_agent's appended [image-N] lines → one format both crates share
-pub fn split_image_refs(text: &str) -> (&str, Vec<u32>) {
+#[derive(Debug, Default, PartialEq)]
+pub struct Refs<'a> {
+    pub images: Vec<u32>,
+    pub files: Vec<(u32, &'a str)>,
+}
+
+fn read_ref(line: &str) -> Option<(Kind, u32, &str)> {
+    let (range, kind, n) = tokens(line).into_iter().next().filter(|(range, ..)| range.start == 0)?;
+    let path = line[range.end..].strip_prefix(": ")?;
+    Some((kind, n, path.strip_prefix('<').and_then(|p| p.strip_suffix('>')).unwrap_or(path)))
+}
+
+pub fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+// MUST KILL: rearchitect: split_refs parses dirigent_agent's appended [image-N] and [file-N] lines → one format both crates share
+pub fn split_refs(text: &str) -> (&str, Refs<'_>) {
     let mut end = text.len();
     while let Some(at) = text[..end].rfind("\n\n") {
         let para = &text[at + 2..end];
-        let ns: Option<Vec<u32>> = para.lines().map(|l| l.strip_prefix("[image-")?.split_once("]: ")?.0.parse().ok()).collect();
-        match ns {
-            Some(ns) if !ns.is_empty() => return (&text[..at], ns),
-            _ if para.lines().all(|l| l.starts_with("[Image")) => end = at,
+        let refs: Option<Vec<_>> = para.lines().map(read_ref).collect();
+        match refs {
+            Some(refs) if !refs.is_empty() => {
+                let of = |wanted: Kind| refs.iter().filter(move |(kind, ..)| *kind == wanted);
+                let images = of(Kind::Image).map(|(_, n, _)| *n).collect();
+                let files = of(Kind::File).map(|(_, n, path)| (*n, *path)).collect();
+                return (&text[..at], Refs { images, files });
+            }
+            _ if para.lines().all(|l| l.starts_with("[Image") || l.starts_with("[File omitted")) => end = at,
             _ => break,
         }
     }
-    (text, vec![])
+    (text, Refs::default())
 }
 
 fn images_of(content: &[Block]) -> Vec<String> {
@@ -598,7 +620,7 @@ impl Streaming {
             .echo
             .iter()
             .position(|e| e.mode == PromptMode::Prompt)
-            .or_else(|| self.echo.iter().position(|e| e.queued.is_none() && split_image_refs(text).0 == e.text));
+            .or_else(|| self.echo.iter().position(|e| e.queued.is_none() && split_refs(text).0 == e.text));
         if let Some(i) = i {
             self.echo.remove(i);
         }
@@ -632,7 +654,7 @@ impl Streaming {
             }
             Event::Queue { steering, follow_up, ids } => {
                 let mut echo = self.echo.clone();
-                echo.retain(|e| e.mode == PromptMode::Prompt && !follow_up.iter().any(|f| split_image_refs(f).0 == e.text));
+                echo.retain(|e| e.mode == PromptMode::Prompt && !follow_up.iter().any(|f| split_refs(f).0 == e.text));
                 let queued = steering.iter().map(|t| (t, PromptMode::Steer)).chain(follow_up.iter().map(|t| (t, PromptMode::FollowUp)));
                 let mut ids = ids.iter().cloned();
                 echo.extend(queued.map(|(text, mode)| Echo { text: text.clone(), mode, queued: ids.next() }));
@@ -1141,14 +1163,19 @@ mod tests {
     }
 
     #[test]
-    fn image_refs_split_off() {
+    fn refs_split_off() {
+        let images = |ns: &[u32]| Refs { images: ns.to_vec(), files: vec![] };
         let text = "see [image-2] and [image-1]\n\nfoo\n\n[image-1]: /d/a.png\n[image-2]: <C:\\My Docs\\b.png>";
-        assert_eq!(split_image_refs(text), ("see [image-2] and [image-1]\n\nfoo", vec![1, 2]));
+        assert_eq!(split_refs(text), ("see [image-2] and [image-1]\n\nfoo", images(&[1, 2])));
         let typed = "x\n\n[image-1]: mine\nand more";
-        assert_eq!(split_image_refs(typed), (typed, vec![]));
+        assert_eq!(split_refs(typed), (typed, images(&[])));
         let resized = "see [image-1]\n\n[image-1]: /a.png\n\n[Image: original 4000x3000, displayed at 2000x1500.]";
-        assert_eq!(split_image_refs(resized), ("see [image-1]", vec![1]));
-        assert_eq!(split_image_refs("plain"), ("plain", vec![]));
+        assert_eq!(split_refs(resized), ("see [image-1]", images(&[1])));
+        assert_eq!(split_refs("plain"), ("plain", images(&[])));
+        let mixed = "[file-1] [image-2] [file-3]\n\n[file-1]: <C:\\My Docs\\a.pdf>\n[image-2]: /b.png\n[file-3]: /d/c";
+        let files = vec![(1, "C:\\My Docs\\a.pdf"), (3, "/d/c")];
+        assert_eq!(split_refs(mixed), ("[file-1] [image-2] [file-3]", Refs { images: vec![2], files }));
+        assert_eq!((file_name("C:\\My Docs\\a.pdf"), file_name("/d/c")), ("a.pdf", "c"));
     }
 
     #[test]

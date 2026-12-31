@@ -483,7 +483,7 @@ fn scrub_across_window(window: &mut Window, state: State, this: WeakEntity<Dirig
 
 fn mark_card(m: &Mark, t: &OpenThread, grid: &Grid, y: f32) -> AnyElement {
     let text = match &t.timeline.items[m.item] {
-        Item::User { text, .. } => crate::view::split_image_refs(text).0,
+        Item::User { text, .. } => crate::view::split_refs(text).0,
         Item::Assistant(text) => text.as_str(),
         _ => "",
     };

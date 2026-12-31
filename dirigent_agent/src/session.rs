@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use dirigent_protocol::transcript::{Assistant, Block, Body, Entry, Event, Notice, Stop, ToolResult, Usage, branch, open_run};
-use dirigent_protocol::{Ask, ImageAttachment, Notify, PromptMode};
+use dirigent_protocol::{Ask, AttachedFile, Attachment, Notify, PromptMode};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,7 +48,7 @@ pub struct Thread {
 #[derive(Debug, Clone, Default)]
 pub struct Prompt {
     pub text: String,
-    pub images: Vec<ImageAttachment>,
+    pub images: Vec<Attachment>,
     /// How it reaches a model that is working; one that isn't gets it as a prompt whatever this says.
     pub mode: Option<PromptMode>,
     /// The model and effort from now on; `None` leaves them.
@@ -62,7 +62,7 @@ pub struct Prompt {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Queued {
-    User { id: String, text: String, images: Vec<ImageAttachment>, content: Vec<Block> },
+    User { id: String, text: String, images: Vec<Attachment>, content: Vec<Block> },
     Notice(Notice),
 }
 
@@ -389,12 +389,12 @@ impl Session {
     /// Give the model a message. Returns once it has it: its run started, or the message is
     /// queued behind the run in progress. An error means it has nothing of it (the model
     /// isn't served, the thread runs and can't be edited), and why.
-    pub async fn prompt(self: &Arc<Self>, prompt: Prompt) -> Result<()> {
+    pub async fn prompt(self: &Arc<Self>, mut prompt: Prompt) -> Result<()> {
         let _on_its_way = Counted::new(&self.prompts);
         *self.active.lock().unwrap() = std::time::Instant::now();
         let model = prompt.model.clone().or_else(|| self.state.lock().unwrap().model.clone()).ok_or_else(|| anyhow!("no model picked"))?;
         self.llm.model(&model).await?;
-        let content = self.attach(&prompt.text, &prompt.images).await;
+        let content = self.attach(&prompt.text, &mut prompt.images).await;
         let mut state = self.state.lock().unwrap();
         ensure!(!self.unloaded.load(Ordering::Relaxed), "the thread was unloaded");
         ensure!(prompt.edit.is_none() || state.run.is_none(), "the thread is running; stop it first");
@@ -503,8 +503,8 @@ impl Session {
     }
 
     /// Take the user's queued message `id` (`Event::Queue` names them) out of the queue,
-    /// and give it back as they sent it: its text and images. `None` once it left the queue.
-    pub fn take_queued(&self, id: &str) -> Option<(String, Vec<ImageAttachment>)> {
+    /// and give it back as they sent it: its text and attachments. `None` once it left the queue.
+    pub fn take_queued(&self, id: &str) -> Option<(String, Vec<Attachment>)> {
         self.unqueue(|q_id, _| q_id == id)
     }
 
@@ -514,7 +514,7 @@ impl Session {
         self.unqueue(|_, q_text| q_text == text).is_some()
     }
 
-    fn unqueue(&self, is: impl Fn(&str, &str) -> bool) -> Option<(String, Vec<ImageAttachment>)> {
+    fn unqueue(&self, is: impl Fn(&str, &str) -> bool) -> Option<(String, Vec<Attachment>)> {
         let mut state = self.state.lock().unwrap();
         let state = &mut *state;
         let is = |q: &Queued| matches!(q, Queued::User { id, text, .. } if is(id, text));
@@ -665,7 +665,7 @@ impl Session {
         }
     }
 
-    async fn attach(&self, text: &str, attachments: &[ImageAttachment]) -> Vec<Block> {
+    async fn attach(&self, text: &str, attachments: &mut [Attachment]) -> Vec<Block> {
         if attachments.is_empty() {
             return vec![Block::text(text)];
         }
@@ -674,7 +674,22 @@ impl Session {
         tokens.dedup();
         let dir = self.env.dirs.data.join("attachments");
         let (mut refs, mut notes, mut blocks) = (vec![], vec![], vec![]);
-        for (i, attachment) in attachments.iter().enumerate() {
+        for (i, attachment) in attachments.iter_mut().enumerate() {
+            let n = attachment.n.or(tokens.get(i).copied()).unwrap_or(i as u32 + 1);
+            if let Some(file) = &attachment.file {
+                match save_file(&dir, file, &attachment.data).await {
+                    Ok(path) => {
+                        refs.push(link("file", n, &path));
+                        attachment.file = Some(AttachedFile::Saved(path));
+                        attachment.data.clear();
+                    }
+                    Err(e) => {
+                        self.warn(format!("saving an attached file failed: {e:#}"));
+                        notes.push(format!("[File omitted: file-{n} could not be saved.]"));
+                    }
+                }
+                continue;
+            }
             let Ok(bytes) = BASE64.decode(&attachment.data) else {
                 notes.push("[Image omitted: it did not arrive whole.]".to_owned());
                 continue;
@@ -699,13 +714,7 @@ impl Session {
             };
             let path = dir.join(format!("{blob}.{ext}"));
             match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, &original)) {
-                Ok(()) => {
-                    let n = attachment.n.or(tokens.get(i).copied()).unwrap_or(i as u32 + 1);
-                    let path = path.to_string_lossy();
-                    // A destination with spaces or parens (a Windows user dir) must be in <>.
-                    let path = if path.contains([' ', '(', ')']) { format!("<{path}>") } else { path.into_owned() };
-                    refs.push(format!("[image-{n}]: {path}"));
-                }
+                Ok(()) => refs.push(link("image", n, &path.to_string_lossy())),
                 Err(e) => self.warn(format!("saving an attached image failed: {e}")),
             }
             notes.extend(image.notes);
@@ -806,6 +815,24 @@ fn blobs(entries: &[Entry]) -> impl Iterator<Item = &str> {
         _ => &[],
     });
     content.filter_map(|block| if let Block::Image { blob, .. } = block { Some(blob.as_str()) } else { None })
+}
+
+fn link(kind: &str, n: u32, path: &str) -> String {
+    let path = if path.contains([' ', '(', ')']) { format!("<{path}>") } else { path.to_owned() };
+    format!("[{kind}-{n}]: {path}")
+}
+
+async fn save_file(attachments: &Path, file: &AttachedFile, data: &str) -> Result<String> {
+    let name = match file {
+        AttachedFile::Saved(path) => return Ok(path.clone()),
+        AttachedFile::Named(name) => name,
+    };
+    let name = name.replace(char::is_whitespace, " ").replace(|c: char| c.is_control() || r#"/\:*?"<>|"#.contains(c), "_");
+    let dir = attachments.join(crate::short_id(16));
+    tokio::fs::create_dir_all(&dir).await?;
+    let path = dir.join(name);
+    tokio::fs::write(&path, BASE64.decode(data)?).await?;
+    Ok(path.to_string_lossy().into_owned())
 }
 
 fn linked_image(cwd: &Path, target: &str) -> Option<(&'static str, Vec<u8>)> {
@@ -1208,11 +1235,34 @@ mod tests {
         let (host, session) = session(dir.path(), script.clone());
         let mut png = std::io::Cursor::new(vec![]);
         image::DynamicImage::new_rgb8(2, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let image = ImageAttachment { mime_type: "image/png".into(), data: BASE64.encode(png.into_inner()), n: None };
+        let image = Attachment { mime_type: "image/png".into(), data: BASE64.encode(png.into_inner()), n: None, file: None };
         session.prompt(Prompt { images: vec![image], ..prompt("look") }).await.unwrap();
         host.settled(1).await;
         let requests = script.requests.lock().unwrap();
         assert!(requests[0].0.contains("Image {") && !requests[2].0.contains("Image {"), "{requests:#?}");
         assert!(session.images.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_attached_file_is_saved_under_its_name_and_the_model_gets_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, session) = session(dir.path(), Script::new(vec![Step::Say(vec![text("read")])]));
+        let file = |n, data: &[u8], file| Attachment { mime_type: "x/y".into(), data: BASE64.encode(data), n: Some(n), file: Some(file) };
+        let images = vec![
+            file(1, b"hi", AttachedFile::Named("my:\u{3000}../notes.txt".into())),
+            file(2, b"", AttachedFile::Saved("/d/b.pdf".into())),
+            file(3, b"", AttachedFile::Named("..".into())),
+        ];
+        session.prompt(Prompt { images, ..prompt("[file-1] [file-2] [file-3]") }).await.unwrap();
+        host.settled(1).await;
+        let transcript = host.transcript();
+        let (sent, refs) = transcript[0].split_once("\n\n").unwrap();
+        assert_eq!(sent, "user: [file-1] [file-2] [file-3]");
+        let saved = refs.strip_prefix("[file-1]: <").and_then(|rest| rest.split_once(">\n")).unwrap();
+        assert_eq!(saved.1, "[file-2]: /d/b.pdf\n\n[File omitted: file-3 could not be saved.]");
+        let path = Path::new(saved.0);
+        assert_eq!(path.file_name().unwrap(), "my_ .._notes.txt");
+        assert!(path.starts_with(session.env.dirs.data.join("attachments")));
+        assert_eq!(std::fs::read(path).unwrap(), b"hi");
     }
 }

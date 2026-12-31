@@ -60,13 +60,27 @@ pub struct ImagePasted(pub gpui::Image);
 
 pub struct UserEdited;
 
-pub fn image_token(n: u32) -> String {
-    format!("[image-{n}]")
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Image,
+    File,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::File => "file",
+        }
+    }
+}
+
+pub fn token(kind: Kind, n: u32) -> String {
+    format!("[{}-{n}]", kind.name())
 }
 
 pub fn image_numbers(text: &str) -> Vec<u32> {
-    let mut ns: Vec<u32> =
-        image_tokens(text).into_iter().filter_map(|r| text[r].strip_prefix("[image-")?.strip_suffix(']')?.parse().ok()).collect();
+    let mut ns: Vec<u32> = tokens(text).into_iter().filter(|(_, kind, _)| *kind == Kind::Image).map(|(.., n)| n).collect();
     ns.sort_unstable();
     ns.dedup();
     ns
@@ -80,20 +94,15 @@ fn unmask_offset(text: &str, offset: usize) -> usize {
     text.char_indices().nth(offset / MASK.len_utf8()).map_or(text.len(), |(i, _)| i)
 }
 
-fn image_tokens(text: &str) -> Vec<Range<usize>> {
-    let mut out = vec![];
-    let mut from = 0;
-    while let Some(i) = text[from..].find("[image-") {
-        let start = from + i;
-        let digits = start + "[image-".len();
-        let n = text[digits..].bytes().take_while(u8::is_ascii_digit).count();
-        from = digits;
-        if n > 0 && text.as_bytes().get(digits + n) == Some(&b']') {
-            out.push(start..digits + n + 1);
-            from = digits + n + 1;
-        }
-    }
-    out
+pub fn tokens(text: &str) -> Vec<(Range<usize>, Kind, u32)> {
+    let token_at = |start: usize| {
+        let named = |kind: Kind| Some((kind, text[start + 1..].strip_prefix(kind.name())?.strip_prefix('-')?));
+        let (kind, rest) = named(Kind::Image).or_else(|| named(Kind::File))?;
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let after = rest[digits..].strip_prefix(']')?;
+        Some((start..text.len() - after.len(), kind, rest[..digits].parse().ok()?))
+    };
+    text.match_indices('[').filter_map(|(start, _)| token_at(start)).collect()
 }
 
 pub struct TextInput {
@@ -178,7 +187,7 @@ impl Layout {
         let run = |len, color| TextRun { len, font: style.font(), color, background_color: None, underline: None, strikethrough: None };
         let mut runs = vec![];
         let mut at = 0;
-        for range in if placeholder { vec![] } else { image_tokens(text) } {
+        for (range, ..) in if placeholder { vec![] } else { tokens(text) } {
             runs.push(run(range.start - at, color));
             runs.push(run(range.len(), rgba(crate::theme::t().accent_ink).into()));
             at = range.end;
@@ -1251,12 +1260,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_image_tokens() {
-        let text = "see [image-1] and [image-23], not [image-] or [image-x] or [image-4";
-        let found: Vec<_> = image_tokens(text).into_iter().map(|r| &text[r]).collect();
-        assert_eq!(found, ["[image-1]", "[image-23]"]);
-        assert_eq!(image_numbers("[image-23] [image-1] [image-23]"), [1, 23]);
-        assert_eq!(image_token(7), "[image-7]");
+    fn finds_the_tokens_of_attachments() {
+        let text = "see [image-1] and [[file-23], not [image-] or [file-x] or [files-1] or [image-4";
+        let found: Vec<_> = tokens(text).into_iter().map(|(range, kind, n)| (&text[range], kind, n)).collect();
+        assert_eq!(found, [("[image-1]", Kind::Image, 1), ("[file-23]", Kind::File, 23)]);
+        assert_eq!(image_numbers("[image-23] [image-1] [file-2] [image-23]"), [1, 23]);
+        assert_eq!((token(Kind::Image, 7), token(Kind::File, 8)), ("[image-7]".into(), "[file-8]".into()));
     }
 
     #[test]
